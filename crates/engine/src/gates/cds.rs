@@ -37,16 +37,17 @@ pub(crate) enum Folder {
 #[derive(Debug, Default)]
 pub(crate) struct ByCd<T> {
     after: HashMap<usize, T>,
-    /// For the `cd` seen last, which its scope has not taken yet.
+    /// For the `cd` seen last, until its scope has taken it.
     next: T,
 }
 
 impl<T: Clone + Default> ByCd<T> {
-    /// What holds for a command that sees `scope`.
+    /// What holds for a command that sees `scope`: after a move the guard gave no state for
+    /// ([`ByCd::then`]), what the scope says alone, the default.
     pub(crate) fn at(&mut self, scope: &Scope) -> T {
-        let next = &self.next;
+        let next = &mut self.next;
         let after = self.after.entry(scope.moved());
-        after.or_insert_with(|| next.clone()).clone()
+        after.or_insert_with(|| std::mem::take(next)).clone()
     }
 
     /// What holds after the `cd`, `pushd` or `popd` the guard is at.
@@ -193,8 +194,9 @@ mod tests {
     use super::*;
     use crate::context::shell;
 
-    /// Where the line's last command runs, `{t}` its folder, `sub` and `lib` the ones in it.
-    fn last(t: &Path, line: &str) -> Folder {
+    /// Where the line's last command runs, `{t}` its folder, `sub` and `lib` the ones in it, for a
+    /// guard that gives a state for each of `moves`.
+    fn last_with(t: &Path, line: &str, moves: &[&str]) -> Folder {
         let env = |_: &str| None;
         let parsed = shell::parse(line);
         let names = LineNames::of(&parsed);
@@ -204,6 +206,7 @@ mod tests {
         targets::walk(&parsed, start, &mut |cmd, _, scope| {
             found = cds.at(scope);
             match cmd.program().as_str() {
+                program if !moves.contains(&program) => {}
                 "cd" | "pushd" => {
                     let guarded = |path: &Path| path.ends_with("data");
                     cds.then(folder_after(cmd, scope, &names, &found, &guarded));
@@ -213,6 +216,28 @@ mod tests {
             }
         });
         found
+    }
+
+    fn last(t: &Path, line: &str) -> Folder {
+        last_with(t, line, &["cd", "pushd", "popd"])
+    }
+
+    #[test]
+    fn a_move_a_guard_gives_no_state_for_is_where_its_scope_says() {
+        let t = std::env::temp_dir();
+        for line in [
+            "pushd \"$SG_U\"; popd; x",
+            "cd \"$SG_U\"; popd; ls; x",
+            "cd \"$SG_U\"; ls; popd; x",
+        ] {
+            assert_eq!(
+                last_with(&t, line, &["cd", "pushd"]),
+                Folder::Placed,
+                "{line}"
+            );
+        }
+        let after = last_with(&t, "popd; cd \"$SG_U\"; x", &["cd", "pushd"]);
+        assert_eq!(after, Folder::Unset(PathBuf::new()));
     }
 
     #[test]

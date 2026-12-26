@@ -1398,7 +1398,14 @@ pub(crate) struct Made {
     /// The line runs `ln` or names symlink in code: a link it makes where it does not say is its
     /// own, not one an archive or a clone may hold.
     own: bool,
+    /// Something else than an `ln` could make a link too ([`crate::gates::targets::others_may_link`]).
+    others: bool,
 }
+
+/// How many links the line makes are followed one after the other, and how many places in all, for
+/// one path ([`Made::led`]).
+const MAX_LEADS: usize = 4;
+const MAX_LED: usize = 32;
 
 impl Made {
     /// What the line `parsed`, which starts in `cwd`, makes ([`Made`]).
@@ -1414,9 +1421,13 @@ impl Made {
             let name = crate::context::shell::base_name(text);
             matches!(name.as_str(), "ln" | "gln") || text.contains("symlink")
         };
+        let links = targets::line_links(parsed, &start);
+        // Asked only where a link's target is spelled out: reading a long line for it takes a while.
+        let spelled = links.leads.iter().any(|leads| !leads.is_empty());
         Made {
-            links: targets::line_links(parsed, &start),
+            links,
             own: texts.any(own),
+            others: spelled && targets::others_may_link(parsed),
         }
     }
 
@@ -1426,43 +1437,178 @@ impl Made {
         Made {
             links: links.now().clone(),
             own: self.own,
+            others: self.others,
         }
+    }
+
+    /// The paths `text`, for a command running in `dir`, names through the links the line makes, where
+    /// the line spells out where each of them leads: `ln -sfn dist current && cat current/key` reads
+    /// `dist/key`. A guard reads them as it reads a path through a link that is there. Empty where it
+    /// goes through no such link; `None` where one may lead elsewhere, or a `..` comes after a part
+    /// that is not there and that something else could make a link: the rest then counts at its worst
+    /// ([`Made::rest`]).
+    pub(crate) fn led(
+        &self,
+        text: &crate::gates::targets::Text,
+        dir: Option<&Path>,
+    ) -> Option<Vec<crate::gates::targets::Text>> {
+        let mut left = MAX_LED;
+        let found = self.led_on(text, dir, 0, &mut left)?;
+        let placed = |text: &crate::gates::targets::Text| {
+            let unplaced = text.unplaced_of(None);
+            unplaced.is_none_or(|(_, over_cap)| !over_cap && !self.others)
+        };
+        found.iter().all(placed).then_some(found)
+    }
+
+    /// [`Made::led`], `depth` links on, with `left` places still to follow.
+    fn led_on(
+        &self,
+        text: &crate::gates::targets::Text,
+        dir: Option<&Path>,
+        depth: usize,
+        left: &mut usize,
+    ) -> Option<Vec<crate::gates::targets::Text>> {
+        let mut found = Vec::new();
+        for made in text.made_parts(dir, &self.links) {
+            for to in made.leads.as_ref()? {
+                *left = left.checked_sub(1).filter(|_| depth < MAX_LEADS)?;
+                let next = crate::gates::targets::Text {
+                    text: format!("{}/{}", to.to_string_lossy(), made.rest),
+                    pattern: text.pattern,
+                    ..crate::gates::targets::Text::default()
+                };
+                let on = self.led_on(&next, None, depth + 1, left)?;
+                match on.is_empty() {
+                    true if !found.contains(&next) => found.push(next),
+                    true => {}
+                    false => found.extend(on),
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// [`Made::rests_of`], the first alone.
+    pub(crate) fn rest(&self, path: &Path) -> Option<std::path::PathBuf> {
+        self.rests_of(path).into_iter().next().map(|made| made.rest)
     }
 
     /// The rest of the absolute `path` after the first part of it the line may make or point
-    /// elsewhere ([`crate::gates::targets::Text::made_part`]): one that is not there now where the
+    /// elsewhere ([`crate::gates::targets::Text::made_parts`]): one that is not there now where the
     /// line may make a link, a link the line makes or re-points, or in a pattern a part that may
-    /// match one. `None` when there is none, or nothing follows it.
-    pub(crate) fn rest(&self, path: &Path) -> Option<std::path::PathBuf> {
-        self.rest_of(path).map(|made| made.rest)
-    }
-
-    /// [`Made::rest`], with the part it follows.
-    pub(crate) fn rest_of(&self, path: &Path) -> Option<MadeRest> {
-        use crate::gates::targets;
+    /// match one; and after each other part that is a link the line names (`mv a n`, with `n` a
+    /// folder the line makes, puts one at `n/a`). None where nothing follows, or the line spells out
+    /// where it leads ([`Made::led`]).
+    pub(crate) fn rests_of(&self, path: &Path) -> Vec<MadeRest> {
         if !self.links.makes {
-            return None;
+            return Vec::new();
         }
-        let spelled = path.to_string_lossy().into_owned();
-        let text = targets::Text {
-            pattern: targets::is_pattern(&spelled),
-            text: spelled,
-            ..targets::Text::default()
-        };
-        let part = text.made_part(None, &self.links)?;
-        let rest = path.strip_prefix(&part).ok()?.to_path_buf();
-        let link = || crate::localfs::symlink_metadata(&part).is_ok_and(|m| m.is_symlink());
-        let named = self.links.made.contains(&part) || link();
-        (!rest.as_os_str().is_empty()).then_some(MadeRest {
-            rest,
-            part,
-            named,
-            own: named || self.own,
-        })
+        let text = spelled_text(path);
+        let parts = text.made_parts(None, &self.links);
+        if parts.is_empty() || self.led(&text, None).is_some_and(|led| !led.is_empty()) {
+            return Vec::new();
+        }
+        let mut found: Vec<MadeRest> = Vec::new();
+        for (at, part) in parts.into_iter().map(|made| made.part).enumerate() {
+            let made = self.links.made.contains(&part);
+            if (at > 0 && !made) || found.iter().any(|rest| rest.part == part) {
+                continue;
+            }
+            let Ok(rest) = path.strip_prefix(&part) else {
+                continue;
+            };
+            if rest.as_os_str().is_empty() {
+                continue;
+            }
+            let link = || crate::localfs::symlink_metadata(&part).is_ok_and(|m| m.is_symlink());
+            let named = made || link();
+            found.push(MadeRest {
+                rest: rest.to_path_buf(),
+                part,
+                named,
+                own: named || self.own,
+            });
+        }
+        found
     }
 }
 
-/// The rest of a path after a part the line may make ([`Made::rest_of`]).
+impl Made {
+    /// Whether the line makes any link.
+    pub(crate) fn any(&self) -> bool {
+        self.links.makes
+    }
+
+    /// Whether the links it knows of are only what an archive, a clone or a checkout may hold: none
+    /// the line makes itself.
+    pub(crate) fn only_brought(&self) -> bool {
+        self.links.makes && !self.own && self.links.made.is_empty()
+    }
+
+    /// What follows a `..` of `path` that steps back from a link the line makes, or points elsewhere,
+    /// to a place it does not spell out, and whether the link may be the line's own
+    /// ([`MadeRest::own`]): one the path goes through (`tl/../x`), or one such a link leads through
+    /// (`ln -s tl/.. z`, then `z/x`).
+    pub(crate) fn steps_back(&self, path: &Path) -> Option<(std::path::PathBuf, bool)> {
+        let after = |made: MadeRest| {
+            let mut parts = made.rest.components();
+            let back = parts.next() == Some(std::path::Component::ParentDir);
+            back.then(|| (parts.as_path().to_path_buf(), made.own))
+        };
+        if let Some(found) = self.rests_of(path).into_iter().find_map(after) {
+            return Some(found);
+        }
+        let mut parts = spelled_text(path).made_parts(None, &self.links).into_iter();
+        parts.find_map(|part| {
+            let mut leads = part.leads.iter().flatten();
+            leads.find_map(|lead| {
+                let mut rests = self.rests_of(lead).into_iter();
+                let (rest, own) = rests.find_map(after)?;
+                Some((rest.join(&part.rest), own))
+            })
+        })
+    }
+
+    /// Where `path` is through the links the line makes on its way, by each place the line spells for
+    /// them: all it could be ([`Made::led`]), or some of it where something else on the line may make
+    /// such a link too (`ln -s ~/.claude nl && tar -xf a.tar && mv nl/plugins k2`). None where the
+    /// line spells none.
+    pub(crate) fn spelled_places(&self, path: &Path) -> Vec<std::path::PathBuf> {
+        let text = spelled_text(path);
+        let led = self.led(&text, None).unwrap_or_default();
+        let mut found: Vec<std::path::PathBuf> =
+            led.into_iter().map(|led| led.text.into()).collect();
+        if found.is_empty() {
+            for part in text.made_parts(None, &self.links) {
+                let made = self.links.made.iter().zip(&self.links.leads);
+                let leads = made.filter(|(link, _)| **link == part.part);
+                found.extend(
+                    leads
+                        .flat_map(|(_, leads)| leads)
+                        .map(|to| to.join(&part.rest)),
+                );
+            }
+        }
+        let landed = found.into_iter().map(|place| {
+            let landed = crate::localfs::landing_of(&place).landing;
+            landed.moved().map(Path::to_path_buf).unwrap_or(place)
+        });
+        landed.collect()
+    }
+}
+
+/// `path` as a word spells it.
+fn spelled_text(path: &Path) -> crate::gates::targets::Text {
+    let text = path.to_string_lossy().into_owned();
+    crate::gates::targets::Text {
+        pattern: crate::gates::targets::is_pattern(&text),
+        text,
+        ..crate::gates::targets::Text::default()
+    }
+}
+
+/// The rest of a path after a part the line may make ([`Made::rests_of`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MadeRest {
     pub(crate) rest: std::path::PathBuf,

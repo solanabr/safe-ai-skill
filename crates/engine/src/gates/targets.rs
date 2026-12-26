@@ -1138,19 +1138,9 @@ impl<'a> Scope<'a> {
         unknown.then_some(after)
     }
 
-    /// [`known_source`] of `code`, a command substitution of this line, unless the line changes what a
-    /// program of it runs or prints: it gives a function or an alias its name, puts a folder of its
-    /// own ahead in PATH, or changes the settings of a tool asked for its folder. Every guard that
-    /// has the line asks here.
+    /// [`Retooled::known_source`] of `code`, a command substitution of this line.
     pub(crate) fn known_source(&self, code: &str) -> Option<KnownSource> {
-        let source = known_source(code)?;
-        let parsed = shell::parse(code);
-        let changed = parsed.commands.iter().any(|cmd| {
-            let program = cmd.program();
-            self.retooled.renames(&program)
-                || (source == KnownSource::Own && self.retooled.sets(&program))
-        });
-        (!changed).then_some(source)
+        self.retooled.known_source(code)
     }
 
     /// Whether the `find` and `ls` commands of `code`, a [`KnownSource::Listed`], start in no guarded
@@ -1742,6 +1732,60 @@ impl LineLinks {
     }
 }
 
+/// Whether the line `parsed` gives a name that makes or moves links another meaning: it defines a
+/// function of that name, or an alias.
+fn renames_link_makers(parsed: &Parsed) -> bool {
+    let named = |name: &str| matches!(name, "ln" | "gln" | "mv" | "gmv");
+    !parsed.aliases.is_empty() || parsed.functions.iter().any(|f| named(f.name()))
+}
+
+/// The links `cmd`, run with `scope`, `made`, with what they lead to as the line spells it: an `ln`'s
+/// ([`spelled_leads`]), or those of a `mv` of one link of the line, `before` being what the line makes
+/// before it (`ln -s app tmp && mv -fT tmp current`). One that a `mv` may put in another folder leads
+/// elsewhere when its target is relative, so there nothing is known; nor is anything unless `known`
+/// ([`renames_link_makers`]).
+fn with_leads(
+    cmd: &SimpleCommand,
+    scope: &Scope,
+    made: Made,
+    before: &LineLinks,
+    known: bool,
+) -> Vec<(Made, Vec<String>)> {
+    if !known {
+        return vec![(made, Vec::new())];
+    }
+    let (links, within) = match made {
+        Made::At { links, within } if matches!(cmd.program().as_str(), "mv" | "gmv") => {
+            (links, within)
+        }
+        made => return vec![(made, spelled_leads(cmd, scope))],
+    };
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let mut operands = args.iter().filter(|w| !w.text.starts_with('-'));
+    let one = match (operands.next(), operands.next(), operands.next()) {
+        (Some(source), Some(_), None) => scope.texts(source),
+        _ => Vec::new(),
+    };
+    let source = match one.as_slice() {
+        [source] if !source.pattern => absolute(&source.text, scope.dir.as_deref()),
+        _ => None,
+    };
+    let leads = source.as_ref().and_then(|path| before.leads_of(path));
+    let leads = leads.unwrap_or_default().into_iter();
+    let leads: Vec<String> = leads.map(|to| to.to_string_lossy().into_owned()).collect();
+    let folder = source.as_deref().and_then(Path::parent);
+    let (stay, gone) = links.into_iter().partition(|link| link.parent() == folder);
+    let stay = Made::At {
+        links: stay,
+        within: Vec::new(),
+    };
+    let gone = Made::At {
+        links: gone,
+        within,
+    };
+    vec![(stay, leads), (gone, Vec::new())]
+}
+
 /// What `cmd`, an `ln` run with `scope`, makes its links lead to, as the line spells it; empty for
 /// another command, and where the hook cannot work out one of them.
 fn spelled_leads(cmd: &SimpleCommand, scope: &Scope) -> Vec<String> {
@@ -1804,9 +1848,12 @@ const UNPACKERS: &[&str] = &[
 /// What the commands of the line `parsed`, whose start sees `start`, do to links ([`LineLinks`]).
 pub(crate) fn line_links(parsed: &Parsed, start: &Scope) -> LineLinks {
     let mut links = LineLinks::default();
+    let known = !renames_link_makers(parsed);
     walk(parsed, start.clone(), &mut |cmd, _, scope| {
         if let Some(made) = link_maker(cmd, scope, &links.made) {
-            links.add(&made, &spelled_leads(cmd, scope), scope.dir.as_deref());
+            for (made, leads) in with_leads(cmd, scope, made, &links, known) {
+                links.add(&made, &leads, scope.dir.as_deref());
+            }
         }
         // Where typed code makes a link at a path it spells, a later `..` after it is taken at its
         // worst as after one `ln` makes.
@@ -1844,6 +1891,7 @@ impl LinksByThen {
         let mut found = LinksByThen::default();
         let own = own_level(parsed);
         let links_named = names_a_link(&parsed.source);
+        let known = !renames_link_makers(parsed);
         walk(parsed, start.clone(), &mut |cmd, streams, scope| {
             if !unread && only_may_link(cmd, links_named) {
                 return;
@@ -1853,7 +1901,9 @@ impl LinksByThen {
                 // Code that spells out where each of its links goes makes them there: that it may
                 // make others too counts with what the hook has not read.
                 if unread || !spells_each_link(cmd, scope) {
-                    links.add(&made, &spelled_leads(cmd, scope), scope.dir.as_deref());
+                    for (made, leads) in with_leads(cmd, scope, made, &found.line, known) {
+                        links.add(&made, &leads, scope.dir.as_deref());
+                    }
                 }
             }
             links.add_code(cmd, scope);
@@ -3072,6 +3122,19 @@ fn runs_a_container(cmd: &SimpleCommand) -> bool {
         && matches!(args.as_slice(), ["run", ..] | ["container", "run", ..])
 }
 
+/// [`may_make_links`], but for what an `ln` of the line makes, where the line says so itself.
+pub(crate) fn others_may_link(parsed: &Parsed) -> bool {
+    if !parsed.opaque_shell_scripts.is_empty() {
+        return true;
+    }
+    let rebinds = std::cell::OnceCell::new();
+    let mut others = parsed
+        .commands
+        .iter()
+        .filter(|cmd| !matches!(cmd.program().as_str(), "ln" | "gln"));
+    others.any(|cmd| may_make_link(parsed, cmd, &rebinds))
+}
+
 /// Whether `cmd`, a command of the line `parsed`, could make a link ([`may_make_links`]);
 /// `rebinds` keeps [`may_rebind`] of the line once it is read.
 fn may_make_link(
@@ -3523,7 +3586,7 @@ fn runs_by_name(word: &Word) -> bool {
 
 /// What a line changes about the programs its command substitutions run.
 #[derive(Debug, Default)]
-struct Retooled {
+pub(crate) struct Retooled {
     /// The names it gives a function or an alias.
     names: Vec<String>,
     /// It may have a name looked up in a folder of its own first.
@@ -3535,7 +3598,21 @@ struct Retooled {
 }
 
 impl Retooled {
-    fn of(parsed: &Parsed) -> Retooled {
+    /// [`known_source`] of `code`, a command substitution of the line, unless the line changes what a
+    /// program of it runs or prints: it gives a function or an alias its name, puts a folder of its
+    /// own ahead in PATH, or changes the settings of a tool asked for its folder. Every guard that
+    /// has the line asks here.
+    pub(crate) fn known_source(&self, code: &str) -> Option<KnownSource> {
+        let source = known_source(code)?;
+        let parsed = shell::parse(code);
+        let changed = parsed.commands.iter().any(|cmd| {
+            let program = cmd.program();
+            self.renames(&program) || (source == KnownSource::Own && self.sets(&program))
+        });
+        (!changed).then_some(source)
+    }
+
+    pub(crate) fn of(parsed: &Parsed) -> Retooled {
         let functions = parsed.functions.iter().map(|f| f.name().to_string());
         let mut found = Retooled {
             names: functions.collect(),

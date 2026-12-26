@@ -1196,7 +1196,8 @@ fn e2e_probe_rows_ask_in_the_secrets_hook() {
 #[cfg(unix)] // the `solana` stub is a #!/bin/sh script, which Windows cannot exec
 #[test]
 fn e2e_deadline_cannot_be_loosened() {
-    // A larger value is ignored (8 s stays the bound); the run itself is fast.
+    // A larger value is ignored (8 s stays the bound) but in a `test-hooks` build, which takes it
+    // up to 120 s; the run itself is fast, and its verdict stands either way.
     let bin = stub_solana(MAINNET_STUB);
     let project = TempDir::new("deadline-loose");
     let run = run_hook(

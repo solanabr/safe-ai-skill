@@ -236,8 +236,9 @@ const DOC_NAMES: &[&str] = &[
 /// a redaction marker where the file has a value ([`marker_over_value`]). The agent saw the value
 /// redacted in a tool result and copied the marker back (`wallet = "«redacted:ANCHOR_WALLET»"`,
 /// `declare_id!("«redacted:PROGRAM_ID»")`), which would destroy it. A new file, a newly added
-/// line, a line that already held a marker and docs ([`is_doc`]) have no opinion, so tests and
-/// tools that work with markers can be written.
+/// line, a line that already held a marker, a marker over a placeholder that holds no letter or
+/// digit (`…`), and docs ([`is_doc`]) have no opinion, so tests and tools that work with markers
+/// can be written.
 fn decide_marker_write(
     input: &serde_json::Map<String, Value>,
     file: &str,
@@ -307,7 +308,7 @@ fn written(input: &serde_json::Map<String, Value>, before: &str) -> Option<Strin
 
 /// The redaction marker that takes the place of a value when a file that reads `before` comes to
 /// read `after`. A line that holds a marker is new, and either:
-/// - the same line with some other text in the marker's place, and no marker, is gone; or
+/// - the same line with a value in the marker's place ([`reads_as`]), and no marker, is gone; or
 /// - it is how redaction shows `before` ([`redact::scrub_response`], the Read tool's view), and
 ///   `after` shows it no more often, so the value behind it is gone. This covers a value that
 ///   fills its line or spans several (a recovery phrase, a key array, a PEM block).
@@ -385,8 +386,9 @@ fn surplus<'a>(lines: &'a [String], other: &[String]) -> Vec<&'a str> {
         .collect()
 }
 
-/// Whether `value` is `line` with some text in the place of each of its markers. A line that is
-/// only markers says nothing about what stood there.
+/// Whether `value` is `line` with some text in the place of each of its markers, and that text
+/// could be a value: at least one piece holds a letter or a digit. A line that is only markers says
+/// nothing about what stood there, and a placeholder such as `…` stands for no value.
 fn reads_as(line: &str, value: &str) -> bool {
     let mut texts = Vec::new();
     let mut from = 0usize;
@@ -407,6 +409,7 @@ fn reads_as(line: &str, value: &str) -> bool {
     else {
         return false;
     };
+    let mut replaced = Vec::with_capacity(texts.len());
     for text in middle {
         let Some((skip, _)) = rest.char_indices().nth(1) else {
             return false;
@@ -414,9 +417,14 @@ fn reads_as(line: &str, value: &str) -> bool {
         let Some(at) = rest[skip..].find(text) else {
             return false;
         };
+        replaced.push(&rest[..skip + at]);
         rest = &rest[skip + at + text.len()..];
     }
+    replaced.push(rest);
     !rest.is_empty()
+        && replaced
+            .iter()
+            .any(|piece| piece.chars().any(char::is_alphanumeric))
 }
 
 /// Whether the new text of a Write (`content`), Edit (`new_string`), MultiEdit
@@ -906,6 +914,39 @@ mod tests {
             ("key = abc\n", "key = «redacted:…»\n"),
         ] {
             assert_eq!(over(before, after), None, "{before} -> {after}");
+        }
+    }
+
+    /// A marker over text that holds no letter or digit stands for no value: a placeholder in a
+    /// test's expected output. One over a value, short or beside such text, is still told.
+    #[test]
+    fn a_marker_over_a_placeholder_is_no_value() {
+        let over = |before: &str, after: &str| {
+            marker_over_value(before, after, Path::new("/nonexistent-project"))
+        };
+        for (before, after) in [
+            (
+                "assert_eq!(line, \"echo …\");",
+                "assert_eq!(line, \"echo ***REDACTED:code***\");",
+            ),
+            ("key = \"...\"", "key = \"«redacted:K»\""),
+            ("key = \"—\"", "key = \"***REDACTED:env***\""),
+        ] {
+            assert_eq!(over(before, after), None, "{before} -> {after}");
+        }
+        for (before, after, marker) in [
+            ("key = \"x\"", "key = \"«redacted:K»\"", "«redacted:K»"),
+            (
+                "url = postgres://…:pw@db/x",
+                "url = postgres://«redacted:U»:***REDACTED:env***@db/x",
+                "«redacted:U»",
+            ),
+        ] {
+            assert_eq!(
+                over(before, after).as_deref(),
+                Some(marker),
+                "{before} -> {after}"
+            );
         }
     }
 

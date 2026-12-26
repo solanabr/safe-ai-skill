@@ -4,6 +4,8 @@
 //! `cat "$HOME/$DIR/$F"` only what is spelled out counts. Such a part reads as [`UNSET`]. Any other
 //! source may name anything (`$(cat d.txt)`): the session may have written it a step earlier.
 
+use std::rc::Rc;
+
 use crate::context::shell::{Parsed, SimpleCommand, Step};
 use crate::gates::{secretpath, targets};
 
@@ -33,6 +35,8 @@ pub(crate) struct LineNames {
     unseen: bool,
     /// It may give positional parameters a value: it defines a function, or runs `set`.
     arguments: bool,
+    /// What it changes about the programs its substitutions run.
+    retooled: Option<Rc<targets::Retooled>>,
 }
 
 impl LineNames {
@@ -41,12 +45,14 @@ impl LineNames {
         names: Vec::new(),
         unseen: false,
         arguments: false,
+        retooled: None,
     };
 
     pub(crate) fn of(parsed: &Parsed) -> LineNames {
         let mut line = LineNames {
             unseen: parsed.sets_unseen,
             arguments: !parsed.functions.is_empty(),
+            retooled: Some(Rc::new(targets::Retooled::of(parsed))),
             ..LineNames::NEW
         };
         for step in &parsed.steps {
@@ -177,7 +183,11 @@ impl LineNames {
                     .and_then(|code| code.strip_suffix('`'))
             });
         if let Some(code) = code {
-            return targets::known_source(code).is_some();
+            let source = match &self.retooled {
+                Some(line) => line.known_source(code),
+                None => targets::known_source(code),
+            };
+            return source.is_some();
         }
         let inner = spelled.trim_start_matches('$');
         let inner = inner

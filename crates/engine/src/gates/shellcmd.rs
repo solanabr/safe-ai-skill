@@ -74,7 +74,18 @@ fn escape_verdict(command: &str, policy: &Policy) -> Option<Verdict> {
 /// ([`recovered_verdict`]) and `git submodule foreach` / `rebase --exec` strings judged by
 /// [`inner_verdict`]. The strictest wins; on a tie the later one.
 pub fn tier_verdict(command: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(command, cwd, policy, dir, Level::Top, Origin::Line)
+    verdicts(command, cwd, policy, dir, Level::Top, Origin::Line, false)
+}
+
+/// [`tier_verdict`] for the hook that decides `command`: a gate's deny is kept for the hook's
+/// deadline as soon as the gate reaches it, not once the list ends ([`crate::reached`]).
+pub fn hook_tier_verdict(
+    command: &str,
+    cwd: &Path,
+    policy: &Policy,
+    dir: &DataDir,
+) -> Option<Verdict> {
+    verdicts(command, cwd, policy, dir, Level::Top, Origin::Line, true)
 }
 
 /// [`tier_verdict`] without the nested commands, for a caller that walks them itself and says where
@@ -86,13 +97,13 @@ pub fn flat_verdict(
     dir: &DataDir,
     origin: Origin,
 ) -> Option<Verdict> {
-    verdicts(command, cwd, policy, dir, Level::Flat, origin)
+    verdicts(command, cwd, policy, dir, Level::Flat, origin, false)
 }
 
 /// A command text found inside another one (a decoded payload, a `git submodule foreach` or
 /// `rebase --exec` string), judged by every Bash gate as if it had been typed.
 pub fn inner_verdict(text: &str, cwd: &Path, policy: &Policy, dir: &DataDir) -> Option<Verdict> {
-    verdicts(text, cwd, policy, dir, Level::Inner, Origin::Part)
+    verdicts(text, cwd, policy, dir, Level::Inner, Origin::Part, false)
 }
 
 /// An encoded payload piped or eval'd into a shell, decoded and judged by [`inner_verdict`];
@@ -202,7 +213,15 @@ pub fn recovered_verdict(
     let run_by_anchor = anchor.iter().flat_map(|run| {
         let at = run.dir.as_path();
         [
-            verdicts(&run.text, at, policy, dir, Level::Inner, Origin::Part),
+            verdicts(
+                &run.text,
+                at,
+                policy,
+                dir,
+                Level::Inner,
+                Origin::Part,
+                false,
+            ),
             encoded_verdict(&run.text, at, policy, dir),
         ]
         .map(|v| v.map(|v| run_by(v, &run.source)))
@@ -212,7 +231,15 @@ pub fn recovered_verdict(
     let run_by_file = shells.iter().flat_map(|run| {
         let at = run.dir.as_path();
         [
-            verdicts(&run.text, at, policy, dir, Level::Inner, Origin::Part),
+            verdicts(
+                &run.text,
+                at,
+                policy,
+                dir,
+                Level::Inner,
+                Origin::Part,
+                false,
+            ),
             encoded_verdict(&run.text, at, policy, dir),
         ]
         .map(|v| v.map(|v| run_by(v, &run.source)))
@@ -221,7 +248,15 @@ pub fn recovered_verdict(
     let launched = launched_commands(command, &scripts);
     let run_by_code = launched.iter().flat_map(|line| {
         [
-            verdicts(line, cwd, policy, dir, Level::Inner, Origin::Launched),
+            verdicts(
+                line,
+                cwd,
+                policy,
+                dir,
+                Level::Inner,
+                Origin::Launched,
+                false,
+            ),
             encoded_verdict(line, cwd, policy, dir),
         ]
     });
@@ -230,7 +265,15 @@ pub fn recovered_verdict(
             .iter()
             .flat_map(|script| {
                 [
-                    verdicts(script, cwd, policy, dir, Level::Inner, Origin::Script),
+                    verdicts(
+                        script,
+                        cwd,
+                        policy,
+                        dir,
+                        Level::Inner,
+                        Origin::Script,
+                        false,
+                    ),
                     encoded_verdict(script, cwd, policy, dir),
                 ]
             })
@@ -297,7 +340,9 @@ fn rank(v: &Verdict) -> u8 {
     }
 }
 
-/// The list. Its order is the tie order of [`strictest`], kept as the entries had it.
+/// The list. Its order is the tie order of [`strictest`], kept as the entries had it. With `keep`,
+/// each gate's deny is kept for the hook's deadline as the gate reaches it ([`crate::reached`]):
+/// the list's verdict, the strictest, is then a deny too.
 fn verdicts(
     command: &str,
     cwd: &Path,
@@ -305,6 +350,7 @@ fn verdicts(
     dir: &DataDir,
     level: Level,
     origin: Origin,
+    keep: bool,
 ) -> Option<Verdict> {
     let tier = policy.tier();
     // Values of variables are read from the project's env files ([`envread::is_secret_variable`]).
@@ -312,41 +358,45 @@ fn verdicts(
     // Each folder the gates look into is listed once ([`crate::localfs::listed`]).
     let _listings = crate::localfs::Listings::enter();
     let mut all = Vec::with_capacity(16);
+    let mut add = |verdict: Option<Verdict>| {
+        if keep {
+            crate::reached::note(&verdict);
+        }
+        all.push(verdict);
+    };
     if level == Level::Inner {
         let solana = policy.solana() && origin != Origin::Launched;
         let ctx = Context::build_gated(command, cwd, Some(dir), solana);
-        all.push(decision_verdict(
+        add(decision_verdict(
             bash::decide_inner(command, &ctx, &solana_at(policy, solana)).0,
         ));
-        all.push(decision_verdict(secrets::decide(command, cwd, policy)));
+        add(decision_verdict(secrets::decide(command, cwd, policy)));
     }
-    all.push(escape_verdict(command, policy));
-    all.extend([
-        wallet::decide_bash(command, cwd, policy, tier),
-        match level {
-            Level::Inner => creddump::decide(command, cwd, policy, tier),
-            Level::Top | Level::Flat => creddump::decide_typed(command, cwd, policy, tier),
-        },
-        envwrite::decide_cli(command, cwd, policy, tier),
-        exfil::decide_bash(command, cwd, policy, tier),
-        bash::memo_verdict(command),
-        fetchexec::decide(command, cwd, policy, tier),
-        publish::decide(command, cwd, policy, tier),
-        tamper::decide_bash_writes(command, cwd, policy, tier),
-        locks::decide_bash(command, cwd, tier),
-        envread::decide_bash(command, cwd),
-    ]);
+    add(escape_verdict(command, policy));
+    add(wallet::decide_bash(command, cwd, policy, tier));
+    add(match level {
+        Level::Inner => creddump::decide(command, cwd, policy, tier),
+        Level::Top | Level::Flat => creddump::decide_typed(command, cwd, policy, tier),
+    });
+    add(envwrite::decide_cli(command, cwd, policy, tier));
+    add(exfil::decide_bash(command, cwd, policy, tier));
+    add(bash::memo_verdict(command));
+    add(fetchexec::decide(command, cwd, policy, tier));
+    add(publish::decide(command, cwd, policy, tier));
+    add(tamper::decide_bash_writes(command, cwd, policy, tier));
+    add(locks::decide_bash(command, cwd, tier));
+    add(envread::decide_bash(command, cwd));
     match level {
         Level::Top => {
-            all.push(encoded_verdict(command, cwd, policy, dir));
-            all.push(recovered_verdict(command, cwd, policy, dir));
-            all.push(line_values_verdict(command, cwd, policy, dir));
+            add(encoded_verdict(command, cwd, policy, dir));
+            add(recovered_verdict(command, cwd, policy, dir));
+            add(line_values_verdict(command, cwd, policy, dir));
         }
-        Level::Flat => all.push(encoded_at_tier(command, tier)),
+        Level::Flat => add(encoded_at_tier(command, tier)),
         Level::Inner => {}
     }
     // Only a line the agent typed runs in `cwd` for sure.
-    all.push(match origin {
+    add(match origin {
         Origin::Line => gitguard::decide_line(command, cwd, policy, tier),
         Origin::Part | Origin::Launched | Origin::Script => {
             gitguard::decide(command, cwd, policy, tier)
@@ -359,29 +409,25 @@ fn verdicts(
             .into_iter()
             .chain(sshdir::config_commands(command, cwd));
         for inner in inners {
-            all.push(inner_verdict(&inner, cwd, policy, dir));
+            add(inner_verdict(&inner, cwd, policy, dir));
         }
     }
-    all.extend([
-        containers::decide(command, cwd, policy, tier),
-        keyfiles::decide_bash(command, cwd, tier),
-        volumes::decide(command, cwd, policy, tier),
-        // Before the kill guard: on a tie the later, more specific reason is the one shown.
-        system::decide(command, cwd, policy, tier),
-        kill::decide(command, cwd, policy, tier),
-    ]);
+    add(containers::decide(command, cwd, policy, tier));
+    add(keyfiles::decide_bash(command, cwd, tier));
+    add(volumes::decide(command, cwd, policy, tier));
+    // Before the kill guard: on a tie the later, more specific reason is the one shown.
+    add(system::decide(command, cwd, policy, tier));
+    add(kill::decide(command, cwd, policy, tier));
     if origin != Origin::Script {
-        all.extend([
-            sshdir::decide_bash(command, cwd, policy, tier),
-            history::decide_bash(command, cwd, policy, tier),
-            wipe::decide(
-                command,
-                cwd,
-                policy,
-                tier,
-                matches!(origin, Origin::Part | Origin::Launched),
-            ),
-        ]);
+        add(sshdir::decide_bash(command, cwd, policy, tier));
+        add(history::decide_bash(command, cwd, policy, tier));
+        add(wipe::decide(
+            command,
+            cwd,
+            policy,
+            tier,
+            matches!(origin, Origin::Part | Origin::Launched),
+        ));
     }
     strictest(all)
 }

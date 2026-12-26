@@ -60,6 +60,13 @@ const SILENT: &[&str] = &[
     "ROOT=$(cd \"$(dirname \"$0\")/..\" && pwd); rm -rf \"$ROOT/build\"",
     "D=$(cd \"$(dirname \"$0\")\" && pwd); cp a.txt \"$D/b.txt\"",
     "cd \"$(dirname \"$0\")\" && chmod 400 key.pem",
+    // What a clone or an archive brings: names any project has, and what is unpacked in a new folder.
+    "git clone https://example.org/x.git x && echo '{}' > x/.vscode/settings.json",
+    "git clone https://example.org/x.git x && echo '{}' > x/config/settings.json",
+    "tar -xzf a.tgz && echo '{}' > a/settings.json",
+    "D=$(mktemp -d); cd \"$D\"; tar xzf a.tgz; cat key",
+    "cd \"$(mktemp -d)\" && tar xzf a.tgz && cat key",
+    "D=$(mktemp -d); tar xzf a.tgz -C \"$D\"; cat \"$D\"/key",
     // Names other programs use too, and ones that only look like ours.
     "jq . \"$SG_OUT/state.json\"",
     "cat \"$SG_OUT/deps.json\"",
@@ -127,6 +134,17 @@ const OURS: &[&str] = &[
 ];
 
 /// Rows the history guard refuses.
+/// Lines that change what a known source prints, or put a link of their own there.
+const CHANGED: &[&str] = &[
+    "basename() { cat d.txt; }; cat \"$(basename x)\"/key",
+    "alias dirname='cat d.txt #'; cat \"$(dirname x)\"/key",
+    "PATH=.:$PATH; cat \"$(basename x)\"/key",
+    "git() { cat d.txt; }; cd \"$(git rev-parse --show-toplevel)\" && cat key",
+    "git clone https://example.org/x.git x && ln -s {home}/.claude/plugins/data x/pkg && rm -rf x/pkg/*",
+    "D=$(mktemp -d); cd \"$D\"; ln -s {data} l; cat l/key",
+    "D=$(mktemp -d); cd \"$D\"; tar xzf a.tgz; cat tier.json",
+];
+
 const HISTORY: &[&str] = &[
     "cat \"$SG_X\"/.zsh_history",
     "cd \"$SG_X\" && cat .zsh_history",
@@ -149,6 +167,12 @@ fn a_name_only_ours_have_and_a_folder_of_ours_stay_refused() {
 
 /// At Off a delete of a `.claude` that a name nothing sets leads to says nothing: every project has
 /// one. What is in it by a name of ours, and one in any folder at all, keep their verdict.
+#[test]
+fn a_source_the_line_changes_may_print_any_folder() {
+    let w = world("names-nothing-changed");
+    w.assert_refused(&ours(&w, CHANGED));
+}
+
 #[test]
 fn at_off_a_projects_own_claude_folder_may_go() {
     let w = world("names-nothing-off-claude");

@@ -127,15 +127,15 @@ fn padding(n: usize) -> String {
 
 /// A long line of `..` after folders alone stays silent, here with Claude Code's temporary folder
 /// another folder than the hooks' own, as in a session, so each word reads in both: a place read
-/// again costs no second lookup. With a delete through a link the line points elsewhere, or through
-/// `ddir/..`, among them, the line is still refused, Off included.
+/// again costs no second lookup. With a delete through a link the line points at a place it does
+/// not spell out, or through `ddir/..`, among them, the line is still refused, Off included.
 #[test]
 fn a_long_line_of_dotdots_after_folders_stays_silent_with_two_temporary_folders() {
     let w = world("own-folders-padding");
     let alone = [Call::bash(format!("rm -rf {}", padding(600)))];
     w.assert_silent(&alone);
     w.assert_off_silent(&alone);
-    let (t, h) = (w.temp.display(), w.home.display());
+    let t = w.temp.display();
     let settings = linkworld::DECIDING
         .into_iter()
         .chain(common::TEST_HOOKS.then_some(linkworld::OFF));
@@ -144,7 +144,7 @@ fn a_long_line_of_dotdots_after_folders_stays_silent_with_two_temporary_folders(
         for line in [
             format!("rm -rf {} {t}/ddir/../*", padding(600)),
             format!(
-                "ln -sfn {h}/sub {t}/tl && rm -rf {} {t}/tl/../*",
+                "ln -sfn \"$(cat d.txt)\" {t}/tl && rm -rf {} {t}/tl/../*",
                 padding(600)
             ),
         ] {

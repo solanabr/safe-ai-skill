@@ -37,8 +37,8 @@ use safe_ai_skill::statefile::Loaded;
 use safe_ai_skill::tierstate::{self, Plan};
 use safe_ai_skill::told::{self, About};
 use safe_ai_skill::{
-    adapt, adapt_opencode, grants, headless, migrate, notice, platform, promptguard, redact,
-    refusals, registry, relax, sandbox, session, verify,
+    adapt, adapt_opencode, grants, headless, migrate, notice, platform, promptguard, reached,
+    redact, refusals, registry, relax, sandbox, session, verify,
 };
 
 mod help;
@@ -78,11 +78,25 @@ const MALFORMED_REASON: &str =
 /// ([`Unfinished`]), well before Claude Code's hook timeout.
 const GATE_DEADLINE: Duration = Duration::from_secs(8);
 
-/// Env var that may shorten (never lengthen) [`GATE_DEADLINE`], in milliseconds.
+/// Env var that may shorten [`GATE_DEADLINE`], in milliseconds. Only a `test-hooks` build lets it
+/// lengthen it too, up to [`TEST_DEADLINE_CAP`].
 const DEADLINE_ENV: &str = "SAFE_AI_SKILL_DEADLINE_MS";
 
 /// Lowest deadline [`DEADLINE_ENV`] can set outside unit tests.
 const DEADLINE_FLOOR: Duration = Duration::from_secs(2);
+
+/// Test-only: the highest deadline [`DEADLINE_ENV`] can set in a `test-hooks` build, so an
+/// end-to-end test on a busy machine can give a slow line the time it needs without the deadline's
+/// ask standing in for its verdict. Never read in a release build.
+const TEST_DEADLINE_CAP: Duration = Duration::from_secs(120);
+
+/// Highest deadline [`DEADLINE_ENV`] can set: [`GATE_DEADLINE`], or [`TEST_DEADLINE_CAP`] in a
+/// `test-hooks` build.
+const DEADLINE_CAP: Duration = if cfg!(feature = "test-hooks") {
+    TEST_DEADLINE_CAP
+} else {
+    GATE_DEADLINE
+};
 
 /// Stack size of the gate worker thread.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -285,13 +299,14 @@ fn main() -> ExitCode {
     }
 }
 
-/// [`GATE_DEADLINE`], shortened by [`DEADLINE_ENV`] when it is set lower (a `test-hooks` build
-/// may replace it: [`safe_ai_skill::gate::allowance`]).
+/// [`GATE_DEADLINE`], shortened by [`DEADLINE_ENV`] when it is set lower, or in a `test-hooks`
+/// build set by it ([`DEADLINE_CAP`]); a `test-hooks` build may also replace it
+/// ([`safe_ai_skill::gate::allowance`]).
 fn gate_deadline() -> Duration {
     safe_ai_skill::gate::allowance(deadline_from(std::env::var(DEADLINE_ENV).ok().as_deref()))
 }
 
-/// The deadline for a [`DEADLINE_ENV`] value: milliseconds, capped at [`GATE_DEADLINE`] and
+/// The deadline for a [`DEADLINE_ENV`] value: milliseconds, capped at [`DEADLINE_CAP`] and
 /// floored at [`DEADLINE_FLOOR`] (outside unit tests), so the environment cannot cut a gate
 /// short enough to turn its deny into the deadline's ask.
 fn deadline_from(value: Option<&str>) -> Duration {
@@ -303,7 +318,7 @@ fn deadline_from(value: Option<&str>) -> Duration {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
-        .map_or(GATE_DEADLINE, |d| d.clamp(floor, GATE_DEADLINE))
+        .map_or(GATE_DEADLINE, |d| d.clamp(floor, DEADLINE_CAP))
 }
 
 /// Whether `sub` with `rest` runs as a client's hook, not as a command a person types.
@@ -369,17 +384,21 @@ fn record_decision(decision: &Decision) {
     }
 }
 
-/// What the deadline emits: the gate's deny if it already reached one, else an `ask` with
-/// `reason` (a `deny` when headless).
+/// What the deadline emits: the gate's deny if it already decided one, else the deny one of its
+/// checks already reached, which the gate's decision would have kept ([`reached`]), else an `ask`
+/// with `reason` (a `deny` when headless). Nothing is drawn or counted.
 fn deadline_decision(reason: &str) -> Decision {
     match DECIDED.lock().ok().and_then(|slot| slot.clone()) {
         Some(deny @ Decision::Deny { .. }) => deny,
-        _ => headless::apply(
-            Decision::Ask {
-                reason: reason.to_string(),
-            },
-            headless::detect(),
-        ),
+        _ => match reached::reached() {
+            Some(reason) => Decision::Deny { reason },
+            None => headless::apply(
+                Decision::Ask {
+                    reason: reason.to_string(),
+                },
+                headless::detect(),
+            ),
+        },
     }
 }
 
@@ -1478,16 +1497,23 @@ fn cmd_gate_bash() -> ExitCode {
         let (decision, meta) = safe_ai_skill::gates::bash::over_cap(&effective);
         return finish_pretooluse(decision, &meta, &effective, &dir, &input, &raw);
     }
+    // Each check's deny is kept for the deadline as soon as it is reached ([`reached`]): the
+    // context's read of the Solana CLI config and the later checks may be slow.
+    let nested_verdict = shellcmd::nested_claude_verdict(nested, effective.tier());
+    reached::note(&nested_verdict);
     let ctx = Context::build_gated(command, &cwd, None, effective.solana());
     let (decision, meta) = safe_ai_skill::gates::bash::decide(command, &ctx, &effective);
+    reached::note_decision(&decision);
     // Default-wallet destruction is joined here too, so the commands the fast path passes on
     // (keygen, file-clobbering programs, redirections) get it from this `onFailure: block`
     // entry as well as from `gate-bash-secrets`. So is every gate's verdict on the shell code
     // the command hands a shell, as on a decoded payload.
     let wallet_verdict = wallet::decide_bash(command, &cwd, &effective, effective.tier());
-    let nested_verdict = shellcmd::nested_claude_verdict(nested, effective.tier());
+    reached::note(&wallet_verdict);
     let encoded_verdict = shellcmd::encoded_verdict(command, &cwd, &effective, &dir);
+    reached::note(&encoded_verdict);
     let recovered_verdict = shellcmd::recovered_verdict(command, &cwd, &effective, &dir);
+    reached::note(&recovered_verdict);
     let (decision, meta) = join_tier(
         strictest([
             wallet_verdict,
@@ -1528,13 +1554,18 @@ fn cmd_gate_bash_secrets() -> ExitCode {
         return finish_blocked_pack(deny, &effective, &dir, &input, &raw);
     }
     // Every Bash-command tier gate (one shared list); the strictest joins the secrets decision.
-    let tier_verdict = shellcmd::tier_verdict(command, &cwd, &effective, &dir);
+    // Each deny is kept for the deadline as soon as it is reached ([`reached`]).
+    let tier_verdict = shellcmd::hook_tier_verdict(command, &cwd, &effective, &dir);
     // Grok Build's own config and hook switches, under every host ([`grokfiles`]).
-    let tier_verdict = strictest([tier_verdict, grokfiles::decide_bash(command, &cwd, tier)]);
+    let grok_verdict = grokfiles::decide_bash(command, &cwd, tier);
+    reached::note(&grok_verdict);
+    let tier_verdict = strictest([tier_verdict, grok_verdict]);
+    let secret_decision = safe_ai_skill::gates::secrets::decide(command, &cwd, &effective);
+    reached::note_decision(&secret_decision);
     // Secret reads are always a hard guard. A solana command the bash gate's `if` filters miss
     // is decided here too, under the bash gate's own meta.
     let (decision, meta) = safe_ai_skill::gates::bash::with_indirection_prefilter(
-        safe_ai_skill::gates::secrets::decide(command, &cwd, &effective),
+        secret_decision,
         GateMeta::new(Scope::SecretRead, true),
         command,
         &cwd,
@@ -4846,11 +4877,16 @@ mod tests {
     }
 
     #[test]
-    fn deadline_env_only_shortens() {
+    fn deadline_env_only_shortens_but_in_a_test_hooks_build() {
         assert_eq!(deadline_from(None), GATE_DEADLINE);
         assert_eq!(deadline_from(Some("250")), Duration::from_millis(250));
-        assert_eq!(deadline_from(Some("999999999")), GATE_DEADLINE);
         assert_eq!(deadline_from(Some("soon")), GATE_DEADLINE);
+        let (longer, longest) = match cfg!(feature = "test-hooks") {
+            true => (Duration::from_secs(30), TEST_DEADLINE_CAP),
+            false => (GATE_DEADLINE, GATE_DEADLINE),
+        };
+        assert_eq!(deadline_from(Some("30000")), longer);
+        assert_eq!(deadline_from(Some("999999999")), longest);
     }
 
     fn trusted_dir_with_transfer_grant(tag: &str) -> DataDir {

@@ -2447,6 +2447,10 @@ fn marker_world() -> World {
             "tests/redact_test.rs",
             "fn shows_a_marker() {\n    assert!(out.contains(\"«redacted:API_KEY»\"));\n}\n".to_string(),
         ),
+        (
+            "tests/placeholder_test.rs",
+            "fn shows_a_code() {\n    assert_eq!(line, \"echo …\");\n}\n".to_string(),
+        ),
         ("README.md", "Key: abc123\n".to_string()),
         ("guide.rst", "Key: abc123\n".to_string()),
         ("guide.adoc", "Key: abc123\n".to_string()),
@@ -2562,8 +2566,8 @@ fn a_value_marker_alone_on_its_line_is_told_from_an_addition() {
 }
 
 /// Everything else that holds a marker has no opinion: a new file, a newly added line, a line
-/// that already held one, a mention that is not a marker, and docs (`.md`, `.rst`, `.adoc` and a
-/// `.txt` named like one).
+/// that already held one, a marker over a placeholder that holds no value, a mention that is not
+/// a marker, and docs (`.md`, `.rst`, `.adoc` and a `.txt` named like one).
 #[test]
 fn other_writes_of_a_marker_have_no_opinion() {
     let w = marker_world();
@@ -2602,6 +2606,11 @@ fn other_writes_of_a_marker_have_no_opinion() {
         write(
             "Anchor.toml",
             "[provider]\ncluster = \"devnet\"\nwallet = \"«redacted:…»\"\n",
+        ),
+        // A marker over a placeholder that holds no value.
+        (
+            "Edit",
+            json!({ "file_path": file("tests/placeholder_test.rs"), "old_string": "\"echo …\"", "new_string": "\"echo ***REDACTED:code***\"" }),
         ),
         write("README.md", "Key: «redacted:API_KEY»\n"),
         write("guide.rst", "Key: «redacted:API_KEY»\n"),

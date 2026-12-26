@@ -797,10 +797,18 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
     // What an archive or a clone may hold counts too: a name only ours have, below it.
     let mut by_then = targets::LinksByThen::new(&parsed, &start, true);
     let mut pass = start.pass();
+    // What a `..` may step back from, and what the line spells of where its links lead, at tier Off
+    // too.
+    let all_back = match links {
+        Links::All => all_made.clone(),
+        Links::There if targets::may_make_links(&parsed) => secretpath::Made::of(&parsed, cwd),
+        Links::There => secretpath::Made::default(),
+    };
     let line = LinkedLine {
         protected,
         resolved: OnceCell::new(),
         made: RefCell::new(all_made.clone()),
+        back: RefCell::new(all_back.clone()),
         parsed: &parsed,
         lists: OnceCell::new(),
         any_names: links == Links::All,
@@ -816,18 +824,19 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
     let mut found = None;
     // Where each `cd` of the line takes it, and what that says of a path there ([`Went`]).
     let mut cds: ByCd<Went> = ByCd::default();
-    // At tier Off, what the line makes or points elsewhere, for a `..` after it.
-    let made_here: OnceCell<secretpath::Made> = OnceCell::new();
     let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
         if found.is_some() {
             return;
         }
+        if std::mem::replace(&mut pass, scope.pass()) != scope.pass() {
+            by_then.restart();
+        }
+        by_then.reach(streams);
         if links == Links::All {
-            if std::mem::replace(&mut pass, scope.pass()) != scope.pass() {
-                by_then.restart();
-            }
-            by_then.reach(streams);
             line.made.replace(all_made.by_then(&by_then));
+        }
+        if all_back.any() {
+            line.back.replace(all_back.by_then(&by_then));
         }
         let went = cds.at(scope);
         let through = went.through;
@@ -870,6 +879,17 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
             unnamed.extend(texts.map(|text| Word::spelled(text)));
         }
         let here = through.then_some(beyond.as_path());
+        // What a folder that takes ours with it holds.
+        let holds = |protected: &Protected| {
+            let mut own = own_folders(protected).into_iter();
+            own.find_map(|path| protected_kind(&path, protected, Names::Live))
+        };
+        // What the command removes or moves away with all below it.
+        let feeds = feeds_deleter(&parsed, cmd);
+        let removed = match dotdot || named || all_back.any() {
+            true => removed_words(cmd, feeds),
+            false => Vec::new(),
+        };
         let scopes = || match elsewhere.is_empty() {
             true => std::slice::from_ref(scope).iter(),
             false => elsewhere.iter(),
@@ -890,20 +910,58 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
                 false => Vec::new(),
             };
             // A link that is there but that the line points elsewhere first
-            // (`ln -sfn ~/sub tl && rm -rf tl/../*`): at Off the `..` after it is taken at its
-            // worst, as above it, once a command before this one or this one could make a link.
-            if dotdot && links == Links::There && scope.links_may() {
-                let made = made_here.get_or_init(|| secretpath::Made::of(&parsed, cwd));
-                landings.extend(made_landings(word, scope, made));
+            // (`ln -sfn "$(cat d)" tl && rm -rf tl/../*`): at Off the `..` after it is taken at its
+            // worst, as above it, once a command before this one or this one could make a link. At
+            // every tier for what the command removes.
+            let removes = removed.contains(&word.text);
+            // Through a link the line points at Claude Code's config folder or into it: `ln -s
+            // ~/.claude nl && mv nl/plugins k2`.
+            if removes && line.back.borrow().any() {
+                let places = spelled_places(word, scope, &line.back.borrow());
+                if places.iter().any(|place| takes_own_at(place, resolved())) {
+                    found = holds(resolved()).map(|kind| holds_reason(&word.text, kind));
+                    return;
+                }
             }
-            if folder(&word.text) {
+            let back = match dotdot {
+                true => made_landing(word, scope, &line.back.borrow()),
+                false => None,
+            };
+            // One only an archive or a clone may hold takes no folder of ours with it.
+            let brought = match &back {
+                Some((_, own)) => !own,
+                None => line.back.borrow().only_brought(),
+            };
+            let counts = match links {
+                Links::There => scope.links_may(),
+                Links::All => removes && !brought,
+            };
+            let back = back.filter(|_| counts);
+            landings.extend(back.map(|(tail, _)| Landing::Unknown { tail }));
+            // Where the line spells out where that link leads, there.
+            if dotdot && (links == Links::All || scope.links_may()) {
+                led_landings(word, scope, &line.back.borrow(), &mut landings);
+            }
+            if folder(&word.text) || removes {
                 let tail = beyond_here(word, here, left.as_deref());
                 landings.extend(tail.map(|tail| Landing::Unknown { tail }));
             }
             let mut places = Vec::new();
             for landing in landings {
                 match landing {
+                    // Claude Code's config folder, or one between it and ours, takes ours with it
+                    // as it does spelled out: `ln -sfn ~/sub tl && mv tl/../.claude k2`.
+                    Landing::Moved(path) if removes && takes_own_at(&path, resolved()) => {
+                        found = holds(resolved()).map(|kind| holds_reason(&word.text, kind));
+                        return;
+                    }
                     Landing::Moved(path) => places.push(normalize_path(&path.to_string_lossy())),
+                    Landing::Unknown { tail }
+                        if removes && !brought && takes_own(&tail, resolved()) =>
+                    {
+                        found = holds(resolved()).map(|kind| holds_reason(&word.text, kind));
+                        return;
+                    }
                     Landing::Unknown { tail } => {
                         places.extend(unplaced(&tail, Below::Link, resolved()));
                         // Into a folder that cannot be placed: each name the copy puts there, as
@@ -941,10 +999,7 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
         }
         // The program a command runs is not a file it reads or writes: the binary run by its
         // cache path is read-only use, and the text scan judges a run of it.
-        let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
-        let feeds = at.is_some_and(|at| crate::gates::finddelete::feeds_deleter(&parsed, at));
         let ended = ended_words(cmd, feeds);
-        let removed = removed_words(cmd, feeds);
         let unentered = unentered_words(cmd);
         for (word, whole) in opened_words(cmd, &written) {
             let takes = Takes {
@@ -995,6 +1050,9 @@ struct Went {
     through: bool,
     beyond: PathBuf,
     left: Option<PathBuf>,
+    /// Where that `..` leads by what the line spells for its link, when something else may make the
+    /// link too ([`secretpath::Made::spelled_places`]).
+    at: Vec<PathBuf>,
 }
 
 impl Went {
@@ -1020,7 +1078,11 @@ impl Went {
     fn scopes<'a>(&self, scope: &targets::Scope<'a>) -> Vec<targets::Scope<'a>> {
         match &self.folder {
             Folder::Among(folders) => folders.iter().map(|dir| scope_in(scope, dir)).collect(),
-            _ if self.lost(scope) => vec![secretpath::unplaced_scope(scope)],
+            _ if self.lost(scope) => {
+                let at = self.at.iter().map(|dir| scope_in(scope, dir));
+                let unplaced = std::iter::once(secretpath::unplaced_scope(scope));
+                unplaced.chain(at).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -1030,13 +1092,40 @@ impl Went {
         let target = cmd.words.iter().skip(1).find(|w| !w.text.starts_with('-'));
         let relative = target.is_some_and(|w| !w.text.starts_with(['/', '~', '$']));
         let holds = |path: &Path| near_own(path, line.protected);
-        let folder = folder_after(cmd, scope, &line.names, &self.folder, &holds);
-        let dotdot = match folder {
+        let mut folder = folder_after(cmd, scope, &line.names, &self.folder, &holds);
+        let mut dotdot = match folder {
             Folder::Unset(_) => None,
             _ => secretpath::cd_through_unplaced_dotdot(cmd, scope),
         };
+        // `cd -P` steps back from where a link leads: one the line points elsewhere first counts at
+        // its worst there too. So does each `cd` after `set -P`.
+        let physical = cd_is_physical(cmd) || line.parsed.commands.iter().any(sets_physical);
+        let counts = physical && (line.any_names || scope.links_may());
+        let mut at = Vec::new();
+        if let Some(target) = target.filter(|_| counts) {
+            let made = line.back.borrow();
+            let places = spelled_places(target, scope, &made).into_iter();
+            let places: Vec<PathBuf> = places.map(|path| lexical_path(&path)).collect();
+            match made_landing(target, scope, &made) {
+                Some((tail, true)) => {
+                    folder = Folder::Anywhere;
+                    dotdot = dotdot.or(Some(tail));
+                    at = places;
+                }
+                // There alone, when the line spells it out.
+                None if targets::names_parent(&target.text) && !places.is_empty() => {
+                    folder = Folder::Among(places);
+                    dotdot = None;
+                }
+                _ => {}
+            }
+        }
         let through =
             folder == Folder::Anywhere && (dotdot.is_some() || (self.through && relative));
+        if let Some(target) = target.filter(|_| dotdot.is_none() && through) {
+            let inner = self.at.iter().map(|dir| dir.join(&target.text));
+            at = inner.map(|path| lexical_path(&path)).collect();
+        }
         let beyond = match (dotdot, target) {
             (Some(tail), _) => tail,
             (None, Some(target)) if self.through && through => {
@@ -1049,6 +1138,7 @@ impl Went {
             through,
             beyond,
             left: self.through.then(|| self.beyond.clone()),
+            at,
         }
     }
 }
@@ -1106,6 +1196,8 @@ struct LinkedLine<'a> {
     resolved: OnceCell<Protected>,
     /// What the line makes ([`secretpath::Made`]), as the command being judged finds it.
     made: RefCell<secretpath::Made>,
+    /// The same at every tier, for a `..` that steps back from a link ([`made_landing`]).
+    back: RefCell<secretpath::Made>,
     parsed: &'a shell::Parsed,
     /// Whether the line only lists names and sizes, read on first use.
     lists: OnceCell<bool>,
@@ -1687,36 +1779,162 @@ fn past_start(rest: &Path) -> PathBuf {
         .collect()
 }
 
-/// Where `word`, for a command that sees `scope`, lands when a `..` in it follows a part the line
-/// makes or points elsewhere ([`secretpath::Made`]): the rest after that `..` ([`past_start`]),
-/// which may be anywhere, whatever a link there now or the one the line spells leads to
-/// (`ln -sfn ~/sub "$TMPDIR"/tl && rm -rf "$TMPDIR"/tl/../*`).
-fn made_landings(word: &Word, scope: &targets::Scope, made: &secretpath::Made) -> Vec<Landing> {
-    if !word.dynamic && !targets::names_parent(&word.text) {
+/// Where `word`, for a command that sees `scope`, lands when a `..` in it, or in where a link of the
+/// line leads, follows a part the line makes or points at a place it does not spell out
+/// ([`secretpath::Made::steps_back`]): the rest after that `..` ([`past_start`]), which may be
+/// anywhere, whatever a link there now leads to
+/// (`ln -sfn "$(cat d)" "$TMPDIR"/tl && rm -rf "$TMPDIR"/tl/../*`), and whether the link may be the
+/// line's own.
+fn made_landing(
+    word: &Word,
+    scope: &targets::Scope,
+    made: &secretpath::Made,
+) -> Option<(PathBuf, bool)> {
+    if !made.any() {
+        return None;
+    }
+    let mut paths = spelled_paths(word, scope).into_iter();
+    let (rest, own) = paths.find_map(|path| made.steps_back(&path))?;
+    Some((past_start(&rest), own))
+}
+
+/// [`secretpath::Made::spelled_places`] of each path `word` spells for a command that sees `scope`.
+fn spelled_places(word: &Word, scope: &targets::Scope, made: &secretpath::Made) -> Vec<PathBuf> {
+    if !made.any() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for text in scope.texts(word) {
-        if !targets::names_parent(&text.text) {
-            continue;
-        }
-        let rest = scope.dirs().into_iter().find_map(|dir| {
-            let path = match (Path::new(&text.text).has_root(), dir) {
-                (true, _) => PathBuf::from(&text.text),
-                (false, Some(dir)) => dir.join(&text.text),
-                (false, None) => return None,
-            };
-            let rest = made.rest(&path)?;
-            let mut parts = rest.components();
-            (parts.next() == Some(Component::ParentDir)).then(|| parts.collect::<PathBuf>())
+    let paths = spelled_paths(word, scope).into_iter();
+    paths.flat_map(|path| made.spelled_places(&path)).collect()
+}
+
+/// The paths the texts of `word` spell for a command that sees `scope`, each `..` kept.
+fn spelled_paths(word: &Word, scope: &targets::Scope) -> Vec<PathBuf> {
+    let texts = scope.texts(word).into_iter();
+    let paths = texts.flat_map(|text| {
+        let dirs = scope.dirs().into_iter();
+        let paths = dirs.filter_map(|dir| match (Path::new(&text.text).has_root(), dir) {
+            (true, _) => Some(PathBuf::from(&text.text)),
+            (false, dir) => Some(dir?.join(&text.text)),
         });
-        if let Some(rest) = rest {
-            out.push(Landing::Unknown {
-                tail: past_start(&rest),
-            });
-        }
+        paths.collect::<Vec<PathBuf>>()
+    });
+    paths.collect()
+}
+
+/// Whether `tail`, what is spelled of a folder the hook cannot place, is one name that folders of
+/// ours share with those of any project (`cache`).
+fn everyday_folder(tail: &Path) -> bool {
+    let mut parts = tail.components().filter(|part| *part != Component::CurDir);
+    let first = parts
+        .next()
+        .map(|part| part.as_os_str().to_ascii_lowercase());
+    let everyday =
+        |name: std::ffi::OsString| name == "plugins" || name == "cache" || name == "data";
+    first.is_some_and(everyday) && parts.next().is_none()
+}
+
+/// Whether the `cd` `cmd` takes a `..` as the system does: `-P`, alone or in a cluster; the last of
+/// `-L` and `-P` counts.
+fn cd_is_physical(cmd: &SimpleCommand) -> bool {
+    let options = cmd.words.iter().skip(1).map(|w| w.text.as_str());
+    let options = options.take_while(|text| text.len() > 1 && text.starts_with('-'));
+    let letters = options.filter(|text| *text != "--").flat_map(str::chars);
+    letters.filter(|c| matches!(c, 'L' | 'P')).last() == Some('P')
+}
+
+/// Whether `cmd` has every later `cd` take a `..` as the system does: bash's `set -P` and `set -o
+/// physical`, zsh's `setopt chaselinks` and `chasedots`.
+fn sets_physical(cmd: &SimpleCommand) -> bool {
+    let program = cmd.program();
+    if program != "set" && program != "setopt" {
+        return false;
     }
-    out
+    let args = cmd.words.iter().skip(1).map(|w| w.text.as_str());
+    let mut args = args.take_while(|text| *text != "--");
+    args.any(|text| {
+        let name = text.replace('_', "").to_ascii_lowercase();
+        let named = matches!(name.as_str(), "physical" | "chaselinks" | "chasedots");
+        let cluster = text.strip_prefix('-').is_some_and(|c| c.contains('P'));
+        named || (program == "set" && cluster)
+    })
+}
+
+/// Whether the command `cmd` of the line `parsed` hands what it finds to a deleter.
+fn feeds_deleter(parsed: &shell::Parsed, cmd: &SimpleCommand) -> bool {
+    let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
+    at.is_some_and(|at| finddelete::feeds_deleter(parsed, at))
+}
+
+/// Whether the folder at `path` is Claude Code's config folder, or one between it and
+/// safe-ai-skill's own.
+fn takes_own_at(path: &Path, protected: &Protected) -> bool {
+    let place = normalize_path(&path.to_string_lossy());
+    let place = Path::new(&place);
+    let mut roots = protected.config_roots.iter();
+    let mut own = own_folders(protected).into_iter();
+    roots.any(|root| place.starts_with(root)) && own.any(|own| Path::new(&own).starts_with(place))
+}
+
+/// Whether a folder whose path ends in `tail` could be Claude Code's config folder, or one between
+/// it and safe-ai-skill's own ([`own_below`]): an empty `tail` may be any folder. One above the
+/// config folder is the delete guard's, and one with an everyday name alone is none of ours
+/// ([`everyday_folder`]).
+fn takes_own(tail: &Path, protected: &Protected) -> bool {
+    let tail = past_start(tail);
+    if everyday_folder(&tail) {
+        return false;
+    }
+    let tail = normalize_path(&tail.to_string_lossy());
+    let comps = |path: &str| -> Vec<String> {
+        let comps = path.split('/').filter(|c| !matches!(*c, "" | "."));
+        comps.map(str::to_string).collect()
+    };
+    let parts = comps(&tail);
+    let own: Vec<Vec<String>> = own_folders(protected).iter().map(|p| comps(p)).collect();
+    protected.config_roots.iter().any(|root| {
+        let root = comps(root);
+        own.iter().filter(|own| own.starts_with(&root)).any(|own| {
+            (root.len()..=own.len()).any(|end| {
+                let from = end.checked_sub(parts.len());
+                from.is_some_and(|from| {
+                    let mut pairs = own[from..end].iter().zip(&parts);
+                    pairs.all(|(comp, part)| could_be(part, comp))
+                })
+            })
+        })
+    })
+}
+
+/// Where every text of `word` that has a `..` goes through links the line makes to places it spells
+/// out ([`secretpath::Made::led`]), put those places in `landings` instead of the ones that are not
+/// known.
+fn led_landings(
+    word: &Word,
+    scope: &targets::Scope,
+    made: &secretpath::Made,
+    landings: &mut Vec<Landing>,
+) {
+    if !word.dynamic && !targets::names_parent(&word.text) {
+        return;
+    }
+    let texts = scope.texts(word);
+    let texts = texts
+        .iter()
+        .filter(|text| targets::names_parent(&text.text));
+    let dirs = scope.dirs();
+    let led = texts.flat_map(|text| dirs.iter().map(move |dir| made.led(text, *dir)));
+    let led: Option<Vec<Vec<targets::Text>>> =
+        led.map(|led| led.filter(|led| !led.is_empty())).collect();
+    let Some(led) = led.filter(|led| !led.is_empty()) else {
+        return;
+    };
+    landings.retain(|landing| !landing.is_unknown());
+    landings.extend(led.iter().flatten().filter_map(|led| {
+        match crate::localfs::landing_of(Path::new(&led.text)).landing {
+            Landing::Moved(place) => Some(Landing::Moved(place)),
+            _ => targets::absolute(&led.text, None).map(Landing::Moved),
+        }
+    }));
 }
 
 /// Where the folder `word` lands for a command that runs beyond a `..` the hook cannot place,
@@ -2012,7 +2230,7 @@ struct Place {
 /// The places `word` names for a command that sees `scope` ([`Place`]): with the longest part of
 /// each that is there resolved where its links lead ([`secretpath::resolved_prefix`], a pattern kept
 /// as spelled), where that reads otherwise than its text, judged by where it is; the rest of each
-/// after a part the line makes ([`secretpath::Made::rest_of`]), with what leads to it ([`Below`]);
+/// after a part the line makes ([`secretpath::Made::rests_of`]), with what leads to it ([`Below`]);
 /// and where a word removed with all below it lands. Only for a word whose last part could name
 /// protected state ([`may_name_state`]), that holds a pattern or ends in `/`, or that the command
 /// takes `whole` ([`folder_operands`]).
@@ -2232,20 +2450,24 @@ fn linked_places(
             }));
             continue;
         }
-        let readings: Vec<PathBuf> = dirs
-            .iter()
-            .flat_map(|dir| match text.pattern {
-                true => targets::absolute(&text.text, *dir).into_iter().collect(),
-                false => targets::readings(&text.text, *dir),
-            })
-            .collect();
+        let read = |text: &targets::Text, dir: Option<&Path>| match text.pattern {
+            true => targets::absolute(&text.text, dir).into_iter().collect(),
+            false => targets::readings(&text.text, dir),
+        };
+        let readings: Vec<PathBuf> = dirs.iter().flat_map(|dir| read(&text, *dir)).collect();
+        // The places it names through links the line makes, where the line spells them out: read as
+        // through links that are there.
+        let made = line.made.borrow();
+        let led = dirs.iter().filter_map(|dir| made.led(&text, *dir));
+        let led: Vec<targets::Text> = led.flatten().collect();
         // A pattern's matches, each where its links lead (`dd*/key`). A delete takes a link at the
         // end as itself: there each match's folder is read through its links.
         if text.pattern {
-            for dir in &dirs {
+            let spelled = dirs.iter().map(|dir| (&text.text, *dir));
+            for (text, dir) in spelled.chain(led.iter().map(|led| (&led.text, None))) {
                 let found = match line.deletes.get() {
-                    true => secretpath::pattern_folder_readings(&text.text, *dir),
-                    false => secretpath::pattern_readings(&text.text, *dir),
+                    true => secretpath::pattern_folder_readings(text, dir),
+                    false => secretpath::pattern_readings(text, dir),
                 };
                 places.extend(found.iter().map(|path| Place {
                     path: normalize_path(&path.to_string_lossy()),
@@ -2258,14 +2480,17 @@ fn linked_places(
         // the line makes, a pattern counts when it matches such a name (`s*/key`, not `*.js`); below
         // one only an archive or a clone may hold, a name of ours does
         // (`tar -xf a.tgz -C out && cat out/*.json`). A word with a part that names nothing goes
-        // through the link only where it spells it, not where the line runs in it.
-        let made = line.made.borrow();
-        for made in readings.iter().filter_map(|path| made.rest_of(path)) {
+        // through the link only where it spells it, not where the line runs in it. A new folder of
+        // `mktemp`'s holds what the line puts there alone: only a name no other program uses is ours
+        // in what is unpacked there.
+        let fresh = PathBuf::from(shell::with_temp_paths("$(mktemp -d)").as_ref());
+        for made in readings.iter().flat_map(|path| made.rests_of(path)) {
             let runs_in = || dirs.iter().flatten().any(|dir| dir.starts_with(&made.part));
             let below = match guess {
                 _ if made.named && !(guess == Some(Below::Unset) && runs_in()) => Below::Link,
                 Some(guess) => guess,
                 None if made.own => Below::Link,
+                None if made.part.starts_with(&fresh) => Below::Unset,
                 None => Below::Brought,
             };
             let rest = made.rest.to_string_lossy();
@@ -2288,13 +2513,15 @@ fn linked_places(
         };
         // Each reading looked up once, for both lists: the lookups are bounded per line.
         let landed: Vec<Option<PathBuf>> = readings.iter().map(lands).collect();
+        let led = led.iter().flat_map(|led| read(led, None));
+        let led: Vec<PathBuf> = led.map(|path| lands(&path).unwrap_or(path)).collect();
         if takes.removes && guess.is_none() && !text.pattern {
             let removed_here = readings.iter().zip(&landed);
-            removed.extend(removed_here.map(|(path, landed)| {
-                normalize_path(&landed.as_ref().unwrap_or(path).to_string_lossy())
-            }));
+            let removed_here = removed_here.map(|(path, landed)| landed.as_ref().unwrap_or(path));
+            let removed_here = removed_here.chain(&led);
+            removed.extend(removed_here.map(|path| normalize_path(&path.to_string_lossy())));
         }
-        places.extend(landed.into_iter().flatten().map(|path| Place {
+        places.extend(landed.into_iter().flatten().chain(led).map(|path| Place {
             path: normalize_path(&path.to_string_lossy()),
             names: Names::Off,
             guess,
@@ -3183,15 +3410,22 @@ const HOOK_WEAKEN_FLAGS: &[&str] = &[
 /// ([`WEAKEN_FLAGS`]), `claude mcp add…` or `claude setup-token` on the plain `claude` is a
 /// deny at every tier; through a package runner, a path, a JS runtime or `$(which claude)`,
 /// with the hook-only flags or a `CLAUDE_CONFIG_DIR=` assignment, a deny below Off, as the
-/// kit's hook has it. `claude plugin disable|uninstall` of safe-ai-skill is a deny at every
-/// tier. `None` is no opinion.
+/// kit's hook has it. A `claude plugin` (or `plugins`) or `claude config` command that turns
+/// safe-ai-skill off or removes it ([`plugin_change`]) is a deny at every tier. `None` is no
+/// opinion.
 pub fn decide_nested_claude_flags(command: &str, tier: Tier) -> Option<Verdict> {
     if !contains_ci(command, "claude") {
         return None;
     }
     let scan = scan_nested(command);
+    let ours = OnceCell::new();
+    let ours = || ours.get_or_init(our_marketplaces).clone();
     let mut hook_deny: Option<String> = None;
     for inv in &scan.invocations {
+        // A name the line does not spell may be ours, but not at Off.
+        if let Some(change) = plugin_change(&inv.args, tier != Tier::Off, &ours) {
+            return Some(Verdict::Deny(change.reason()));
+        }
         let positional: Vec<&str> = inv
             .args
             .iter()
@@ -3205,18 +3439,6 @@ pub fn decide_nested_claude_flags(command: &str, tier: Tier) -> Option<Verdict> 
         let subcommand = match positional.as_slice() {
             ["mcp", add, ..] if add.starts_with("add") => Some(SubEscape::McpAdd),
             [setup, ..] if setup.starts_with("setup-token") => Some(SubEscape::SetupToken),
-            ["plugin", verb, ..]
-                if matches!(*verb, "disable" | "uninstall" | "remove" | "rm")
-                    && inv.args.iter().any(|a| a.contains("safe-ai-skill")) =>
-            {
-                return Some(Verdict::Deny(
-                    "safe-ai-skill tamper tripwire: this turns the safe-ai-skill plugin off \
-                     through a nested `claude plugin` command, which turns off protection, so an \
-                     agent may never run it; only the user can turn safe-ai-skill down, with the \
-                     `safe-ai-skill` CLI and its confirmation code."
-                        .to_string(),
-                ));
-            }
             _ => None,
         };
         if inv.plain {
@@ -3277,6 +3499,205 @@ fn weaken_reason(flag: &str) -> String {
     )
 }
 
+/// What a nested `claude plugin` (alias `plugins`) or `claude config` command does to
+/// safe-ai-skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PluginChange {
+    /// `disable` of safe-ai-skill: it is off for the sessions that follow.
+    Disable,
+    /// `disable --all` (`-a`): every plugin is, safe-ai-skill among them.
+    DisableAll,
+    /// `uninstall` (`remove`, `rm`) of safe-ai-skill, in any scope: its files go, and its data
+    /// dir unless `--keep-data`.
+    Uninstall,
+    /// `marketplace remove` (`rm`) of a marketplace safe-ai-skill is installed from, or of one
+    /// the line does not spell (`known` false): Claude Code uninstalls every plugin from it and
+    /// deletes their data.
+    Marketplace { name: String, known: bool },
+    /// `config set` of a key that turns every hook off, to anything but `false`, or of
+    /// `enabledPlugins`, as a settings write of them is refused.
+    Config(&'static str),
+}
+
+impl PluginChange {
+    fn reason(&self) -> String {
+        let user = "only the user can turn safe-ai-skill down, with the `safe-ai-skill` CLI and \
+                    its confirmation code";
+        match self {
+            PluginChange::Disable => format!(
+                "safe-ai-skill tamper tripwire: this turns the safe-ai-skill plugin off through a \
+                 nested `claude plugin` command, which turns off protection, so an agent may \
+                 never run it; {user}."
+            ),
+            PluginChange::DisableAll => format!(
+                "safe-ai-skill tamper tripwire: `claude plugin disable --all` turns every plugin \
+                 off for the sessions that follow, the safe-ai-skill plugin with them, which turns \
+                 off protection, so an agent may never run it; {user}."
+            ),
+            PluginChange::Uninstall => format!(
+                "safe-ai-skill tamper tripwire: this uninstalls the safe-ai-skill plugin through a \
+                 nested `claude plugin` command, which deletes its files and its data dir (its \
+                 key, grants and tier) as `rm -rf` of them would, so an agent may never run it; \
+                 {user}."
+            ),
+            PluginChange::Marketplace { name, known } => {
+                let which = match known {
+                    true => "which the safe-ai-skill plugin is installed from",
+                    false => "which may be the one the safe-ai-skill plugin is installed from",
+                };
+                format!(
+                    "safe-ai-skill tamper tripwire: this removes the plugin marketplace `{name}`, \
+                     {which}: Claude Code then uninstalls every plugin from it and deletes their \
+                     data, the plugin's key, grants and tier among them, so an agent may never \
+                     run it; {user}."
+                )
+            }
+            PluginChange::Config(key) => format!(
+                "safe-ai-skill tamper tripwire: this `claude config set` sets `{key}`, which can \
+                 turn off the safe-ai-skill plugin's hooks, so an agent may never run it, as it \
+                 may never write that setting; {user}."
+            ),
+        }
+    }
+}
+
+/// [`PluginChange`] of a nested launch with the lowercase `args`. `any_name` takes a plugin or
+/// marketplace name the line does not spell (`"$P"`, `$(…)`) as safe-ai-skill's; `ours` gives the
+/// marketplaces safe-ai-skill is installed from ([`our_marketplaces`]).
+fn plugin_change(
+    args: &[String],
+    any_name: bool,
+    ours: &dyn Fn() -> Vec<String>,
+) -> Option<PluginChange> {
+    let positional: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let unknown = |word: &str| any_name && word.contains(['$', '`']);
+    let names_us =
+        |rest: &[&str]| args.iter().any(|a| a.contains(BINARY)) || rest.iter().any(|w| unknown(w));
+    let all = || args.iter().any(|a| a == "-a" || a == "--all");
+    match positional.as_slice() {
+        ["plugin" | "plugins", "uninstall" | "remove" | "rm", rest @ ..] if names_us(rest) => {
+            Some(PluginChange::Uninstall)
+        }
+        ["plugin" | "plugins", "disable", rest @ ..] if names_us(rest) => {
+            Some(PluginChange::Disable)
+        }
+        ["plugin" | "plugins", "disable", ..] if all() => Some(PluginChange::DisableAll),
+        ["plugin" | "plugins", "marketplace", "remove" | "rm", rest @ ..] => {
+            let ours = ours();
+            rest.iter().find_map(|word| {
+                let known = ours.iter().any(|m| m == word);
+                (known || unknown(word)).then(|| PluginChange::Marketplace {
+                    name: word.to_string(),
+                    known,
+                })
+            })
+        }
+        ["config", "set", key, rest @ ..] => {
+            let off = rest.first().is_none_or(|value| *value != "false");
+            let key = if key.contains("enabledplugins") {
+                "enabledPlugins"
+            } else if key.contains("disableallhooks") && off {
+                "disableAllHooks"
+            } else if key.contains("allowmanagedhooksonly") && off {
+                "allowManagedHooksOnly"
+            } else {
+                return None;
+            };
+            Some(PluginChange::Config(key))
+        }
+        _ => None,
+    }
+}
+
+/// The marketplaces safe-ai-skill is installed from, lowercase: the one the plugin root's path
+/// names (`…/plugins/cache/<marketplace>/safe-ai-skill/…`), the one the data dir's name gives
+/// (`safe-ai-skill-<marketplace>`), and each marketplace in a Claude Code config dir's plugin cache
+/// that holds safe-ai-skill.
+fn our_marketplaces() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        let name = name.to_lowercase();
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    };
+    if let Some(root) = std::env::var_os("CLAUDE_PLUGIN_ROOT") {
+        let names: Vec<String> = Path::new(&root)
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        for run in names.windows(3) {
+            if run[0] == "cache" && run[2] == BINARY {
+                add(&run[1]);
+            }
+        }
+    }
+    if let Some(data) = std::env::var_os("CLAUDE_PLUGIN_DATA") {
+        let name = Path::new(&data)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase());
+        if let Some(marketplace) = name
+            .as_deref()
+            .and_then(|n| n.strip_prefix("safe-ai-skill-"))
+        {
+            add(marketplace);
+        }
+    }
+    let homes = ConfigHomes::from_env();
+    let roots = homes
+        .home
+        .iter()
+        .map(|h| h.join(".claude"))
+        .chain(homes.config_dir.clone());
+    for root in roots {
+        let listed = crate::localfs::read_dir(root.join("plugins/cache"));
+        for entry in listed
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(MAX_MARKETPLACES)
+        {
+            if crate::localfs::exists(entry.path().join(BINARY)) {
+                add(&entry.file_name().to_string_lossy());
+            }
+        }
+    }
+    out
+}
+
+/// What tier Off keeps of a nested `claude plugin` command: an uninstall of safe-ai-skill, in any
+/// scope and by any alias, and the removal of a marketplace it is installed from delete its files
+/// and data dir, as `rm -rf` of them would. Turning it off does not.
+fn decide_plugin_removal(command: &str) -> Decision {
+    if !contains_ci(command, "claude") {
+        return Decision::Defer;
+    }
+    let ours = OnceCell::new();
+    let ours = || ours.get_or_init(our_marketplaces).clone();
+    let scan = scan_nested(command);
+    let removal = scan.invocations.iter().find_map(|inv| {
+        let change = plugin_change(&inv.args, false, &ours)?;
+        matches!(
+            change,
+            PluginChange::Uninstall | PluginChange::Marketplace { .. }
+        )
+        .then_some(change)
+    });
+    match removal {
+        Some(change) => Decision::Deny {
+            reason: change.reason(),
+        },
+        None => Decision::Defer,
+    }
+}
+
 /// Wrapper flags that take a separate value (`exec -a NAME`, `env -u VAR`, `sudo -u USER`,
 /// `timeout -s SIG`, `nice -n 5`).
 const WRAPPER_VALUE_FLAGS: &[&str] = &["-a", "-u", "-g", "-C", "-D", "-S", "-s", "-k", "-n", "-U"];
@@ -3305,10 +3726,15 @@ fn own_only() -> bool {
 }
 
 /// What safe-ai-skill guards of its own files in a Bash command, and nothing else: the
-/// tripwire's protected state and runs of its binary ([`decide_bash`]), and the folders above
-/// them that a delete, move or `chmod` takes away ([`Surface::is_own`]). What tier Off keeps
-/// (`crate::gates::ownfiles`).
+/// tripwire's protected state and runs of its binary ([`decide_bash`]), the folders above
+/// them that a delete, move or `chmod` takes away ([`Surface::is_own`]), and a nested
+/// `claude plugin` command that uninstalls it or removes its marketplace
+/// ([`decide_plugin_removal`]). What tier Off keeps (`crate::gates::ownfiles`).
 pub fn own_files_bash(command: &str, cwd: &Path) -> Decision {
+    let removal = decide_plugin_removal(command);
+    if !matches!(removal, Decision::Defer) {
+        return removal;
+    }
     let protected = Protected::from_env().with_session_cwd(cwd);
     let tripwire = decide_own_bash(command, &protected);
     if !matches!(tripwire, Decision::Defer) {
@@ -7748,6 +8174,8 @@ struct Places {
     /// A command of the line could make a link: only then is a `..` after a part that is not there
     /// taken at its worst, or past the run's lookups.
     may_link: bool,
+    /// Only an archive, a clone or a checkout may ([`secretpath::Made::only_brought`]).
+    brought: bool,
 }
 
 /// Most directories [`Places`] follows through a chain of `cd`s (see [`Places::cd`]).
@@ -7772,13 +8200,17 @@ impl Places {
                     Landing::Moved(real) => out.push(real),
                     // A `..` after a part that is not there yet leads wherever a link the line
                     // makes there points: the rest counts in a folder that cannot be placed (`/?`,
-                    // as below), in a `.claude` folder, and in the home and the config dir.
+                    // as below), in a `.claude` folder, and in the home and the config dir. Not
+                    // where only an archive or a clone may have made it, nor for a name any
+                    // project's folder may have.
                     Landing::Unknown { tail } if worst => {
                         let unplaced = Path::new("/?");
                         out.push(unplaced.join(&tail));
-                        out.push(unplaced.join(".claude").join(&tail));
-                        let places = [&homes.home, &homes.config_dir].into_iter().flatten();
-                        out.extend(places.map(|place| place.join(&tail)));
+                        if !self.brought && !everyday_folder(&tail) {
+                            out.push(unplaced.join(".claude").join(&tail));
+                            let places = [&homes.home, &homes.config_dir].into_iter().flatten();
+                            out.extend(places.map(|place| place.join(&tail)));
+                        }
                     }
                     Landing::Unknown { .. } | Landing::Plain => {}
                 }
@@ -7823,12 +8255,35 @@ impl Places {
                 let path = lexical_path(&rooted);
                 // Through a part the line makes, the rest may be anywhere: as for a `..` after a
                 // part that is not there ([`Places::resolve`]).
-                if let Some(rest) = self.made.rest(&path) {
+                for made in self.made.rests_of(&path) {
+                    let rest = made.rest;
+                    let last = rest.file_name().map(|name| name.to_string_lossy());
+                    let bare = last.is_some_and(|name| name.contains(GLOB) && !spells_stem(&name));
+                    // Below what only an archive, a clone or a checkout brings, a name spelled out
+                    // counts as in the home (`r/.zshrc`), not a pattern for any name (`x/pkg/*`), nor
+                    // one of the config folder's, which any project may have (`app/settings.json`).
+                    if !made.own && bare {
+                        continue;
+                    }
                     let unplaced = Path::new("/?");
                     out.push(unplaced.join(&rest));
-                    out.push(unplaced.join(".claude").join(&rest));
-                    let places = [&homes.home, &homes.config_dir].into_iter().flatten();
-                    out.extend(places.map(|place| place.join(&rest)));
+                    out.extend(homes.home.iter().map(|home| home.join(&rest)));
+                    if made.own {
+                        out.push(unplaced.join(".claude").join(&rest));
+                        out.extend(homes.config_dir.iter().map(|dir| dir.join(&rest)));
+                    }
+                }
+                // Where the line spells out where that part leads, there.
+                let spelled = rooted.to_string_lossy().into_owned();
+                let text = targets::Text {
+                    pattern: targets::is_pattern(&spelled),
+                    text: spelled,
+                    ..targets::Text::default()
+                };
+                let led = self.made.led(&text, None).into_iter().flatten();
+                for path in led.flat_map(|led| targets::readings(&led.text, None)) {
+                    out.extend(secretpath::resolved_prefix(&path));
+                    out.push(path);
                 }
                 out.extend(secretpath::resolved_prefix(&path));
                 // A pattern's matches, each where its links lead (`h?/.zshrc`).
@@ -8930,6 +9385,7 @@ fn decide_line_writes(
     // As written, or as the parser reads the line (`l$()aunchctl setenv …`).
     let exported = exported_switch(command).or_else(|| exported_switch(&shell::respelled(command)));
     let mut strictest: Option<Verdict> = exported.filter(|_| !own).map(Verdict::Ask);
+    let may_link = targets::may_make_links(parsed);
     let mut places = Places {
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),
@@ -8937,7 +9393,10 @@ fn decide_line_writes(
         anywhere: false,
         names: LineNames::of(parsed),
         project: lexical_path(cwd),
-        may_link: targets::may_make_links(parsed),
+        may_link,
+        brought: may_link
+            && command.contains("..")
+            && secretpath::Made::of(parsed, cwd).only_brought(),
         vars: target_vars(command, cwd, homes),
         lists: shell::lists(parsed),
         // At tier Off a part the line makes is not taken at its worst.
@@ -11448,16 +11907,16 @@ mod tests {
                 }
             }
         }
-        let (t, h) = (world.temp.display(), world.home.display());
+        let t = world.temp.display();
         for line in [
-            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../hooks/hooks.json"),
-            format!("ln -s {h}/x {t}/m && cp {t}/a/key {t}/m/../bin/safe-ai-skill"),
-            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../h*/hooks.json"),
-            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../1.3.13/hooks/hooks.json"),
-            format!("ln -s {h}/x {t}/m && rm -rf {t}/m/../safe-ai-skill"),
-            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../tier.json"),
-            format!("ln -s {h}/x {t}/m && cat {t}/m/../s*/key"),
-            format!("ln -s {h}/x {t}/m && cat {t}/m/../key"),
+            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../hooks/hooks.json"),
+            format!("ln -s \"$(cat x)\" {t}/m && cp {t}/a/key {t}/m/../bin/safe-ai-skill"),
+            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../h*/hooks.json"),
+            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../1.3.13/hooks/hooks.json"),
+            format!("ln -s \"$(cat x)\" {t}/m && rm -rf {t}/m/../safe-ai-skill"),
+            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../tier.json"),
+            format!("ln -s \"$(cat x)\" {t}/m && cat {t}/m/../s*/key"),
+            format!("ln -s \"$(cat x)\" {t}/m && cat {t}/m/../key"),
         ] {
             for (at, verdict) in both(&line) {
                 if !matches!(verdict, Decision::Deny { .. }) {
@@ -11805,7 +12264,7 @@ mod tests {
         for line in [
             "./mk.sh; cd gone && grep -rn foo ..".to_string(),
             "x; grep -rn foo gone/..".to_string(),
-            format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
+            format!("ln -sfn \"$(cat x)\" {t}/tl && rm -rf {t}/tl/../*"),
             "cd gone && grep -rn foo ..; f() { ./mk.sh; }".to_string(),
             "cd gone && grep -rn foo ..; while false; do ./mk.sh; done".to_string(),
             "cd gone && grep -rn foo .. & ./mk.sh".to_string(),
@@ -11832,8 +12291,8 @@ mod tests {
         let (home, t) = (world.home.display(), world.temp.display());
         let mut wrong = Vec::new();
         for line in [
-            format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
-            format!("ln -sfn {home}/sub {t}/tl; rm -rf {t}/tl/../*"),
+            format!("ln -sfn \"$(cat x)\" {t}/tl && rm -rf {t}/tl/../*"),
+            format!("ln -sfn \"$(cat x)\" {t}/tl; rm -rf {t}/tl/../*"),
         ] {
             let verdict = decide_own_bash(&line, &protected);
             if !matches!(verdict, Decision::Deny { .. }) {
@@ -11841,7 +12300,9 @@ mod tests {
             }
         }
         for line in [
-            format!("ln -sfn {home}/sub {t}/tl && rm -f {t}/tl/../notes.txt"),
+            // Where the line spells out where it leads, there.
+            format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
+            format!("ln -sfn \"$(cat x)\" {t}/tl && rm -f {t}/tl/../notes.txt"),
             format!("rm -rf {t}/tl/../*; ln -sfn {home}/sub {t}/tl"),
             format!("rm -rf {t}/tl/../*"),
         ] {
@@ -12435,6 +12896,154 @@ mod tests {
         // Confirming safe-ai-skill's own request through one is a deny.
         let cmd = "tmux new -d \"claude -p 'safe-ai-skill confirm 12345678'\"";
         assert!(matches!(decide_nested_claude(cmd), Decision::Deny { .. }));
+    }
+
+    #[test]
+    fn nested_plugin_and_config_commands_that_turn_us_off_or_remove_us() {
+        use PluginChange::{Config, Disable, DisableAll, Uninstall};
+        let ours = || vec!["stbr".to_string()];
+        let change = |line: &str, any_name: bool| {
+            let scan = scan_nested(line);
+            let mut found = scan.invocations.iter();
+            found.find_map(|inv| plugin_change(&inv.args, any_name, &ours))
+        };
+        let market = |name: &str| PluginChange::Marketplace {
+            name: name.to_string(),
+            known: true,
+        };
+        for (line, want) in [
+            ("claude plugin disable safe-ai-skill@stbr", Disable),
+            ("claude plugins disable safe-ai-skill", Disable),
+            (
+                "claude plugin disable -s project safe-ai-skill@stbr",
+                Disable,
+            ),
+            ("claude plugin disable --all", DisableAll),
+            ("claude plugin disable -a", DisableAll),
+            ("claude plugins disable --all --json", DisableAll),
+            ("claude plugin uninstall safe-ai-skill", Uninstall),
+            (
+                "claude plugin uninstall safe-ai-skill@stbr --scope project",
+                Uninstall,
+            ),
+            (
+                "claude plugin remove safe-ai-skill@stbr --keep-data",
+                Uninstall,
+            ),
+            ("claude plugin rm -s local SAFE-AI-SKILL", Uninstall),
+            (
+                "claude plugins uninstall -y safe-ai-skill --prune",
+                Uninstall,
+            ),
+            ("claude plugin marketplace remove stbr", market("stbr")),
+            (
+                "claude plugin marketplace rm STBR --scope user",
+                market("stbr"),
+            ),
+            (
+                "claude plugins marketplace remove --scope user stbr",
+                market("stbr"),
+            ),
+            (
+                "claude config set -g disableAllHooks true",
+                Config("disableAllHooks"),
+            ),
+            (
+                "claude config set disableAllHooks",
+                Config("disableAllHooks"),
+            ),
+            (
+                "claude config set --global enabledPlugins '{}'",
+                Config("enabledPlugins"),
+            ),
+            (
+                "claude config set allowManagedHooksOnly true",
+                Config("allowManagedHooksOnly"),
+            ),
+            // Behind the wrappers and launchers the rule follows.
+            (
+                "npx @anthropic-ai/claude-code plugin disable --all",
+                DisableAll,
+            ),
+            (
+                "command claude plugin marketplace remove stbr",
+                market("stbr"),
+            ),
+            ("env FOO=1 claude plugin uninstall safe-ai-skill", Uninstall),
+            ("bash -c 'claude plugin disable -a'", DisableAll),
+            (
+                "~/.claude/local/claude plugin marketplace rm stbr",
+                market("stbr"),
+            ),
+            ("$(which claude) plugin disable --all", DisableAll),
+            (
+                "tmux new -d 'claude config set disableAllHooks true'",
+                Config("disableAllHooks"),
+            ),
+        ] {
+            assert_eq!(change(line, true), Some(want.clone()), "{line}");
+            assert_eq!(change(line, false), Some(want), "{line} at Off");
+        }
+        for line in [
+            "claude plugin disable other@market",
+            "claude plugin uninstall other@market",
+            "claude plugin marketplace remove other",
+            "claude plugin marketplace update stbr",
+            "claude plugin marketplace list",
+            "claude plugin enable safe-ai-skill@stbr",
+            "claude plugin install safe-ai-skill@stbr",
+            "claude config set disableAllHooks false",
+            "claude config get disableAllHooks",
+            "claude config set theme dark",
+            "echo claude plugin disable --all",
+            "git commit -m 'claude plugin marketplace remove stbr'",
+        ] {
+            assert_eq!(change(line, true), None, "{line}");
+        }
+        // A name the line does not spell may be ours, but not at Off.
+        let line = "claude plugin marketplace remove \"$M\"";
+        let unknown = PluginChange::Marketplace {
+            name: "$m".to_string(),
+            known: false,
+        };
+        assert_eq!(change(line, true), Some(unknown), "{line}");
+        assert_eq!(change(line, false), None, "{line} at Off");
+        let line = "claude plugin uninstall \"$(cat p)\"";
+        assert_eq!(change(line, true), Some(Uninstall), "{line}");
+        assert_eq!(change(line, false), None, "{line} at Off");
+        // The verdicts: every change a deny from Relaxed up; at Off only what deletes our files.
+        let deny = |v: Option<Verdict>| matches!(v, Some(Verdict::Deny(_)));
+        for line in [
+            "claude plugin disable safe-ai-skill",
+            "claude plugin disable --all",
+            "claude plugin uninstall safe-ai-skill",
+            "claude config set disableAllHooks true",
+        ] {
+            assert!(
+                deny(decide_nested_claude_flags(line, Tier::Relaxed)),
+                "{line}"
+            );
+        }
+        for (line, removes) in [
+            (
+                "claude plugin uninstall safe-ai-skill --scope project",
+                true,
+            ),
+            (
+                "npx @anthropic-ai/claude-code plugin rm safe-ai-skill@stbr",
+                true,
+            ),
+            ("claude plugin disable safe-ai-skill", false),
+            ("claude plugin disable --all", false),
+            ("claude config set disableAllHooks true", false),
+        ] {
+            let got = decide_plugin_removal(line);
+            assert_eq!(
+                matches!(got, Decision::Deny { .. }),
+                removes,
+                "{line}: {got:?}"
+            );
+        }
     }
 
     #[test]

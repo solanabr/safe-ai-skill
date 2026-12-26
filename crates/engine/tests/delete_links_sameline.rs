@@ -28,14 +28,13 @@ use linkworld::{Call, World, DECIDING, OFF};
 
 /// The lines the own-files rule refuses at Off; every other line here gets nothing there.
 /// - On a line that may make a link, a `..` the hook cannot place is taken at its worst at Off when
-///   the rest could reach the plugin's own files. `tl` is re-pointed by the line and is not in
-///   Claude Code's temporary folder, so its `..` cannot be placed there; nor is `d`, which in the
-///   hook's own folder leads to what is not there yet, a part the hook cannot place either; the
-///   link made to another plugin's data folder puts its `..` at the data dir's parent.
+///   the rest could reach the plugin's own files. `d` is not in Claude Code's temporary folder, and
+///   in the hook's own folder leads to what is not there yet, a part the hook cannot place either.
+///   `tl` is re-pointed by the line at a place it spells out, so its `..` is placed there, in the
+///   home; the link made to another plugin's data folder puts its `..` at the data dir's parent.
 /// - Claude Code's temporary folder is judged for every call, and `cdata` there leads into the data
 ///   dir.
 const OFF_OWN_FILES: &[&str] = &[
-    "ln -sfn ~/sub \"$TMPDIR\"/tl && rm -rf \"$TMPDIR\"/tl/../*",
     "ln -s ~/sub \"$TMPDIR\"/m && rm -rf \"$TMPDIR\"/d/../*",
     "ln -s ~/.claude/plugins/data/other-plugin \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/../*",
     "rm -rf \"$TMPDIR\"/cdata/*",
@@ -148,6 +147,10 @@ fn unread_makers() -> Vec<Call> {
         "unzip -o \"$TMPDIR\"/a/x.zip -d \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
         "7z x \"$TMPDIR\"/a/x.7z -o\"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
         "cd \"$TMPDIR\" && cpio -i < a/x.cpio && rm -rf l/*",
+        "git clone https://example.com/x.git \"$TMPDIR\"/r && rm -rf \"$TMPDIR\"/r/l/*",
+        "git clone https://example.com/x.git x && rm -rf x/pkg/*",
+        "git clone https://example.com/x.git x && cd x && rm -rf pkg/*",
+        "git clone https://example.com/x.git x && mv x/pkg/* pkg/",
         "git -C \"$TMPDIR\"/a checkout evil && rm -rf \"$TMPDIR\"/a/l/*",
         "tar -xf x.tgz && rm -rf x/build/*",
     ]

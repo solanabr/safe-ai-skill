@@ -49,6 +49,7 @@ pub mod notice;
 pub mod platform;
 pub mod policy;
 pub mod promptguard;
+pub mod reached;
 pub mod redact;
 pub mod refusals;
 pub mod registry;

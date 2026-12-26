@@ -573,7 +573,17 @@ impl Judge<'_> {
                 return true;
             }
             let texts = self.unset_texts(&w.text, scope);
-            let texts = texts.unwrap_or_else(|| scope.texts(w));
+            let mut texts = texts.unwrap_or_else(|| scope.texts(w));
+            // Where a link the line makes to a place it spells out leads.
+            let made = self.made.borrow();
+            let led = dirs
+                .iter()
+                .flat_map(|dir| texts.iter().map(move |text| (text, *dir)));
+            let led: Vec<Text> = led
+                .filter_map(|(text, dir)| made.led(text, dir))
+                .flatten()
+                .collect();
+            texts.extend(led);
             dirs.iter().any(|dir| {
                 let dir = *dir;
                 texts.iter().any(|text| {
@@ -794,8 +804,15 @@ impl Judge<'_> {
     }
 
     fn is_history(&self, text: &Text, scope: &Scope) -> bool {
+        let dirs = scope.dirs();
+        // Through links the line makes to places it spells out.
+        let made = self.made.borrow();
+        let led: Vec<Option<Vec<Text>>> = dirs.iter().map(|dir| made.led(text, *dir)).collect();
+        drop(made);
+        let all_led =
+            !led.is_empty() && led.iter().flatten().filter(|l| !l.is_empty()).count() == led.len();
         // A `..` after a part that is not there, where the line could make a link there.
-        if let Some(tail) = scope.unplaced(text) {
+        if let Some(tail) = scope.unplaced(text).filter(|_| !all_led) {
             if self.may_be_history(&tail, text.pattern) {
                 return true;
             }
@@ -809,7 +826,12 @@ impl Judge<'_> {
         };
         // From each directory the command may be in: as the shell spells it, and where the system
         // has it after a `cd` through a link.
-        let dirs = scope.dirs();
+        if led.iter().flatten().flatten().any(|led| {
+            let paths = led.paths(None);
+            paths.iter().any(history) || through_links(led, None, &paths).iter().any(history)
+        }) {
+            return true;
+        }
         for dir in dirs.iter().copied() {
             let mut paths = text.paths(dir);
             if paths.is_empty() && !text.pattern && !text.text.is_empty() {
@@ -871,8 +893,8 @@ impl Judge<'_> {
             false => readings.to_vec(),
         };
         let made = self.made.borrow();
-        let mut rests = spelled.iter().filter_map(|path| made.rest(path));
-        rests.any(|rest| self.may_be_history(&rest, text.pattern))
+        let mut rests = spelled.iter().flat_map(|path| made.rests_of(path));
+        rests.any(|made| self.may_be_history(&made.rest, text.pattern))
     }
 
     /// Whether `tail`, the rest of a path after a `..` that steps back from a name that is not
