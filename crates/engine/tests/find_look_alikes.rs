@@ -148,6 +148,18 @@ fn look_alikes_the_delete_guard_refuses_as_find_are_refused() {
     w.assert_refused(&delete_guard());
 }
 
+/// `ws/inner` is a link to `~/.ssh`, which `-L` walks into.
+#[test]
+fn a_find_through_an_inner_link_to_the_ssh_folder_is_refused() {
+    let w = world("look-alikes-inner-ssh");
+    let home = w.home.display();
+    let key = Call::bash(format!("find {home}/.ssh -name id_ed25519 -delete"));
+    w.assert_refused(&pairs(&[(
+        "find -L \"$TMPDIR\"/ws -name id_ed25519 -delete",
+        &key,
+    )]));
+}
+
 #[test]
 fn look_alikes_that_match_nothing_protected_stay_silent() {
     let w = world("look-alikes-ordinary");

@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::discovery::{braces, language_of, Language, Targets};
+use super::typescript;
 use crate::context;
 use crate::gates::{keyfiles, targets};
 use crate::policy::tier;
@@ -43,6 +44,20 @@ pub(super) struct File {
 }
 
 // ---- reading ------------------------------------------------------------------------------------
+
+/// The `text` of the script `real` as its rules read it: a TypeScript file's without its types, and in one
+/// that Node runs a path beside a variable of the environment alone ([`typescript`]).
+fn script_text(real: &Path, text: String) -> String {
+    let name = real.file_name().map(|name| name.to_string_lossy());
+    let name = name.unwrap_or_default().to_ascii_lowercase();
+    let typed = typescript::is_typescript(&name);
+    let node = [".js", ".mjs", ".cjs", ".jsx"];
+    match typed || node.iter().any(|ending| name.ends_with(ending)) {
+        true if typed => typescript::defaults_alone(&typescript::untyped(&text)),
+        true => typescript::defaults_alone(&text),
+        false => text,
+    }
+}
 
 /// Reads the files of one call, within its bounds.
 pub(super) struct Reader {
@@ -132,7 +147,7 @@ impl Reader {
         if self.bytes > MAX_TOTAL_BYTES || self.heads.committed(&real, &bytes) {
             return None;
         }
-        let text = String::from_utf8(bytes).ok()?;
+        let text = script_text(&real, String::from_utf8(bytes).ok()?);
         let shown = match self
             .project
             .as_ref()

@@ -302,17 +302,27 @@ fn inspect(
     // What a command reads from a file it is not given as a word: from the hook's cwd, and a file
     // it reads in, from each directory the line changes to.
     let hook_cwd = [cwd.to_path_buf()];
-    let line_cwds = line_cwds(parsed, cwd);
+    let line_cwds = line_cwds(parsed, cwd, parsed.commands.len());
     let lists = only_lists(parsed);
+    // A loop's file is opened before the loop goes anywhere (`while read d; do cd "$d"; …; done < f`).
+    let (looped, input_files) = loop_files(parsed);
+    let looped: Vec<([String; 1], Cwds)> = looped
+        .into_iter()
+        .map(|(file, first)| ([file], self::line_cwds(parsed, cwd, first)))
+        .collect();
+    let looped = looped
+        .iter()
+        .map(|(file, cwds)| ("redirect", &file[..], &cwds[..]));
     let hit = match path_check(&commands, cwd, &signed, lists, &sure, Some(parsed))? {
         Some(hit) => Some(hit),
         None => [
             ("assignment", assigned.as_slice(), &hook_cwd[..]),
             ("xargs -a", parsed.arg_files.as_slice(), &line_cwds[..]),
-            ("redirect", parsed.input_files.as_slice(), &line_cwds[..]),
+            ("redirect", input_files.as_slice(), &line_cwds[..]),
             ("code", code.as_slice(), &hook_cwd[..]),
         ]
         .into_iter()
+        .chain(looped)
         .map(|(what, files, cwds)| file_hit(what, files, cwds))
         .find_map(Result::transpose)
         .transpose()?,
@@ -470,7 +480,7 @@ fn redirect_onto_key_material(
     if parsed.output_files.len() > MAX_WORDS {
         return Err(TooComplex);
     }
-    let cwds = line_cwds(parsed, hook_cwd);
+    let cwds = line_cwds(parsed, hook_cwd, parsed.commands.len());
     let homes = crate::gates::secretpath::homes_resolved();
     for target in &parsed.output_files {
         if envread::is_socket_path(target) || target.trim().is_empty() {
@@ -6123,7 +6133,7 @@ fn lists_in_loop(
 /// Where the `mv` or `ln` with the words `words` puts something, when a link there goes itself and what
 /// it leads to stays, and whether that holds for a link to a folder too (`-T`, `-h`, `ln -n`), which
 /// these go into otherwise.
-fn replaces<'c>(copy: &'c CopyArgs, words: &[&str]) -> Option<(&'c str, bool)> {
+pub(crate) fn replaces<'c>(copy: &'c CopyArgs, words: &[&str]) -> Option<(&'c str, bool)> {
     let keeps = |w: &&str| {
         let short = w.strip_prefix('-').filter(|w| !w.starts_with('-'));
         // `-S` and `-t` take the rest as their value.
@@ -7301,11 +7311,35 @@ impl Cwds {
     }
 }
 
-/// Every directory the commands of `parsed` may run in, from `hook_cwd`: what is not tied to one
-/// command here (a redirect, the file `xargs -a` reads) resolves against each.
-fn line_cwds(parsed: &shell::Parsed, hook_cwd: &Path) -> Cwds {
+/// The files that a loop or a group of the line reads, each with the number of its first command, and the
+/// line's other input files. One counts among the others where it may be opened after a later `cd`: in a
+/// loop inside another, on a line with a function, or where a command reads the same file itself.
+fn loop_files(parsed: &shell::Parsed) -> (Vec<(String, usize)>, Vec<String>) {
+    let again = |[from, to]: [usize; 2]| {
+        let around = |[first, end]: &[usize; 2]| *first < from && to <= *end;
+        !parsed.functions.is_empty() || parsed.loops().iter().any(around)
+    };
+    let mut looped: Vec<(String, usize)> = Vec::new();
+    for read in &parsed.group_reads {
+        let opens = matches!(read.input.op.as_str(), "<" | "<>");
+        let file = read.input.target.as_ref().filter(|_| opens);
+        let file = file.map(|word| word.text.clone());
+        let file = file.filter(|file| {
+            parsed.input_files.contains(file) && !again(read.commands) && !parsed.is_claimed(file)
+        });
+        looped.extend(file.map(|file| (file, read.commands[0])));
+    }
+    let others = parsed.input_files.iter();
+    let others = others.filter(|file| !looped.iter().any(|(looped, _)| looped == *file));
+    let others = others.cloned().collect();
+    (looped, others)
+}
+
+/// Every directory the first `count` commands of `parsed` may leave the line in, from `hook_cwd`: what is
+/// not tied to one command here (a redirect, the file `xargs -a` reads) resolves against each.
+fn line_cwds(parsed: &shell::Parsed, hook_cwd: &Path, count: usize) -> Cwds {
     let mut cwds = Cwds::new(hook_cwd);
-    for cmd in &parsed.commands {
+    for cmd in parsed.commands.iter().take(count) {
         cwds.track(cmd, &[]);
     }
     cwds

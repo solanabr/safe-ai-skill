@@ -584,6 +584,8 @@ fn a_value_is_read_as_the_line_leaves_it() {
         }
     }
     let refused = pairs(&[
+        ("declare -n R=HOME; rm -rf \"$R\"", spelled.clone()),
+        ("typeset -n R=HOME; rm -rf \"$R\"/Documents", folder.clone()),
         ("D=cur; rm -rf \"${D:A}\"", folder.clone()),
         ("D=cur/x; rm -rf \"${D:A:h}\"", folder.clone()),
         ("D=~/projects/app/cur; rm -rf \"${D:A}\"", folder.clone()),
@@ -611,6 +613,8 @@ fn a_value_is_read_as_the_line_leaves_it() {
     ]);
     let silent: Vec<Call> = [
         "D=cur; ls \"${D:A}\"",
+        "OUT=build; declare -n R=OUT; rm -rf \"$R\"",
+        "declare -n R=HOME; ls \"$R\"/projects",
         "D=$HOME/projects/app; rm -rf \"${D:A}/build\"",
         "f=src/components/Button.tsx; f=${f:t}; rm -rf \"out/$f\"",
         "for t in a b; do f=packages/frontend/src/$t/Button.tsx; echo \"${f:t}\"; done",

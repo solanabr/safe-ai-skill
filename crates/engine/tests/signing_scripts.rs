@@ -132,6 +132,8 @@ const TELLING: &[(&str, &str)] = &[
     ("js", "const cfg = Object.fromEntries([['wallet', p], ['cluster', 'devnet']]);\nconsole.log(cfg, Array.from([p, 'devnet']).join(' '));"),
     ("js", "const reporter = { process: (s) => console.log(s) };\nreporter.process(`wallet ${p}`);"),
     ("py", "from dataclasses import dataclass\n@dataclass\nclass Config:\n    wallet: Path\n    cluster: str = 'devnet'\ncfg = Config(wallet=p)\nprint(cfg)"),
+    ("ts", "const say = (m: string): void => console.log(`[deploy] ${m}`);\nsay(`wallet ${p}`);\nconst cfg: { wallet: string } = { wallet: p };\nconsole.log(cfg);"),
+    ("js", "const { readFileSync, existsSync } = require('fs');\nif (!existsSync(p)) throw new Error(`no wallet at ${p}`);\nconsole.log('using', p);"),
 ];
 
 /// Ways a script loads the wallet to sign and shows none of it, each a script of its own.
@@ -147,6 +149,11 @@ const LOADING: &[(&str, &str)] = &[
     ("py", "def load(path):\n    with open(path) as f:\n        return Keypair.from_bytes(bytes(json.load(f)))\nkp = load(p)\nprint(p, kp.pubkey())"),
     ("py", "def read_json(path):\n    return json.loads(Path(path).read_text())\nkp = Keypair.from_bytes(bytes(read_json(p)))\nprint(kp.pubkey())"),
     ("py", "def load_wallet(path: Path) -> Keypair:\n    if not path.exists():\n        raise SystemExit(f'no wallet at {path}')\n    with open(path) as f:\n        secret = json.load(f)\n    return Keypair.from_bytes(bytes(secret))\nkp = load_wallet(p)\nprint('payer', kp.pubkey())"),
+    ("ts", "const load = (f: string): any => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(f, 'utf8')) as number[]));\nconst payer: any = load(p!);\nconsole.log(p as string, payer.publicKey.toBase58());"),
+    ("ts", "const w: string = process.env.ANCHOR_WALLET ?? path.join(process.env.HOME ?? '', '.config', 'solana', 'id.json');\nconst secret = <number[]>JSON.parse(fs.readFileSync(w, 'utf8'));\nconst payer = Keypair.fromSecretKey(Uint8Array.from(secret));\nconsole.log(`using ${w}`, payer.publicKey.toBase58());"),
+    ("py", "w = os.environ.get('ANCHOR_WALLET', str(p))\nprint('using', w)\nkp = Keypair.from_bytes(bytes(json.load(open(w))))\nprint(kp.pubkey())"),
+    ("ts", "import { readFileSync } from 'fs';\nconst home: string = os.homedir();\nconst w = path.join(home, '.config', 'solana', 'id.json');\nfunction loadKeypair(file: string): any {\n  return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(file, 'utf8'))));\n}\nconst payer = loadKeypair(w);\nconsole.log(`payer ${payer.publicKey.toBase58()} from ${w}`);"),
+    ("ts", "export const w: string = path.join(\n  os.homedir(),\n  '.config',\n  'solana',\n  'id.json',\n);\nexport const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(w, 'utf8'))));\nconsole.log(w, payer.publicKey.toBase58());"),
 ];
 
 /// Ways a script reads, copies, moves or links the wallet's file that look like telling its path, or
@@ -178,6 +185,19 @@ const READING: &[(&str, &str)] = &[
     ("py", "p.rename('out/k.json')"),
     ("py", "for f in sorted(Path.home().glob('.config/solana/*.json')):\n    print(open(f).read())\nprint(p.read_bytes())"),
     ("py", "import shutil\nshutil.copyfile(p, 'out/k.json')"),
+    ("ts", "const w: string = p;\nconsole.log(fs.readFileSync(w, 'utf8'));"),
+    ("ts", "const show = (f: string): string => fs.readFileSync(f, 'utf8');\nconsole.log(show(p));"),
+    ("ts", "async function show(f: string, n?: number): Promise<string> {\n  return fs.promises.readFile(f, 'utf8');\n}\nshow(p).then(console.log);"),
+    ("ts", "console.log(fs.readFileSync(p!, 'utf8'), fs.readFileSync(p as string));"),
+    ("ts", "interface Cfg { wallet: string }\nconst cfg: Cfg = { wallet: p };\nconsole.log(fs.readFileSync(cfg.wallet, 'utf8'));"),
+    ("ts", "const w: string = path.join(process.env.HOME!, '.config', 'solana', 'id.json');\nconsole.log(fs.readFileSync(w, 'utf8'));"),
+    ("ts", "const home: string = os.homedir();\nconst w = path.join(home, '.config', 'solana', 'id.json');\nconsole.log(fs.readFileSync(w, 'utf8'));"),
+    ("ts", "export const w: string = path.join(\n  os.homedir(),\n  '.config',\n  'solana',\n  'id.json',\n);\nconsole.log(fs.readFileSync(w, 'utf8'));"),
+    ("js", "const w = path.join(process.env.HOME ?? '', '.config', 'solana', 'id.json');\nconsole.log(fs.readFileSync(w, 'utf8'));"),
+    ("js", "const w = process.env.ANCHOR_WALLET ?? path.join(os.homedir(), '.config', 'solana', 'id.json');\nconsole.log(fs.readFileSync(w, 'utf8'));"),
+    ("py", "w = os.environ.get('ANCHOR_WALLET', str(p))\nprint(open(w).read())"),
+    ("py", "w = os.environ.get('ANCHOR_WALLET') or str(p)\nprint(open(w).read())"),
+    ("ts", "import { readFileSync } from 'fs';\nconst cfg: { wallet: string } = { wallet: p };\nconsole.log(readFileSync(cfg.wallet, 'utf8'));"),
 ];
 
 /// Scripts with a helper of their own around a CLI, which gives the wallet to a Solana CLI: judged as that
@@ -287,7 +307,11 @@ fn world(tag: &str) -> World {
         std::fs::create_dir_all(w.proj.join(folder)).unwrap();
     }
     std::fs::write(w.proj.join("data/a.json"), "{}\n").unwrap();
-    std::fs::write(w.proj.join("package.json"), "{\"version\": \"1.0.0\"}\n").unwrap();
+    std::fs::write(
+        w.proj.join("package.json"),
+        "{\"version\": \"1.0.0\", \"devDependencies\": {\"tsx\": \"4.0.0\"}}\n",
+    )
+    .unwrap();
     for (name, text) in SIGNING.iter().chain(SHOWING).chain(HELD) {
         let text = text
             .replace("@HEAD", HEAD)
@@ -320,6 +344,7 @@ fn run(name: &str) -> Call {
     Call::bash(match name.rsplit('.').next() {
         Some("py") => format!("python3 {name}"),
         Some("sh") => format!("bash {name}"),
+        Some("ts") => format!("npx tsx {name}"),
         _ => format!("node {name}"),
     })
 }

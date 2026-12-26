@@ -177,6 +177,26 @@ fn value_parts(
                 .collect(),
         );
     }
+    // A variable of the environment that may not be set, and the keypair's path that stands for it then.
+    // A program's name that does is not known: the variable may name another.
+    for or in ["??", "||", " or "] {
+        let Some((first, rest)) = expr.split_once(or) else {
+            continue;
+        };
+        const ENV: &[&str] = &[
+            "process.env",
+            "Bun.env",
+            "Deno.env",
+            "os.environ",
+            "os.getenv",
+        ];
+        if ENV.iter().any(|env| first.trim_start().starts_with(env)) && !reads_home(first) {
+            let made = part(from + first.len() + or.len(), rest);
+            if names_json(&made) {
+                return Some(made);
+            }
+        }
+    }
     // Python's `'…%s…' % …` and `'…{}…'.format(…)`: what the code puts in the string.
     if let Some(parts) = formatted_parts(code, from, expr, value, path, depth) {
         return Some(parts);
@@ -290,7 +310,16 @@ fn value_parts(
     let arg = |(start, text): &(usize, &str)| part(at + start, text);
     match last_name(expr[..open].trim()) {
         "homedir" | "home" if inner.trim().is_empty() => Some(vec![Piece::Home]),
-        "join" => Some(joined(args.iter().map(arg).collect())),
+        // The list may end in a comma.
+        "join" => {
+            let given = args.iter().filter(|(_, text)| !text.trim().is_empty());
+            Some(joined(given.map(arg).collect()))
+        }
+        // `os.environ.get('WALLET', path)`: what stands for a variable that is not set.
+        "get" | "getenv" if args.len() == 2 && expr.starts_with("os.") => {
+            let made = arg(&args[1]);
+            names_json(&made).then_some(made).or_else(unknown)
+        }
         // Node's `path.resolve(__dirname, '..')`: a part from the root starts over.
         "resolve" if args.len() > 1 => {
             let parts: Vec<Vec<Piece>> = args.iter().map(arg).collect();
@@ -385,6 +414,83 @@ fn globbed<'c>(code: &'c str, name: &str, at: usize) -> Option<(usize, &'c str)>
     let inner = inside(code, open)?;
     let (offset, first) = split_top(inner, ',').into_iter().next()?;
     Some((open + offset, first))
+}
+
+/// Most values of code that [`paths_spelled`] works out.
+const MOST_PATHS: usize = 64;
+/// The longest one of them.
+const MOST_VALUE_BYTES: usize = 1024;
+
+/// `code` as the reader has it, with each keypair's path it makes of parts in place of what makes it:
+/// `const w = path.join(home, 'x', 'id.json')` after `const home = "~"` is `const w = "~/x/id.json"`. So a
+/// follow of the path starts where the code makes it, as where it spells it.
+pub(super) fn paths_spelled(code: &str, kind: Kind) -> String {
+    if !matches!(kind, Kind::Python | Kind::Node) {
+        return code.to_string();
+    }
+    let (_, texts) = text_spans(code, kind);
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    // What a statement gives a name, and what a call that joins paths makes.
+    let mut makers: Vec<Range<usize>> = Vec::new();
+    for (at, _) in code.match_indices('=') {
+        let after = &code[at + 1..];
+        let given = !after.starts_with(['=', '>', '~'])
+            && code[..at].ends_with(|c| part(c) || matches!(c, ' ' | ')' | ']'))
+            && !secrets::in_spans(&texts, at);
+        if given {
+            let value = after.trim_start_matches([' ', '\t', '\n']);
+            let start = code.len() - value.len();
+            let mut end = value.len().min(MOST_VALUE_BYTES);
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            let value = statement_of(&value[..end]);
+            makers.push(start..start + value.trim_end().len());
+        }
+    }
+    for join in ["join(", "resolve("] {
+        for (at, _) in code.match_indices(join) {
+            let start = code[..at].trim_end_matches(|c| part(c) || c == '.').len();
+            let brackets = match secrets::in_spans(&texts, at) {
+                true => Vec::new(),
+                false => calls::around(code, at + join.len()),
+            };
+            let call = brackets.first().filter(|call| call.start == start);
+            makers.extend(call.map(|call| start..start + call.text.len()));
+        }
+    }
+    makers.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+    let none = (usize::MAX, usize::MAX);
+    let (mut out, mut at, mut looked) = (String::with_capacity(code.len()), 0, 0);
+    for range in makers {
+        let expr = &code[range.clone()];
+        let made = expr.contains(['(', '+', '`', '/', '?', '|']);
+        if range.start < at || !made || expr.len() >= MOST_VALUE_BYTES || looked >= MOST_PATHS {
+            continue;
+        }
+        looked += 1;
+        let parts = value_parts(code, range.start, expr, none, "", 0);
+        let parts = merged(&parts.unwrap_or_default());
+        let known = !parts.is_empty()
+            && parts
+                .iter()
+                .all(|part| matches!(part, Piece::Text(_) | Piece::Home));
+        let path: String = parts
+            .iter()
+            .map(|part| match part {
+                Piece::Text(text) => text.as_str(),
+                _ => "~",
+            })
+            .collect();
+        let plain = !path.contains(['"', '\\', '\n']) && path.contains('/');
+        if known && plain && super::is_keypair(&path) {
+            out.push_str(&code[at..range.start]);
+            out.push_str(&format!("\"{path}\""));
+            at = range.end;
+        }
+    }
+    out.push_str(&code[at..]);
+    out
 }
 
 /// The value of `text.replace(old, new)` where the three are known, `part` telling each at its place from

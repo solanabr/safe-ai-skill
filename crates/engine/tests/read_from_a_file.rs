@@ -175,6 +175,25 @@ fn a_name_that_leads_elsewhere_is_refused_as_spelled() {
     assert!(silent.is_empty(), "\n{}", silent.join("\n"));
 }
 
+/// The refusal says where the empty name comes from, and the form that stops there.
+#[test]
+fn the_refusal_names_the_read_and_the_form_that_stops() {
+    let w = guarded_world("read-reason");
+    for step in ["rm -rf \"$d\"/*", "mv \"$d\"/* /tmp/x/"] {
+        let line = format!("while read -r d; do {step}; done < data/names.txt");
+        let (got, why) = w.decide(DECIDING[0], &Call::bash(line.as_str()));
+        assert_eq!(got, "deny", "{line}");
+        let says = [
+            "with an empty line read into `$d` that is `/*`",
+            "write `${d:?",
+        ];
+        // The test world keeps the start of a reason: a move's is longer.
+        let says = &says[..if step.starts_with("rm") { 2 } else { 1 }];
+        assert!(says.iter().all(|part| why.contains(part)), "{line}: {why}");
+        assert!(!why.contains("substitution"), "{line}: {why}");
+    }
+}
+
 /// What a delete, a move or a lock of all that a list names gets does not change with the list.
 #[test]
 fn a_delete_of_all_of_such_a_folder_keeps_its_verdict() {
@@ -286,6 +305,15 @@ fn elsewhere(home: &str) -> Vec<(String, String)> {
             format!("cd {home}/.ssh && docker run --rm -v .:/k alpine true"),
         ));
     }
+    // A store's file that a loop reads, from where the line may be when it opens it.
+    for line in [
+        "cd ~/.aws && while read -r l; do echo \"$l\"; done < credentials",
+        "while :; do while read -r l; do echo \"$l\"; done < credentials; cd ~/.aws; done",
+        "f() { while read -r l; do echo \"$l\"; done < credentials; }; cd ~/.aws; f",
+        "while read -r d; do (cd ~/.aws && cat < credentials); done < credentials",
+    ] {
+        out.push((line.to_string(), "cat ~/.aws/credentials".to_string()));
+    }
     // Which file the `read` takes its names from.
     for line in [
         "while read -r d < lists/ssh; do (cd \"$d\" && grep -rn x .); break; done < data/names.txt",
@@ -333,10 +361,16 @@ fn deletes() -> Vec<(String, &'static str)> {
             "lists/ssh" => "DDDDDD",
             _ => "......",
         };
+        // The form the refusal recommends: an empty name stops the command.
+        let stops = match list {
+            "lists/ssh" => "DDDDD.",
+            _ => "......",
+        };
         for (step, verdict) in [
             ("rm -rf \"$d\"", "......"),
             ("rm -rf $d", "......"),
             ("rm -rf \"$d\"/*", "DDDDD."),
+            ("rm -rf \"${d:?}\"/*", stops),
             ("rm -rf \"$d\"/dist", "......"),
             ("(cd \"$d\" && rm -rf *)", "DDDDD."),
             ("(cd \"$d\" && rm -rf dist)", "......"),

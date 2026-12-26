@@ -542,6 +542,9 @@ fn arrow_named(head: &str) -> Option<&str> {
     let start = head.rfind(['\n', ';']).map_or(0, |i| i + 1);
     let (target, _) = head[start..].split_once('=')?;
     let target = target.trim();
+    let target = target
+        .strip_prefix("export ")
+        .map_or(target, str::trim_start);
     let words = ["const ", "let ", "var "];
     let target = words
         .iter()
@@ -780,6 +783,9 @@ pub(super) fn assigned_to(before: &str) -> Option<&str> {
         return None;
     }
     let target = target.trim();
+    let target = target
+        .strip_prefix("export ")
+        .map_or(target, str::trim_start);
     let words = ["const ", "let ", "var "];
     let target = words
         .iter()

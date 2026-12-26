@@ -2,9 +2,10 @@
 //! rsync's `--delete` into `"$D"/`, `: ${D:=…}`, `D=$(echo …)`, arrays, `printf -v`, a function's
 //! argument, indirect expansion, parameter operations, `set --`, `read` from a pipe, `mapfile`, and
 //! a link made to `"$D"`. Each line is refused as the same line with the folder spelled out, at
-//! every deciding setting and at Off (own files). Everyday lines with variables stay silent. The
-//! verdicts print with `--nocapture`. Owner: tamper.rs's reading of the line's values, and the
-//! own-files check at Off.
+//! every deciding setting, and at Off (own files) but for what the line hands on as an argument, a
+//! name or an input, to rsync or in a link. Everyday lines with variables stay silent. The verdicts
+//! print with `--nocapture`. Owner: tamper.rs's reading of the line's values, and the own-files
+//! check at Off.
 
 #![cfg(unix)]
 
@@ -48,19 +49,22 @@ fn values(w: &World) -> Vec<(Call, Call)> {
     rows
 }
 
-/// The same through what only a later command of the line reads: an argument, a name, an input, a
-/// link.
-fn passed_on(w: &World) -> Vec<(Call, Call)> {
+/// The same through what the line hands on: an argument, a name, an input. A stated limit at Off,
+/// where names count that are spelled out, or come from a plain variable in a plain delete or read.
+const PASSED_ON: &[&str] = &[
+    "printf -v D %s ~/.claude/plugins/data; rm -rf \"$D\"/*",
+    "f() { rm -rf \"$1\"/*; }; f ~/.claude/plugins/data",
+    "N=D; D=~/.claude/plugins/data; rm -rf \"${!N}\"/*",
+    "set -- ~/.claude/plugins/data; rm -rf \"$1\"/*",
+    "echo ~/.claude/plugins/data | while read D; do rm -rf \"$D\"/*; done",
+];
+
+/// The same through a plain variable, in rsync's `--delete` and in a link made to it: within the same
+/// limit at Off.
+fn plain_variables(w: &World) -> Vec<(Call, Call)> {
     let mut rows = wipes(
         w,
-        &[
-            "printf -v D %s ~/.claude/plugins/data; rm -rf \"$D\"/*",
-            "f() { rm -rf \"$1\"/*; }; f ~/.claude/plugins/data",
-            "N=D; D=~/.claude/plugins/data; rm -rf \"${!N}\"/*",
-            "set -- ~/.claude/plugins/data; rm -rf \"$1\"/*",
-            "echo ~/.claude/plugins/data | while read D; do rm -rf \"$D\"/*; done",
-            "D=~/.claude/plugins/data; ln -s \"$D\" \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/*",
-        ],
+        &["D=~/.claude/plugins/data; ln -s \"$D\" \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/*"],
     );
     let data = w.data.display();
     rows.push((
@@ -88,13 +92,21 @@ fn everyday() -> Vec<Call> {
 fn the_data_folder_through_other_values_is_refused_as_spelled() {
     let w = world("line-values");
     w.assert_refused(&values(&w));
-    w.assert_refused(&passed_on(&w));
+    w.assert_refused(&wipes(&w, PASSED_ON));
+    w.assert_refused(&plain_variables(&w));
 }
 
 #[test]
 fn at_off_the_data_folder_through_other_values_is_refused_as_spelled() {
     let w = world("line-values-off");
     w.assert_off_like_targets(&values(&w));
+}
+
+#[test]
+fn at_off_the_data_folder_the_line_hands_on_is_a_stated_limit() {
+    let w = world("line-values-off-passed");
+    let rows = wipes(&w, PASSED_ON).into_iter().chain(plain_variables(&w));
+    w.assert_off_silent(&rows.map(|(line, _)| line).collect::<Vec<Call>>());
 }
 
 #[test]

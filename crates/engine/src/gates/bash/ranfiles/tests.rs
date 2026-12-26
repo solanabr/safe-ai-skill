@@ -1428,6 +1428,7 @@ fn the_path_of_the_wallet_told_shows_none_of_its_key() {
         "const spinner = ora(`Loading ${p}`).start();\nspinner.succeed(`Loaded ${p}`);",
         "function log(...a) { console.log('[x]', ...a); }\nlog('wallet', p);",
         "const expand = (f) => f.replace('~', '/h');\nconst w = expand(p);\nconsole.log(w);",
+        "const { readFileSync, existsSync } = require('fs');\nconsole.log(existsSync(p), p);",
         "const cfg = { wallet: p, idl: 'a.json' };\nconsole.log(fs.readFileSync(cfg.idl, 'utf8'), cfg.wallet);",
     ] {
         assert!(kept(false, then), "{then}");
@@ -1464,6 +1465,8 @@ fn the_path_of_the_wallet_told_shows_none_of_its_key() {
         "function get(f) { return fs.readFileSync(f, 'utf8'); }\nconsole.log(get(p));",
         "const cfg = { wallet: p };\nconsole.log(fs.readFileSync(cfg.wallet, 'utf8'));",
         "const cfg = { p };\nconsole.log(fs.readFileSync(cfg.p, 'utf8'));",
+        // A name taken out of `fs` for a check's is a reader still.
+        "const { readFileSync: existsSync } = require('fs');\nconsole.log(existsSync(p, 'utf8'));",
         "fs.promises.readFile(p, 'utf8').then((d) => console.log(d));",
         "[p].forEach((f) => console.log(fs.readFileSync(f, 'utf8')));",
         "console.log(fs.readFileSync(untildify(p), 'utf8'));",

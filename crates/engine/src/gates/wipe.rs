@@ -185,6 +185,8 @@ enum Kind {
     Made,
     /// All of a folder a command substitution names that the hook cannot work out.
     Unnamed,
+    /// All of a folder whose name a `read` takes, which with an empty line is the root.
+    Read,
     /// A personal folder's name spelled out below a folder a variable nothing in sight sets names.
     Unseen,
     /// All that `git ls-files` lists: what `git clean` deletes, or the files under git.
@@ -194,7 +196,7 @@ enum Kind {
 impl Kind {
     fn what(self) -> &'static str {
         match self {
-            Kind::Root => "the filesystem root",
+            Kind::Root | Kind::Read => "the filesystem root",
             Kind::System => "a directory of the system",
             Kind::TopLevel => "a top-level directory",
             Kind::AboveHome => "a directory that holds the home directory",
@@ -323,6 +325,16 @@ impl Hit {
             all: true,
             empty: None,
             keeps_git: false,
+        }
+    }
+
+    /// A delete of `shown`, all of a folder whose name a `read` takes into the variable `name`, `path`
+    /// with an empty line.
+    fn read(shown: &str, (name, path): (String, String)) -> Hit {
+        Hit {
+            kind: Kind::Read,
+            empty: Some((name, path)),
+            ..Hit::unnamed(shown)
         }
     }
 
@@ -925,6 +937,9 @@ impl Places {
                 kind: Kind::GitFiles,
                 ..Hit::unnamed(&word.text)
             });
+        }
+        if let Some(empty) = scope.all_below_a_read(word) {
+            return Some(Hit::read(&word.text, empty));
         }
         // All of a folder a substitution the hook cannot work out names, or the folder a `cd` went
         // into that way; not what a list hands an `xargs`, below Medium.
@@ -1923,6 +1938,14 @@ fn main_checkout(root: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((main, common))
 }
 
+/// What leaves the variable `name` of `hit` with no value.
+fn unset(hit: &Hit, name: &str) -> String {
+    match hit.kind {
+        Kind::Read => format!("an empty line read into `${name}`"),
+        _ => format!("`${name}` unset"),
+    }
+}
+
 /// Why a delete is refused, in one sentence.
 fn refusal(hit: &Hit, how: How) -> String {
     if matches!(how, How::Move | How::Remove) {
@@ -1944,11 +1967,15 @@ fn refusal(hit: &Hit, how: How) -> String {
         }
         let instead = match name.as_str() {
             "TMPDIR" => "write `${TMPDIR:-/tmp}` so it is the temporary folder there too".into(),
+            _ if hit.kind == Kind::Read => {
+                format!("write `${{{name}:?}}` so an empty name stops the command")
+            }
             _ => format!("write `${{{name}:?}}` so an unset variable stops the command"),
         };
+        let unset = unset(hit, name);
         return format!(
-            "safe-ai-skill delete guard: this deletes `{shown}` recursively, and with `${name}` \
-             unset that is `{path}`, {what}; {instead}, or use the literal path."
+            "safe-ai-skill delete guard: this deletes `{shown}` recursively, and with {unset} that \
+             is `{path}`, {what}; {instead}, or use the literal path."
         );
     }
     // A name the hook cannot work out, where no other way to the place explains it better.
@@ -2092,10 +2119,13 @@ fn moved_refusal(hit: &Hit, how: How) -> String {
             "spell the path out, or ask the user to run it".to_string(),
         ),
         Some((name, path)) => (
-            format!("with `${name}` unset that is `{path}`, {what}"),
+            format!("with {} that is `{path}`, {what}", unset(hit, name)),
             format!(
-                "write `${{{name}:?}}` so an unset variable stops the command, or use the \
-                 literal path"
+                "write `${{{name}:?}}` so {} stops the command, or use the literal path",
+                match hit.kind {
+                    Kind::Read => "an empty name",
+                    _ => "an unset variable",
+                }
             ),
         ),
         None if hit.any_name && !explained && hit.kind != Kind::Keypair => (

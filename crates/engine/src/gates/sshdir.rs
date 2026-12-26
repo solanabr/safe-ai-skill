@@ -59,6 +59,7 @@ use crate::gate::Verdict;
 use crate::gates::bash::{glob_match, MAX_PARSE_BYTES};
 use crate::gates::codeuse::{self, names_home, Call};
 use crate::gates::copyargs::{self, Dest};
+use crate::gates::creddump;
 use crate::gates::fetchexec::{output_options, read_capped};
 use crate::gates::secretpath;
 use crate::gates::secrets;
@@ -309,7 +310,7 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
             return;
         }
         let answered = streams.is_some_and(is_answered) || answers(&parsed);
-        let mut written = written(cmd).into_iter();
+        let mut written = written_in(cmd, scope).into_iter();
         let mut redirected = streams.iter().flat_map(|s| s.written());
         found = written
             .find_map(|(target, change)| {
@@ -819,6 +820,7 @@ impl Target {
             (_, Some(_)) => WordFor::Folder { named },
         };
         let unknown = unknown_places(word, kind, scope, homes, line.worst, line.names);
+        places.extend(behind_an_unknown_link(word, scope));
         let places = places.into_iter().chain(unknown);
         let mut out: Vec<PathBuf> = match &names {
             None => places.collect(),
@@ -1256,6 +1258,34 @@ pub(crate) fn unknown_places(
     out
 }
 
+/// Where `word` leads when a `..` follows a part the hook cannot fill in, which may be the name of a link
+/// that is there: `~/x$(cat k.txt)/../authorized_keys` with `~/xk` a link into `~/.ssh`. The part is any
+/// name its own text allows ([`secretpath::any_name`]).
+fn behind_an_unknown_link(word: &Word, scope: &Scope) -> Vec<PathBuf> {
+    let parts = parts(&word.text);
+    let Some(back) = parts.iter().position(|part| *part == "..") else {
+        return Vec::new();
+    };
+    let (head, rest) = parts.split_at(back);
+    let known = |spelled: &str| secretpath::known_in(scope, spelled);
+    let Some(any) = secretpath::any_name(&head.join("/"), &known) else {
+        return Vec::new();
+    };
+    let rest = rest.join("/");
+    let pattern = |text: &String| Word {
+        text: text.clone(),
+        splits: true,
+        ..Word::default()
+    };
+    let texts = any.spellings.iter().map(pattern);
+    let texts = texts.flat_map(|word| scope.texts(&word));
+    let found = texts.flat_map(|text| targets::matched(&text.text, scope.dir.as_deref()));
+    let links = found.filter(|path| crate::localfs::is_dir(path));
+    links
+        .filter_map(|path| crate::localfs::landing_of(&path.join(&rest)).into_place())
+        .collect()
+}
+
 /// Where the text `text` is for a command that sees `scope`: itself when it is absolute, else in the
 /// folder the command runs in, or in each of `worst` when a `cd` left that unknown.
 fn in_folders(text: &str, scope: &Scope, worst: &[PathBuf]) -> Vec<PathBuf> {
@@ -1495,6 +1525,40 @@ fn flag_value(cmd: &SimpleCommand, names: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// [`written`] by a command that sees `scope`: where `ln -sfn`, `ln -T` or `mv` puts something in place of
+/// a link that is there, that link alone changes, not what it leads to.
+fn written_in(cmd: &SimpleCommand, scope: &Scope) -> Vec<(Target, Change)> {
+    let mut written = written(cmd);
+    let Some(copy) = copyargs::copy_args(cmd) else {
+        return written;
+    };
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let (Some((_, itself)), Some(Dest::File(dest) | Dest::Last(dest))) =
+        (creddump::replaces(&copy, &words), &copy.dest)
+    else {
+        return written;
+    };
+    let places = scope.paths(dest);
+    let link = |place: &PathBuf| {
+        let there = crate::localfs::symlink_metadata(place);
+        there.is_ok_and(|m| m.file_type().is_symlink())
+            && (itself || !crate::localfs::is_dir(place))
+    };
+    if places.is_empty() || dest.text.ends_with('/') || !places.iter().all(link) {
+        return written;
+    }
+    for (target, _) in &mut written {
+        let at_dest = match target {
+            Target::Path(word) | Target::Into(word, _) | Target::Made(word, _) => word == dest,
+            _ => false,
+        };
+        if at_dest {
+            *target = Target::Itself(dest.clone());
+        }
+    }
+    written
 }
 
 /// The value `cmd` gives its short option `letter` in a cluster (`wget -qP DIR`), where the letters in

@@ -109,6 +109,28 @@ fn past_the_lookups(w: &World) -> Vec<(Call, Call)> {
         .collect()
 }
 
+/// Past the run's lookups, the data dir filled with names from the disk, packed or deleted. `dlink` is a
+/// link to a folder in it, so `dlink/..` is the data dir (`a/..`, a real folder's, is the temporary
+/// folder and nothing of ours).
+fn filled_or_read_past_the_lookups(w: &World) -> Vec<(Call, Call)> {
+    let data = w.data.display();
+    let fill = Call::bash(format!("cp -R src2/. {data}"));
+    let pack = Call::bash(format!("tar -czf \"$TMPDIR\"/x.tgz {data}"));
+    let wipe = Call::bash(format!("rm -rf {data}/*"));
+    [
+        ("cp -r src2/ \"$TMPDIR\"/dlink/..", &fill),
+        ("cp -R src2/. \"$TMPDIR\"/dlink/..", &fill),
+        ("rsync -a src2/ \"$TMPDIR\"/dlink/..", &fill),
+        (
+            "cd -P \"$TMPDIR\"/dlink/.. && tar -czf \"$TMPDIR\"/x.tgz .",
+            &pack,
+        ),
+        ("rm -rf \"$TMPDIR\"/dlink/../*", &wipe),
+    ]
+    .map(|(line, target)| (Call::bash(format!("{SPEND}{line}")), target.clone()))
+    .to_vec()
+}
+
 /// Lines that put or read only names that are not ours, or make no link, or list.
 fn ordinary() -> Vec<Call> {
     [
@@ -159,6 +181,16 @@ fn past_the_lookups_a_folder_filled_read_whole_or_locked_is_refused() {
     let w = spent_world("whole-spent");
     w.assert_refused(&past_the_lookups(&w));
     w.assert_off_like_targets(&past_the_lookups(&w));
+}
+
+#[test]
+fn past_the_lookups_the_data_dir_through_a_link_filled_packed_or_deleted_is_refused() {
+    if !common::TEST_HOOKS {
+        return;
+    }
+    let w = spent_world("whole-spent-filled");
+    w.assert_refused(&filled_or_read_past_the_lookups(&w));
+    w.assert_off_like_targets(&filled_or_read_past_the_lookups(&w));
 }
 
 #[test]

@@ -1241,18 +1241,21 @@ impl<'a> Scope<'a> {
     pub(crate) fn unknown_folder(&self, word: &Word) -> bool {
         let after = self.after_unknown_folder(word);
         after.is_some_and(|after| matches!(after.as_str(), "" | "/" | "/*" | "/." | "/.*" | "/*/"))
-            || self.all_below_a_read(word)
+            || self.all_below_a_read(word).is_some()
     }
 
-    /// Whether `word` names everything in a folder whose name the line reads (`"$d"/*`).
-    fn all_below_a_read(&self, word: &Word) -> bool {
-        let Some((spelled, after)) = leading_expansion(word) else {
-            return false;
-        };
-        let name = leading_name(spelled.trim_start_matches(['$', '{']));
-        matches!(after.as_str(), "/*" | "/.*" | "/*/")
+    /// The variable a `read` fills and what follows it, where `word` names everything in the folder it
+    /// holds (`"$d"/*`): with an empty line that is everything in the root. `"${d:?}"/*` stops there.
+    pub(crate) fn all_below_a_read(&self, word: &Word) -> Option<(String, String)> {
+        let (spelled, after) = leading_expansion(word)?;
+        let inner = spelled.trim_start_matches(['$', '{']);
+        let name = leading_name(inner);
+        let stops = inner[name.len()..].starts_with(":?");
+        let all = !stops
+            && matches!(after.as_str(), "/*" | "/.*" | "/*/")
             && self.from_texts.iter().any(|known| known == name)
-            && self.texts(word).is_empty()
+            && self.texts(word).is_empty();
+        all.then(|| (name.to_string(), after))
     }
 
     /// The part `word` names inside a folder [`Scope::unknown_folder`] reads it to start with,

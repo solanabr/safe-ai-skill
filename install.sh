@@ -580,6 +580,9 @@ while [ -n "${records}" ]; do
   fi
 done
 
+# What stands for the version of a copy that Claude Code lists without one.
+unlisted='of a version claude plugin list --json does not show'
+
 # left_as_it_is [version]: exits where the plugin is left at that version, or not installed. With a
 # version asked for (--version, install-pinned.sh) that it is not at, the exit status is 1, so that a
 # script does not take it for that release.
@@ -679,13 +682,13 @@ if [ -n "${own_user}" ]; then
     err "  claude plugin marketplace update safe-ai-skill"
     err "  claude plugin update ${PLUGIN_ID}"
   fi
-  left_as_it_is "${own_version}"
+  left_as_it_is "${own_version:-${unlisted}}"
 fi
 if [ -n "${other_user}" ]; then
   from="$(marketplace_source "${other_user#safe-ai-skill@}")"
   err "the Claude Code plugin is already installed for your user as ${other_user}${from:+, from ${from}}; left as it is, since with two copies installed only one copy's hooks register."
   err "To move to ${PLUGIN_ID}, read https://github.com/${REPO}/blob/main/docs/upgrading.md#moving-from-safe-ai-skillstbr first."
-  left_as_it_is "${other_version}"
+  left_as_it_is "${other_version:-${unlisted}}"
 fi
 if [ -n "${projects}" ]; then
   if [ -n "${other_project}" ]; then

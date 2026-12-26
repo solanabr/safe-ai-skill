@@ -291,3 +291,44 @@ fn a_sourced_file_and_a_copy_through_a_link_leave_ordinary_lines_silent() {
     rows.push((Call::bash(before), "DDDDD."));
     assert_cells(&w, &rows);
 }
+
+/// What `ln -sfn`, `ln -h` and `mv` put in place of a link into `~/.ssh` changes the link, not the folder or
+/// the file it leads to; without `-n` a link to a folder is gone into. A part nobody knows before a `..` may
+/// be a link that is there, and the `..` then steps back from where it leads.
+#[test]
+fn a_link_that_is_replaced_and_one_an_unknown_name_may_be() {
+    use std::os::unix::fs::symlink;
+    let w = World::new("replaced-links");
+    std::fs::create_dir_all(w.home.join(".ssh/d")).unwrap();
+    std::fs::create_dir_all(w.home.join("xother")).unwrap();
+    std::fs::write(w.home.join(".ssh/authorized_keys"), "k\n").unwrap();
+    symlink(w.home.join(".ssh"), w.proj.join("sshl")).unwrap();
+    symlink(w.home.join(".ssh/authorized_keys"), w.proj.join("keysl")).unwrap();
+    symlink(w.home.join(".ssh/d"), w.home.join("xk")).unwrap();
+    std::fs::write(w.proj.join("k.txt"), "k\n").unwrap();
+    let silent = calls(&[
+        "ln -sfn a sshl",
+        "ln -sfh a sshl",
+        "ln -sfn \"$PWD/dist\" sshl",
+        "ln -sf a keysl",
+        "mv -f a.txt keysl",
+        "echo k >> ~/y$(cat k.txt)/../notes.txt",
+        "echo k >> ~/x$(cat k.txt)/../../notes.txt",
+        "cp a.txt \"$SAS_A/$SAS_B/../notes.txt\"",
+    ]);
+    w.assert_silent(&silent);
+    let rows: Vec<(Call, &str)> = [
+        "ln -sf authorized_keys sshl",
+        "ln -sfn a sshl/authorized_keys",
+        "ln -sfn a ~/.ssh/authorized_keys",
+        "cp a.txt keysl",
+        "echo k >> keysl",
+        "echo k >> ~/x$(cat k.txt)/../authorized_keys",
+        "echo k >> ~/x$SAS_K/../authorized_keys",
+        "cp authorized_keys ~/x$(cat k.txt)/../",
+    ]
+    .iter()
+    .map(|line| (Call::bash(*line), "DDDDD."))
+    .collect();
+    assert_cells(&w, &rows);
+}

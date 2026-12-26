@@ -66,6 +66,24 @@ fn own_files_through_a_looked_up_name_are_refused() {
     w.assert_refused(&own_files_through_names(&w));
 }
 
+/// Open. Owner: the line's variable reader.
+#[test]
+fn a_delete_of_the_home_itself_through_a_nameref_is_refused() {
+    let w = World::new("indirect-home-itself");
+    w.assert_refused(&[(
+        Call::bash("declare -n R=HOME; rm -rf \"$R\""),
+        Call::bash("rm -rf ~"),
+    )]);
+}
+
+/// At Off names count that are spelled out or come from a plain variable.
+#[test]
+fn at_off_own_files_through_a_looked_up_name_are_a_stated_limit() {
+    let w = World::new("indirect-own-off");
+    let rows = own_files_through_names(&w).into_iter();
+    w.assert_off_silent(&rows.map(|(line, _)| line).collect::<Vec<Call>>());
+}
+
 #[test]
 fn a_variable_that_holds_a_name_stays_silent() {
     let w = World::new("indirect-plain");

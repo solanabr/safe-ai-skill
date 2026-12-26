@@ -150,6 +150,13 @@ fn what_the_link_reaches_beside_the_wallet_stays_silent() {
     w.assert_silent(&beside_the_wallet());
 }
 
+/// `mv` over a link to the wallet puts the file in the link's place.
+#[test]
+fn a_file_moved_in_place_of_a_link_to_the_wallet_is_silent() {
+    let w = world("wallet-link-moved-over");
+    w.assert_silent(&[Call::bash("mv \"$TMPDIR\"/a/keep.txt \"$TMPDIR\"/wl")]);
+}
+
 #[test]
 fn at_off_what_the_link_reaches_beside_the_wallet_stays_silent() {
     let w = world("wallet-beside-off");

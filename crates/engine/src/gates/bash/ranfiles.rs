@@ -59,6 +59,7 @@ mod prose;
 mod reader;
 mod signers;
 mod source;
+mod typescript;
 mod wallet;
 mod wrappers;
 
@@ -908,7 +909,7 @@ pub(crate) fn typed_keypair_kept(
     policy: &Policy,
 ) -> bool {
     let kind = if python { Kind::Python } else { Kind::Node };
-    let read = read_code(code);
+    let read = programs::paths_spelled(&read_code(code), kind);
     let modules = calls::Modules::default();
     let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
     let sent = || {
@@ -2229,7 +2230,20 @@ fn reads_a_kept_keypair(
         return false;
     };
     let python = kind == Kind::Python;
-    let keypairs: Vec<&String> = paths.iter().filter(|path| is_keypair(path)).collect();
+    // The path that the line reads, too, where the code makes it of parts ([`programs::paths_spelled`]).
+    let read = programs::paths_spelled(&read_code(text), kind);
+    let line_reads = parsed
+        .commands
+        .iter()
+        .flat_map(|cmd| cmd.words.iter().skip(1));
+    let line_reads = line_reads
+        .map(|word| word.text.clone())
+        .filter(|path| read.contains(path));
+    let keypairs: Vec<String> = paths
+        .into_iter()
+        .chain(line_reads)
+        .filter(|path| is_keypair(path))
+        .collect();
     !keypairs.is_empty()
         && keypairs
             .iter()

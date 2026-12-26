@@ -73,11 +73,30 @@ pub(crate) fn assigned(command: &str, held: bool) -> Vec<(String, String)> {
             _ => {}
         }
     }
+    let is_name = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut stands_for: Vec<(String, String)> = Vec::new();
     for cmd in &parsed.commands {
-        if STATEMENTS.contains(&cmd.program().as_str()) {
-            cmd.words.iter().skip(1).for_each(|word| take(word, true));
+        let program = cmd.program();
+        if !STATEMENTS.contains(&program.as_str()) {
+            continue;
         }
+        let args = cmd.words.iter().skip(1);
+        // `declare -n R=HOME`: `$R` is `$HOME`.
+        if args
+            .clone()
+            .any(|w| shell::makes_nameref(&program, &w.text))
+        {
+            let given = args.filter_map(|word| assignment(&word.text));
+            let named = given.filter(|(_, other)| is_name(other));
+            stands_for.extend(named.map(|(name, other)| (name.into(), format!("${other}"))));
+            continue;
+        }
+        args.for_each(|word| take(word, true));
     }
+    values.append(&mut stands_for);
     let mut read = |parsed: &shell::Parsed| {
         for (name, list) in shell::lists(parsed) {
             for value in list {

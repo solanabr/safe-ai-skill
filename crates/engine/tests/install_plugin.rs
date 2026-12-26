@@ -107,6 +107,28 @@ fn another_marketplaces_copy_for_the_user_is_left_as_it_is() {
     }
 }
 
+/// A copy that is there without a version in Claude Code's list is not one that is missing: what the
+/// installer says at the end agrees with its first line.
+#[test]
+fn a_copy_whose_version_is_not_listed_is_not_called_missing() {
+    let Some(s) = setup("install-plugin-no-version") else {
+        return;
+    };
+    for id in ["safe-ai-skill@safe-ai-skill", "safe-ai-skill@stbr"] {
+        let list = format!(r#"[{{"id":"{id}","scope":"user","enabled":true}}]"#);
+        let out = s.install(&list, KIT_MARKET);
+        asked_for_another(&out);
+        for said in [
+            format!("already installed for your user as {id}"),
+            "is of a version claude plugin list --json does not show".to_string(),
+        ] {
+            assert!(out.stderr.contains(&said), "{said}: {}", out.stderr);
+        }
+        let missing = out.stderr.contains("is not installed for your user");
+        assert!(!missing, "{}", out.stderr);
+    }
+}
+
 /// The kit installs its copy per project. A copy for the user would be a second one in those
 /// projects, so nothing is installed, and install.sh says where the kit's copy is and how to
 /// install anyway (it used to say "already installed").

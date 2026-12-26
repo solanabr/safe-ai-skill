@@ -322,8 +322,12 @@ const DUNDERS: &[&str] = &[
 const FS_MODULES: &[&str] = &["fs", "node:fs", "fs/promises", "node:fs/promises"];
 
 /// Whether a statement of Node code is all a binding of `fs` to its module:
-/// `const fs = require('fs')`, `import fs from "node:fs"`, `import * as fs from 'fs'`.
+/// `const fs = require('fs')`, `import fs from "node:fs"`, `import * as fs from 'fs'`, or of names of it
+/// ([`takes_names_of_fs`]).
 fn binds_fs(statement: &str) -> bool {
+    if takes_names_of_fs(statement) {
+        return true;
+    }
     // As it stands but for its blanks, alone or in a list of plain ones (`const fs = require('fs'),
     // os = require('os')`).
     let text: String = statement.chars().filter(|c| !c.is_whitespace()).collect();
@@ -348,6 +352,38 @@ fn binds_fs(statement: &str) -> bool {
                 || text == format!("import*asfsfrom{module}")
         })
     })
+}
+
+/// Whether a statement of Node code takes names out of `fs`, none of them for one a check is called by
+/// ([`CHECK_NAMES`]): `import { readFileSync, existsSync } from 'fs'`, `const { readFileSync: read } =
+/// require('fs')`, but not `import { readFileSync as existsSync } from 'fs'`.
+fn takes_names_of_fs(statement: &str) -> bool {
+    let text = statement.trim().trim_end_matches(';').trim_end();
+    let words = ["import ", "const ", "let ", "var "];
+    let Some(rest) = words.iter().find_map(|word| text.strip_prefix(word)) else {
+        return false;
+    };
+    let Some((before, rest)) = rest.split_once('{') else {
+        return false;
+    };
+    let Some((names, from)) = rest.split_once('}') else {
+        return false;
+    };
+    // `import fs, { readFileSync } from 'fs'`
+    let own = before.trim().trim_end_matches(',').trim();
+    let from: String = from.chars().filter(|c| !c.is_whitespace()).collect();
+    let of_fs = FS_MODULES.iter().any(|module| {
+        ['\'', '"'].iter().any(|quote| {
+            let module = format!("{quote}{module}{quote}");
+            from == format!("from{module}") || from == format!("=require({module})")
+        })
+    });
+    let kept = names.split(',').all(|name| {
+        let renamed = name.split_once(" as ").or(name.split_once(':'));
+        let given = renamed.map_or("", |(_, given)| given.trim());
+        !CHECK_NAMES.contains(&given) && !name.contains(['.', '=', '{'])
+    });
+    matches!(own, "" | "fs") && of_fs && kept
 }
 
 /// Whether code may make a check read the file, so that the file counts as read

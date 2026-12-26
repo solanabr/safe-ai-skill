@@ -1520,12 +1520,15 @@ fn target(before: &str, inside: bool, text: bool) -> Place<'_> {
     if nested && login {
         return Place::Called;
     }
-    // Without its type, and without `const`.
+    // Without its type, and without `export const`.
     let target = target
         .split([':', '.', '['])
         .next()
         .unwrap_or_default()
         .trim();
+    let target = target
+        .strip_prefix("export ")
+        .map_or(target, str::trim_start);
     let words = ["const ", "let ", "var "];
     let names = words.iter().find_map(|word| target.strip_prefix(word));
     let names: Vec<&str> = names.unwrap_or(target).split(',').map(str::trim).collect();

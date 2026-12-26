@@ -116,6 +116,29 @@ fn what_leaves_the_wallet_as_it_is_stays_silent() {
     w.assert_silent(&wallet_kept());
 }
 
+/// `ln -sf` over a link to the wallet puts another link in its place.
+#[test]
+fn a_link_put_in_place_of_a_link_to_the_wallet_is_silent() {
+    let w = world("wallet-link-replaced");
+    w.assert_silent(
+        &[
+            "ln -sf /dev/null \"$TMPDIR\"/wl",
+            "ln -sfn /dev/null \"$TMPDIR\"/wl",
+        ]
+        .map(Call::bash),
+    );
+}
+
+/// The wallet's folder is a credential store: files put in it through a link are judged as spelled out.
+#[test]
+fn files_put_beside_the_wallet_through_a_link_are_judged_as_spelled_out() {
+    let w = world("wallet-files-beside");
+    w.assert_refused(&[(
+        Call::bash("cp *.txt \"$TMPDIR\"/sl"),
+        Call::bash("cp *.txt ~/.config/solana/"),
+    )]);
+}
+
 #[test]
 fn at_off_a_comma_before_a_delete_of_own_files_is_refused() {
     let w = world("comma-own-off");
