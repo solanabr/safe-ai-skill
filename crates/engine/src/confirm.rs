@@ -77,7 +77,7 @@ pub const MADE_BY: &str = "by";
 pub const A_HOOK: &str = "hook";
 
 /// Digits in a code.
-const NONCE_DIGITS: usize = 8;
+pub(crate) const NONCE_DIGITS: usize = 8;
 
 /// Most pending entries kept; creating one more drops the oldest.
 pub const MAX_PENDING: usize = 32;

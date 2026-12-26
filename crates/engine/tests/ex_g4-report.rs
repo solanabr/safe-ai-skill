@@ -38,6 +38,9 @@ fn log(dir: &DataDir, ts: u64, sid: &str, class: &str, decision: &str, reason: &
         decision: decision.into(),
         reason: reason.into(),
         input_sha256: "00".into(),
+        call: None,
+        hook: None,
+        elapsed_ms: None,
     };
     audit::append(&entry, &dir.path).unwrap();
 }

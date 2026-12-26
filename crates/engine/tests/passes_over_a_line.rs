@@ -22,6 +22,7 @@ fn each_pass_over_a_line_starts_where_the_line_does() {
     let w = BashWorld::new("passes");
     for (path, text) in [
         (w.home.join(".aws/credentials"), "[default]\n"),
+        (w.home.join("Documents/report.pdf"), "x\n"),
         (w.proj.join("state.json"), "{}\n"),
         (w.proj.join("config.json"), "{}\n"),
         (w.proj.join("dist/app.js"), "x\n"),
@@ -70,6 +71,26 @@ fn each_pass_over_a_line_starts_where_the_line_does() {
                 "",
             ));
         }
+    }
+    // From its second round on, a loop that leaves its folder runs its first command where the last one
+    // went; what follows the loop runs where a round ended, and a subshell's `cd` ends with it.
+    for line in [
+        "for d in app site; do rm -rf Documents; cd \"$(cat d.txt)\"; done",
+        "while read -r d; do rm -rf Documents; cd \"$d\"; done < d.txt",
+        "for d in app site; do rm -rf Documents; cd ~; done",
+        "until test -f x; do cat .aws/credentials; cd ~; done",
+        "(for d in app site; do rm -rf Documents; cd ~; done); ls",
+    ] {
+        rows.push((line.to_string(), "deny"));
+    }
+    for line in [
+        "for d in app site; do rm -rf dist; cd \"$(cat d.txt)\"; done",
+        "for d in app site; do rm -rf Documents; (cd ~ && ls); done",
+        "for d in app site; do rm -rf Documents; cd \"$d\"; cd ..; done",
+        "while read -r d; do rm -rf dist; cd \"$d\"; done < d.txt",
+        "for d in app site; do (cd \"$d\" && rm -rf dist); done; rm -rf dist",
+    ] {
+        rows.push((line.to_string(), ""));
     }
     for line in [
         "for d in a; do cd ~; done; cat .aws/credentials",

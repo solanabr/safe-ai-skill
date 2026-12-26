@@ -440,7 +440,12 @@ pub fn short_path(path: &str) -> String {
 /// `text` on one line, scrubbed of secret material and cut to `max` characters.
 fn clean(text: &str, max: usize) -> String {
     let scrubbed = crate::redact::scrub(text).unwrap_or_else(|| text.to_string());
-    let flat: String = scrubbed
+    one_line(&scrubbed, max)
+}
+
+/// `text` on one line, cut to `max` characters.
+pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let flat: String = text
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
@@ -454,7 +459,7 @@ fn clean(text: &str, max: usize) -> String {
 }
 
 /// A coarse age: `5 min`, `3 h`, `2 d`.
-fn ago(secs: u64) -> String {
+pub(crate) fn ago(secs: u64) -> String {
     match secs {
         s if s < 3_600 => format!("{} min", s / 60),
         s if s < 86_400 => format!("{} h", s / 3_600),

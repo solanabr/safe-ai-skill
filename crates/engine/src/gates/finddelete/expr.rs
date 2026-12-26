@@ -231,10 +231,16 @@ pub(super) struct Run {
     pub(super) deletes: bool,
     /// What it takes of a folder it is handed, when it deletes.
     pub(super) takes: Takes,
+    /// It takes away what it is handed ([`takes_away`]): not a program that may only change it, as
+    /// an interpreter or a `cp` may.
+    pub(super) away: Away,
     /// It reads or changes it, not only shows it ([`LISTERS`]).
     pub(super) reads: bool,
     /// It tests it and changes nothing (`grep -q`, `test`): the delete guard's narrowing.
     pub(super) tests: bool,
+    /// It is one of [`TESTERS`] and takes nothing away, whatever else it may change: what it returns
+    /// narrows what the finder does next.
+    pub(super) asks: bool,
     /// Runs once a file and returns the program's status (`;`); else true (`+`).
     pub(super) each: bool,
     /// The program and its words as written, `{}` where the finder puts what it finds.
@@ -246,16 +252,19 @@ impl Run {
     pub(super) fn of(run: &[Word], each: bool) -> Run {
         let words: Vec<&Word> = run.iter().skip_while(|w| assignment(w)).collect();
         let (deletes, takes) = changes(&words, 0);
+        let away = takes_away(&words, 0);
         let tests = words
             .first()
             .is_some_and(|w| TESTERS.contains(&shell::base_name(&w.text).as_str()));
         Run {
             deletes,
             takes,
+            away,
             reads: run
                 .first()
                 .is_some_and(|w| !LISTERS.contains(&shell::base_name(&w.text).as_str())),
             tests: tests && !deletes,
+            asks: tests && away == Away::default(),
             each,
             words: run.to_vec(),
         }
@@ -307,6 +316,69 @@ fn changes(words: &[&Word], hops: usize) -> (bool, Takes) {
             }
         }
         _ => (false, Takes::Files),
+    }
+}
+
+/// How a program takes away what it is handed, for the delete guard: each on its own, as a shell's
+/// code may do both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Away {
+    /// It deletes it: `rm`, `unlink`, `shred`, or a finder that does.
+    pub(super) deletes: bool,
+    /// It moves it: `mv`, `trash`.
+    pub(super) moves: bool,
+}
+
+impl Away {
+    fn or(self, other: Away) -> Away {
+        Away {
+            deletes: self.deletes || other.deletes,
+            moves: self.moves || other.moves,
+        }
+    }
+}
+
+/// How the program `words` name, with its arguments, takes away what it is handed: itself, behind a
+/// wrapper, or as a shell whose code runs a program that does. One the hook cannot read does not.
+/// `hops` as [`changes`] has it.
+fn takes_away(words: &[&Word], hops: usize) -> Away {
+    let none = Away::default();
+    let Some(program) = words.first().filter(|w| !w.dynamic && hops <= MAX_HOPS) else {
+        return none;
+    };
+    let args = words.get(1..).unwrap_or_default();
+    let owned = || args.iter().map(|w| (*w).clone()).collect::<Vec<Word>>();
+    match shell::base_name(&program.text).as_str() {
+        "rm" | "grm" | "srm" | "unlink" | "shred" => Away {
+            deletes: true,
+            ..none
+        },
+        "mv" | "gmv" | "trash" => Away {
+            moves: true,
+            ..none
+        },
+        name if super::FINDS.contains(&name) || super::FDS.contains(&name) => {
+            let expr = match super::FDS.contains(&name) {
+                true => super::fd::parse_fd(&owned()).expr,
+                false => parse_find(&owned()).expr,
+            };
+            expr.away()
+        }
+        name if SHELLS.contains(&name) => {
+            let args = owned();
+            let parsed = shell::c_script(name, &args).map(|code| shell::parse(&code.text));
+            let commands = parsed.iter().flat_map(|parsed| &parsed.commands);
+            commands.fold(none, |away, cmd| {
+                let words: Vec<&Word> = cmd.words.iter().collect();
+                away.or(takes_away(&words, hops + 1))
+            })
+        }
+        name if WRAPPERS.contains(&name) => {
+            let behind = args.iter().position(|w| names_changer(&w.text));
+            let behind = behind.and_then(|at| args.get(at..));
+            behind.map_or(none, |words| takes_away(words, hops + 1))
+        }
+        _ => none,
     }
 }
 
@@ -623,6 +695,18 @@ impl Node {
         }
     }
 
+    /// How its actions take away what it finds, wherever they stand ([`takes_away`]).
+    pub(super) fn away(&self) -> Away {
+        Away {
+            deletes: self.has(&|act| match act {
+                Act::Delete => true,
+                Act::Run(run) => run.away.deletes,
+                _ => false,
+            }),
+            moves: self.has(&|act| matches!(act, Act::Run(run) if run.away.moves)),
+        }
+    }
+
     /// Each of its tests.
     pub(super) fn tests<'a>(&'a self, out: &mut Vec<&'a Test>) {
         match self {
@@ -767,16 +851,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The links a cluster of flags follows: `-H` the starts', `-L` all. A `-P` after them counts
-    /// for nothing, at its worst.
+    /// The links a cluster of flags follows: `-H` the starts', `-L` all, `-P` none. The last of them
+    /// counts, as every find has it.
     fn follow(&mut self, flags: &str) {
         for letter in flags.chars() {
             match letter {
-                'H' => self.found.follow_starts = true,
-                'L' => {
-                    self.found.follow_starts = true;
-                    self.found.follow_inner = true;
-                }
+                'H' => (self.found.follow_starts, self.found.follow_inner) = (true, false),
+                'L' => (self.found.follow_starts, self.found.follow_inner) = (true, true),
+                'P' => (self.found.follow_starts, self.found.follow_inner) = (false, false),
                 _ => {}
             }
         }

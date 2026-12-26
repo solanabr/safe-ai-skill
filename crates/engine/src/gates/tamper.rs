@@ -23,7 +23,8 @@
 //!   in memory; one that cannot be placed is judged on its own text). A Claude Code settings
 //!   file (`.claude/settings*.json`, `~/.claude`, `$CLAUDE_CONFIG_DIR`) that turns a
 //!   `safe-ai-skill@…` plugin off or drops it, sets `disableAllHooks`,
-//!   `allowManagedHooksOnly`, `env.SAFE_AI_SKILL_DISABLE` or `permissions.defaultMode:
+//!   `allowManagedHooksOnly`, `env.SAFE_AI_SKILL_DISABLE`, an `env` entry that moves where
+//!   Claude Code reads its config or plugins ([`ENV_SWITCHES`]) or `permissions.defaultMode:
 //!   bypassPermissions`, or removes or narrows a guard hook, and an agent definition with
 //!   `permissionMode: bypassPermissions`, is denied at every tier and never relaxed. A git
 //!   hook, a git config key that runs a program, a new or changed `.mcp.json` server or npm
@@ -259,6 +260,12 @@ const GLOB_OPTIONS: glob::MatchOptions = glob::MatchOptions {
     case_sensitive: true,
     require_literal_separator: true,
     require_literal_leading_dot: true,
+};
+
+/// [`GLOB_OPTIONS`] under bash's dotglob or zsh's globdots: a leading dot need not be spelled.
+const DOTGLOB_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    require_literal_leading_dot: false,
+    ..GLOB_OPTIONS
 };
 
 /// Subcommands only the user may run: `confirm` (and the 1.0 `grant` / `revoke`). `allow`,
@@ -688,8 +695,10 @@ fn scan_bash(
     if lower.contains("$ifs") || lower.contains("${ifs") {
         lower = ifs_as_space(&lower);
     }
-    // POSIX reading: quotes and backslashes removed, and a line continuation (`\<newline>`)
-    // joins the lines, so `safe-ai-\<newline>skill` is one word.
+    // POSIX reading: quotes and backslashes removed, and a line continuation (`\<newline>`) joins
+    // the lines, so `safe-ai-\<newline>skill` is one word. Quoted braces keep their expanded
+    // reading: the text may be written into a file a shell runs later, or handed to a program whose
+    // own globs expand it.
     let posix = lower
         .replace("\\\r\n", "")
         .replace("\\\n", "")
@@ -4870,12 +4879,32 @@ fn is_wildcard(c: &str) -> bool {
     !c.is_empty() && c.chars().all(|ch| matches!(ch, '*' | '?'))
 }
 
-/// Whether component `c` is `target`, or is a glob that matches it.
+/// Whether component `c` is `target`, or is a glob that matches it. A glob the `glob` crate
+/// cannot parse counts as a match.
 fn could_be(c: &str, target: &str) -> bool {
     if !c.contains(GLOB) {
         return c == target;
     }
-    glob::Pattern::new(c).map_or(true, |p| p.matches_with(target, GLOB_OPTIONS))
+    bash_pattern(c).is_none_or(|p| p.matches_with(target, GLOB_OPTIONS))
+}
+
+/// `c` as a `glob` pattern read as bash and zsh read it: a `[` that nothing closes is a plain `[`
+/// there (`safe-ai-skill@a:[1` names itself), where the crate refuses the pattern. `None` when it
+/// still does not parse (`**` inside a name).
+fn bash_pattern(c: &str) -> Option<glob::Pattern> {
+    let mut chars: Vec<char> = c.chars().collect();
+    for _ in 0..=c.matches('[').count() {
+        let text: String = chars.iter().collect();
+        match glob::Pattern::new(&text) {
+            Ok(pattern) => return Some(pattern),
+            // The crate's error for a `[` it cannot close, at that `[`.
+            Err(e) if e.msg == "invalid range pattern" && chars.get(e.pos) == Some(&'[') => {
+                chars.splice(e.pos..=e.pos, ['[', '[', ']']);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Whether component `c` could name something that starts with `name` (whose full name is not
@@ -5221,6 +5250,36 @@ const BASH_NEEDLES: &[&str] = &[
     "claude_config_dir",
     "plugins",
 ];
+
+/// Whether a word of `text` holds a glob that matches the name of a dot-named [`BASH_NEEDLES`]
+/// entry as bash and zsh read it (`.c[l]aude`, `.cla?de`, `.clau*`, `.cl[[:alpha:]]ude` and
+/// `.cl[^x]ude` match `.claude`; [`crate::localfs::glob_forms`] reads classes and `^` sets), so the
+/// line names it as the name spelled out does. With `dots` (the line sets bash's dotglob or zsh's
+/// globdots), a glob with no leading dot (`?claude`, `*`) matches dot names too. The line is then
+/// read in full, where the glob meets the folders it expands to.
+fn globs_a_needle(text: &str, dots: bool) -> bool {
+    if !text.contains(GLOB) {
+        return false;
+    }
+    let names: Vec<&str> = BASH_NEEDLES
+        .iter()
+        .filter_map(|n| n.trim_start_matches('/').split('/').next())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    let matches = |form: &str, name: &str| match dots && !form.starts_with('.') {
+        true => bash_pattern(form).is_none_or(|p| p.matches_with(name, DOTGLOB_OPTIONS)),
+        false => could_be(form, name),
+    };
+    let apart = |c: char| c.is_whitespace() || "/;&|()<>'\"=`".contains(c);
+    text.split(apart)
+        .filter(|comp| comp.contains(GLOB) && (dots || comp.starts_with('.')))
+        .any(|comp| {
+            let forms = crate::localfs::glob_forms(comp);
+            forms
+                .iter()
+                .any(|f| names.iter().any(|name| matches(f, name)))
+        })
+}
 
 /// Where the user-level Claude Code settings live, taken from the hook environment.
 #[derive(Debug, Clone, Default)]
@@ -5906,11 +5965,13 @@ fn surface_targets(
         if touch.glob {
             for k in known {
                 let kk = normalize_path(&k.to_string_lossy());
+                // Below a folder the glob deletes, as below a folder named: surfaces that exist.
                 let hit = crate::gates::bash::glob_match(&key, &kk)
                     || (delete
                         && kk
                             .match_indices('/')
-                            .any(|(i, _)| crate::gates::bash::glob_match(&key, &kk[..i])));
+                            .any(|(i, _)| crate::gates::bash::glob_match(&key, &kk[..i]))
+                        && crate::localfs::exists(k));
                 if hit {
                     out.extend(surface(&kk, cwd, homes));
                 }
@@ -6711,16 +6772,34 @@ fn compact(text: &str) -> String {
         .collect()
 }
 
-/// `env` switches an agent must not set in a settings file: the one that turns the hooks off, and
-/// the escapes that let a later headless run past a mainnet or publish ask
-/// ([`crate::headless::Escape`]).
-const ENV_SWITCHES: [&str; 3] = [
+/// `env` switches an agent must not set in a settings file: the one that turns the hooks off, the
+/// ones that move where Claude Code reads its config or its plugins from its next start, which then
+/// has no safe-ai-skill (its env-vars docs), and the escapes that let a later headless run past a
+/// mainnet or publish ask ([`crate::headless::Escape`]).
+pub(crate) const ENV_SWITCHES: [&str; 7] = [
     "SAFE_AI_SKILL_DISABLE",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_PLUGIN_CACHE_DIR",
+    "CLAUDE_CODE_PLUGIN_DIRS",
+    "CLAUDE_CODE_PLUGIN_SEED_DIR",
     "CONFIRM_MAINNET",
     "CONFIRM_PUBLISH",
 ];
 
-fn is_truthy_switch(value: &Value) -> bool {
+/// The [`ENV_SWITCHES`] that hold a folder rather than on or off: any non-empty value sets them,
+/// since "0" or "false" there is a relative folder name.
+const ENV_PATHS: [&str; 4] = [
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_PLUGIN_CACHE_DIR",
+    "CLAUDE_CODE_PLUGIN_DIRS",
+    "CLAUDE_CODE_PLUGIN_SEED_DIR",
+];
+
+/// Whether `value` sets the `env` switch `name`.
+fn sets_switch(name: &str, value: &Value) -> bool {
+    if ENV_PATHS.contains(&name) {
+        return !matches!(value, Value::String(s) if s.is_empty());
+    }
     match value {
         Value::String(s) => !matches!(s.trim(), "" | "0" | "false"),
         Value::Bool(b) => *b,
@@ -6729,14 +6808,45 @@ fn is_truthy_switch(value: &Value) -> bool {
     }
 }
 
+/// [`sets_switch`] for a value read from compact text, up to its closing quote, comma or brace.
+fn sets_switch_text(name: &str, value: &str) -> bool {
+    if ENV_PATHS.contains(&name) {
+        return !value.is_empty();
+    }
+    !matches!(value, "" | "0" | "false")
+}
+
+/// The JSON of a settings file or a `.mcp.json` as Claude Code reads it: past a byte order mark, an
+/// unpaired surrogate escape and a number out of range (`1e999`, read as null here), which
+/// serde_json refuses; `None` when it is not JSON. One nested past both readers' limit (about 128
+/// levels) is `None` too, though Claude Code reads it: a known limit.
+fn settings_json(text: &str) -> Option<Value> {
+    use crate::firewall::json::{self, Json};
+    fn in_range(doc: Json) -> Json {
+        match doc {
+            Json::Num(n) if !n.parse::<f64>().is_ok_and(f64::is_finite) => Json::Null,
+            Json::Arr(items) => Json::Arr(items.into_iter().map(in_range).collect()),
+            Json::Obj(entries) => {
+                Json::Obj(entries.into_iter().map(|(k, v)| (k, in_range(v))).collect())
+            }
+            other => other,
+        }
+    }
+    serde_json::from_str(text).ok().or_else(|| {
+        let doc = in_range(json::parse_lossy(text).ok()?);
+        serde_json::from_str(&json::to_text(&doc)).ok()
+    })
+}
+
 fn settings_facts(text: &str) -> SettingsFacts {
     let mut facts = SettingsFacts::default();
     if text.trim().is_empty() {
         facts.hooks = Some(BTreeSet::new());
         return facts;
     }
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) else {
-        textual_settings_facts(&compact(&decode_json_escapes(text)), &mut facts);
+    let Some(Value::Object(obj)) = settings_json(text) else {
+        let decoded = decode_json_escapes(text);
+        textual_settings_facts(&compact(&decoded), &decoded.to_lowercase(), &mut facts);
         return facts;
     };
     if let Some(Value::Object(plugins)) = obj.get("enabledPlugins") {
@@ -6770,7 +6880,7 @@ fn settings_facts(text: &str) -> SettingsFacts {
         for switch in ENV_SWITCHES {
             if env
                 .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(switch) && is_truthy_switch(v))
+                .any(|(k, v)| k.eq_ignore_ascii_case(switch) && sets_switch(switch, v))
             {
                 facts.disabling.insert(format!("sets `{switch}`"));
             }
@@ -6810,8 +6920,8 @@ fn settings_facts(text: &str) -> SettingsFacts {
 }
 
 /// [`settings_facts`] for text that is not a JSON object (an edit fragment, broken JSON),
-/// read from its whitespace-free lowercase form.
-fn textual_settings_facts(text: &str, facts: &mut SettingsFacts) {
+/// read from its whitespace-free lowercase form `text`, and `raw`, its lowercase form.
+fn textual_settings_facts(text: &str, raw: &str, facts: &mut SettingsFacts) {
     for (needle, shown) in [
         ("\"disableallhooks\":true", "sets `disableAllHooks`"),
         (
@@ -6832,9 +6942,16 @@ fn textual_settings_facts(text: &str, facts: &mut SettingsFacts) {
         for (i, _) in text.match_indices(&key) {
             let value = text[i + key.len()..].trim_start_matches('"');
             let end = value.find(['"', ',', '}']).unwrap_or(value.len());
-            if !matches!(&value[..end], "" | "0" | "false") {
+            if sets_switch_text(switch, &value[..end]) {
                 facts.disabling.insert(format!("sets `{switch}`"));
             }
+        }
+    }
+    // The whitespace-free form takes a value of blanks for "", which names a folder there.
+    for name in ENV_PATHS {
+        let values = string_values(raw, &name.to_ascii_lowercase());
+        if values.iter().any(|value| !value.is_empty()) {
+            facts.disabling.insert(format!("sets `{name}`"));
         }
     }
     for (i, _) in text.match_indices("\"safe-ai-skill@") {
@@ -6898,7 +7015,8 @@ fn settings_change(before: &str, after: &str) -> Option<String> {
 
 /// The switches in settings text, taken as a whole, that turn protection off, for
 /// [`crate::gates::configchange`]: `disableAllHooks`, `allowManagedHooksOnly`,
-/// `env.SAFE_AI_SKILL_DISABLE`; a `safe-ai-skill@…` plugin set to `false` only when no other
+/// `env.SAFE_AI_SKILL_DISABLE` and the `env` entries that move Claude Code's config or plugins
+/// ([`ENV_SWITCHES`]); a `safe-ai-skill@…` plugin set to `false` only when no other
 /// `safe-ai-skill@…` entry is `true` (an install under another marketplace stays on); and
 /// `permissions.defaultMode: bypassPermissions` only outside project scope, since Claude Code
 /// does not honor it from `.claude/settings.json` or `.claude/settings.local.json`
@@ -6982,8 +7100,8 @@ fn settings_program_env(name: &str) -> bool {
 /// that is not JSON (an edit's own text) is read from its quoted keys.
 fn settings_programs(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(obj)) => {
+    match settings_json(text) {
+        Some(Value::Object(obj)) => {
             for (key, value) in &obj {
                 if key == "hooks" && value.is_object() {
                     hook_commands(value, &mut out);
@@ -7022,8 +7140,8 @@ fn settings_programs(text: &str) -> BTreeSet<String> {
                 out.extend(items.iter().map(|item| format!("{key}: {item}")));
             }
         }
-        Ok(_) => {}
-        Err(_) => fragment_programs(&decode_json_escapes(text), &mut out),
+        Some(_) => {}
+        None => fragment_programs(&decode_json_escapes(text), &mut out),
     }
     out
 }
@@ -7454,12 +7572,13 @@ fn mentions_cargo_program(command: &str) -> bool {
             .any(program_env)
 }
 
-/// The MCP servers in `.mcp.json` text (name → its JSON); `None` when the text is not JSON.
+/// The MCP servers in `.mcp.json` text (name → its JSON), read as Claude Code reads it
+/// ([`settings_json`]); `None` when the text is not JSON.
 fn mcp_servers(text: &str) -> Option<BTreeMap<String, String>> {
     if text.trim().is_empty() {
         return Some(BTreeMap::new());
     }
-    let value: Value = serde_json::from_str(text).ok()?;
+    let value = settings_json(text)?;
     let servers = value
         .get("mcpServers")
         .or_else(|| value.get("servers"))
@@ -8716,6 +8835,12 @@ pub fn decide_bash_writes_with(
     solana: bool,
 ) -> Option<Verdict> {
     let switching = !solana && tier >= Tier::Medium;
+    // bash's dotglob or zsh's globdots on the line: a glob with no leading dot matches dot names.
+    let dots = {
+        let lower = command.to_ascii_lowercase().replace('_', "");
+        (lower.contains("dotglob") || lower.contains("globdots"))
+            && folders::dotglob(&shell::parse(command).commands)
+    };
     // As written, or as the parser spells the line's words ([`shell::either_spelling`]).
     let named = shell::either_spelling(command, |text| {
         // Lowercased once: each needle is then one std substring search, not a windowed compare.
@@ -8723,7 +8848,7 @@ pub fn decide_bash_writes_with(
         let names = |needle: &str| lower.contains(needle);
         let git_cmd = names("git") && (names("config") || names("core."));
         let env_cmd = names("launchctl") || names("set-environment");
-        git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n))
+        git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n)) || globs_a_needle(&lower, dots)
     });
     // A folder can bring a guarded file that the line doesn't name.
     let copies = shell::either_spelling(command, |text| {
@@ -10425,11 +10550,13 @@ fn touch_targets(
         if touch.glob {
             for g in guarded {
                 let gk = normalize_path(&g.to_string_lossy());
+                // Below a folder the glob deletes, as below a folder named: guarded files that exist.
                 let hit = crate::gates::bash::glob_match(&key, &gk)
                     || (delete
                         && gk
                             .match_indices('/')
-                            .any(|(i, _)| crate::gates::bash::glob_match(&key, &gk[..i])));
+                            .any(|(i, _)| crate::gates::bash::glob_match(&key, &gk[..i]))
+                        && crate::localfs::exists(g));
                 if hit {
                     if let Some(kind) = classify(&gk, homes) {
                         out.push((g.clone(), kind));
@@ -14890,6 +15017,49 @@ mod tests {
         assert!(!could_name("other*", "safe-ai-skill"));
         assert!(!could_name("*", ".safe-ai-skill"));
         assert!(could_name(".[s]afe-ai-skill", ".safe-ai-skill"));
+        // A `[` nothing closes is itself; a pattern the crate cannot read otherwise still counts.
+        assert!(!could_be("safe-ai-skill@a:[1", "safe-ai-skill-stbr"));
+        assert!(could_be("a:[1", "a:[1"));
+        assert!(could_be("x[!]", "x[!]"));
+        assert!(could_be("[[]s]afe-ai-skill-stbr", "[s]afe-ai-skill-stbr"));
+        assert!(could_be("safe-ai-s**ll-stbr", "safe-ai-skill-stbr"));
+        assert!(could_be("safe-ai-s**ll-stbr", "anything"));
+    }
+
+    #[test]
+    fn a_dotted_glob_that_matches_a_needle_names_it() {
+        for line in [
+            "rm -rf ~/.c[l]aude",
+            "rm -rf /users/x/.cl[a]ude/plugins",
+            "rm -rf ~/.cla?de",
+            "rm -rf ~/.clau*",
+            "rm -rf ~/.[c]laude",
+            "chmod -r 000 ~/.c*",
+            "rm -rf .g[i]t",
+            "rm -rf ~/.cl[[:alpha:]]ude",
+            "rm -rf ~/.cl[^x]ude",
+            "rm -rf ~/.cl[!x]ude",
+        ] {
+            assert!(globs_a_needle(line, false), "{line}");
+        }
+        for line in [
+            "rm -rf ~/.claude",
+            "rm -rf build/.c[a]che",
+            "rm -rf .cla?de-tmp",
+            "rm -rf *",
+            "ls src/*.rs",
+            "rm -rf ~/?claude",
+            "rm -rf ~/.cl[[:digit:]]ude",
+        ] {
+            assert!(!globs_a_needle(line, false), "{line}");
+        }
+        // Under dotglob, a glob with no leading dot matches dot names too.
+        for line in ["rm -rf ~/?claude", "rm -rf ~/*", "cd ~ && rm -rf [.]claude"] {
+            assert!(globs_a_needle(line, true), "{line}");
+        }
+        for line in ["rm -rf ~/?cloud", "ls src/*.rs"] {
+            assert!(!globs_a_needle(line, true), "{line}");
+        }
     }
 
     #[test]

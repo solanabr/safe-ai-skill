@@ -221,6 +221,25 @@ impl Select {
         out
     }
 
+    /// Whether it selects every file there is.
+    pub(super) fn takes_every(&self) -> bool {
+        !self.names() && self.types.is_empty()
+    }
+
+    /// Whether it leaves out a plain file by its name or kind: [`Select::names`], or only links,
+    /// sockets, pipes and devices, or only what is empty.
+    pub(super) fn leaves_out_plain_files(&self) -> bool {
+        let is = |word: &Word, names: &[&str]| names.contains(&word.text.as_str());
+        let mut types = self.types.iter().map(|(_, word)| word);
+        self.names()
+            || types.clone().any(|w| is(w, &["e", "empty"]))
+            || (!self.types.is_empty()
+                && types.all(|w| {
+                    is(w, &["l", "symlink", "s", "socket", "p", "pipe"])
+                        || is(w, &["b", "block-device", "c", "char-device"])
+                }))
+    }
+
     /// Each value it holds, numbered.
     pub(super) fn values(&self) -> impl Iterator<Item = &(usize, Word)> {
         self.patterns

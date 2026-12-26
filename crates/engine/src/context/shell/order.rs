@@ -18,6 +18,9 @@ pub struct Order {
     /// holds it ends. A loop runs its parts again, and what the line spells after one (`done < <(x)`)
     /// may run beside it.
     compounds: Vec<[usize; 2]>,
+    /// The loops among them, inner ones first, as numbers of commands: where one begins, and the first
+    /// one after its `done`.
+    loops: Vec<[usize; 2]>,
     /// The lists that run in the background, as numbers of commands: nothing after one waits for it.
     background: Vec<[usize; 2]>,
     /// The one that what is read now stands under.
@@ -73,6 +76,12 @@ impl Parsed {
                 }
             })
             .collect()
+    }
+
+    /// The line's loops (`for`, `while`, `until`, `select`), inner ones before those that hold them: the
+    /// number of each one's first command, and of the first after its `done`.
+    pub fn loops(&self) -> &[[usize; 2]] {
+        &self.order.loops
     }
 
     /// The number of the first command after the compound command that holds `commands[at]` most
@@ -231,6 +240,8 @@ pub(super) struct Place {
     /// For each compound command in [`Place::open`], when it is an `if`: the conditions of its branches so far,
     /// and whether one is an `else`.
     ifs: Vec<Option<(Vec<usize>, bool)>>,
+    /// For each of them, when it is a loop: how many commands were read before it.
+    loops: Vec<Option<usize>>,
 }
 
 impl Place {
@@ -240,6 +251,7 @@ impl Place {
             open: Vec::new(),
             body: false,
             ifs: Vec::new(),
+            loops: Vec::new(),
         }
     }
 
@@ -299,6 +311,11 @@ impl Place {
                 if let (Some(top), "if") = (self.ifs.last_mut(), word) {
                     *top = Some((Vec::new(), false));
                 }
+                if !matches!(word, "{" | "if") {
+                    if let Some(top) = self.loops.last_mut() {
+                        *top = Some(order.commands.len());
+                    }
+                }
             }
             "then" | "else" | "elif" | "do" => {
                 self.part(order);
@@ -315,6 +332,9 @@ impl Place {
                     self.block = block;
                     order.here = here;
                 }
+                if let Some(Some(from)) = self.loops.pop() {
+                    order.loops.push([from, order.commands.len()]);
+                }
                 if let Some(Some((branches, true))) = self.ifs.pop() {
                     order.branches.push(branches);
                 }
@@ -328,6 +348,7 @@ impl Place {
         self.open.push((self.block, order.here));
         order.compounds.push([order.commands.len(), usize::MAX]);
         self.ifs.push(None);
+        self.loops.push(None);
         self.command(order);
         self.block = Block::new(order);
     }
@@ -601,6 +622,23 @@ mod tests {
             let mut commands = parsed.commands.iter();
             let at = commands.position(|c| c.words.first().is_some_and(|w| w.text == name));
             assert_eq!(parsed.compound_end(at.unwrap()), end, "{name} in {line}");
+        }
+    }
+
+    #[test]
+    fn the_loops_of_a_line() {
+        for (line, loops) in [
+            ("a; b", vec![]),
+            ("a; for i in 1 2; do b; c; done; d", vec![[1, 4]]),
+            ("while a; do b; done; c", vec![[0, 2]]),
+            ("until a; do b; done | c", vec![[0, 2]]),
+            ("if a; then b; fi; { c; }", vec![]),
+            (
+                "for i in 1 2; do while a; do b; done; c; done",
+                vec![[1, 3], [0, 4]],
+            ),
+        ] {
+            assert_eq!(parse(line).loops(), loops, "{line}");
         }
     }
 

@@ -155,29 +155,50 @@ impl Unfinished {
         }
     }
 
-    /// Emit the answer for a gate stopped for `reason`.
-    fn emit(self, reason: &str) {
-        let _ = match self {
-            Unfinished::PreToolUse => io::emit_pretooluse(&deadline_decision(reason)),
-            Unfinished::Permission => io::emit_value(permission_fallback(reason)),
+    /// Emit the answer for a gate stopped for `reason`, and say what it was: `ask` or `deny`,
+    /// or `None` where this call wrote nothing (no answer, or the gate's own already out).
+    fn emit(self, reason: &str) -> Option<&'static str> {
+        let (emitted, answer) = match self {
+            Unfinished::PreToolUse => {
+                let decision = deadline_decision(reason);
+                (
+                    io::emit_reported(io::render_pretooluse(&decision)),
+                    Some(decision.label()),
+                )
+            }
+            Unfinished::Permission => {
+                let value = permission_fallback(reason);
+                let denied = value
+                    .as_ref()
+                    .and_then(|v| v.pointer("/hookSpecificOutput/decision/behavior"))
+                    .is_some_and(|b| b == "deny");
+                (
+                    io::emit_reported(value),
+                    Some(if denied { "deny" } else { "ask" }),
+                )
+            }
             Unfinished::Expansion => {
                 let what = if reason == DEADLINE_REASON {
                     "took too long to check"
                 } else {
                     "failed while checking"
                 };
-                io::emit_userpromptsubmit(Some(&format!(
+                let emitted = io::emit_reported(io::render_userpromptsubmit(Some(&format!(
                     "safe-ai-skill {what} this command, so it is blocked. Retry it."
-                )))
+                ))));
+                (emitted, Some("deny"))
             }
-            Unfinished::Prompt => Ok(()),
+            Unfinished::Prompt => (Ok(false), None),
             Unfinished::Settings => {
                 configchange::unanswered();
-                io::emit_value(Some(settings_block(
+                let emitted = io::emit_reported(Some(settings_block(
                     "safe-ai-skill did not finish checking this settings change, so it is kept out.",
-                )))
+                )));
+                (emitted, Some("deny"))
             }
         };
+        let _ = std::io::stdout().flush();
+        answer.filter(|_| matches!(emitted, Ok(true)))
     }
 }
 
@@ -253,6 +274,7 @@ fn main() -> ExitCode {
     }
     match SUBCOMMANDS.iter().find(|(name, _)| *name == sub) {
         Some((name, handler)) if DEADLINE_GATES.contains(name) => run_with_deadline(
+            name,
             gate_deadline(),
             Unfinished::of(name, rest),
             *handler,
@@ -385,15 +407,18 @@ fn permission_fallback(reason: &str) -> Option<serde_json::Value> {
     permreq::render(&class, mode.as_deref(), headless::detect())
 }
 
-/// Run a gate under `budget`. Past it, or when the gate panics, emit an `ask` (the gate's
-/// deny if it already decided one; nothing if it already answered), in the shape `unfinished`
-/// names, and exit 0: no gate fails open.
+/// Run the gate `hook` under `budget`. Past it, or when the gate panics, emit an `ask` (the
+/// gate's deny if it already decided one; nothing if it already answered), in the shape
+/// `unfinished` names, and exit 0: no gate fails open. Past the budget, an answer the deadline
+/// wrote is then audited ([`deadline_audit`]).
 fn run_with_deadline(
+    hook: &'static str,
     budget: Duration,
     unfinished: Unfinished,
     handler: Handler,
     rest: Vec<String>,
 ) -> ExitCode {
+    let started = std::time::Instant::now();
     let reason = match within(budget, move || {
         // Test-only crash and hang triggers (the `test-hooks` feature is never built for
         // release).
@@ -408,7 +433,16 @@ fn run_with_deadline(
         {
             std::thread::sleep(Duration::from_millis(ms));
         }
-        handler(&rest)
+        let code = handler(&rest);
+        // A gate that has answered but not handed back when the deadline comes.
+        #[cfg(feature = "test-hooks")]
+        if let Some(ms) = std::env::var("SAFE_AI_SKILL_TEST_GATE_SLEEP_AFTER_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        code
     }) {
         Ok(code) => return code,
         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -425,7 +459,10 @@ fn run_with_deadline(
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => CRASH_REASON,
     };
-    unfinished.emit(reason);
+    let answered = unfinished.emit(reason);
+    if let (true, Some(decision)) = (reason == DEADLINE_REASON, answered) {
+        deadline_audit(hook, decision, started.elapsed());
+    }
     std::process::exit(0)
 }
 
@@ -981,7 +1018,7 @@ fn load_read_policy(input: &HookInput, cwd: &Path, dir: &DataDir) -> Policy {
 /// of the session's project root and the headless rule ([`policy::load_runtime`]).
 fn load_runtime(cwd: &Path, dir: &DataDir) -> (Policy, tier::Resolution) {
     let root = tier::session_root(cwd);
-    policy::load_runtime(
+    let loaded = policy::load_runtime(
         cwd,
         dir,
         &|k| std::env::var(k).ok(),
@@ -993,7 +1030,69 @@ fn load_runtime(cwd: &Path, dir: &DataDir) -> (Policy, tier::Resolution) {
             sandbox::state(&root)
         },
         headless::detect(),
+    );
+    if loaded.0.audit.enabled && !dir.is_unresolved() {
+        let _ = AUDIT_TARGET.set(dir.path.clone());
+    }
+    loaded
+}
+
+/// The data dir this call's audit line goes to, once the gate has loaded a policy that keeps
+/// the log: where the deadline path writes its own line ([`deadline_audit`]). A gate stopped
+/// before that writes none.
+static AUDIT_TARGET: OnceLock<PathBuf> = OnceLock::new();
+
+/// Longest the deadline path waits for its audit line, after the answer is out
+/// ([`deadline_audit`]).
+const DEADLINE_AUDIT_WAIT: Duration = Duration::from_millis(100);
+
+/// Best effort, after the deadline's answer is emitted: one audit line for the call, in
+/// [`AUDIT_TARGET`], with the decision answered, [`DEADLINE_REASON`], the hook, the call's text
+/// ([`audit::call_text`]) when the payload was read, and the time taken. Written with one
+/// append and no lock, as the gate's thread may still write its own ([`audit::append_once`]);
+/// skipped when there is no target, the write fails, or it takes longer than
+/// [`DEADLINE_AUDIT_WAIT`].
+fn deadline_audit(hook: &'static str, decision: &'static str, elapsed: Duration) {
+    let Some(dir) = AUDIT_TARGET.get() else {
+        return;
+    };
+    let raw: Option<&'static [u8]> = TRANSLATED_INPUT
+        .get()
+        .or_else(|| STDIN.get())
+        .map(Vec::as_slice);
+    // A test build may wait longer, so a test on a busy machine sees the line.
+    #[cfg(feature = "test-hooks")]
+    let wait = std::env::var("SAFE_AI_SKILL_TEST_AUDIT_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEADLINE_AUDIT_WAIT, Duration::from_millis);
+    #[cfg(not(feature = "test-hooks"))]
+    let wait = DEADLINE_AUDIT_WAIT;
+    let _ = within(wait, move || {
+        audit::append_once(&deadline_entry(hook, decision, raw, elapsed), dir)
+    });
+}
+
+/// The audit entry of a call the deadline answered ([`deadline_audit`]).
+fn deadline_entry(hook: &str, decision: &str, raw: Option<&[u8]>, elapsed: Duration) -> AuditEntry {
+    let input = raw.and_then(|bytes| io::read_payload(bytes).1.ok());
+    let tool = input
+        .as_ref()
+        .and_then(|i| i.tool_name.clone())
+        .unwrap_or_default();
+    let call = input
+        .as_ref()
+        .and_then(|i| audit::call_text(&tool, i.tool_input.as_ref()));
+    AuditEntry::new(
+        input.as_ref().and_then(hook_session).unwrap_or_default(),
+        tool,
+        "deadline",
+        decision,
+        DEADLINE_REASON,
+        raw.map(audit::sha256_hex).unwrap_or_default(),
     )
+    .with_call(call)
+    .with_deadline(hook, u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn verdict_rank(v: &Verdict) -> u8 {
@@ -1327,14 +1426,19 @@ fn write_audit_with_reason(
         (Decision::Defer, Some(ask)) => format!("not asked, headless: {ask}"),
         _ => decision.reason().to_string(),
     });
+    let tool = input.tool_name.clone().unwrap_or_default();
+    let call = audit::keeps_call(decision.label(), &reason)
+        .then(|| audit::call_text(&tool, input.tool_input.as_ref()))
+        .flatten();
     let entry = AuditEntry::new(
         hook_session(input).unwrap_or_default(),
-        input.tool_name.clone().unwrap_or_default(),
+        tool,
         classification.to_string(),
         decision.label().to_string(),
         reason,
         audit::sha256_hex(raw),
-    );
+    )
+    .with_call(call);
     let _ = audit::append(&entry, plugin_data);
 }
 
@@ -2116,13 +2220,14 @@ fn cmd_adapt(rest: &[String]) -> ExitCode {
     }
     match route {
         Route::Gate(gate) => {
-            let Some((_, handler)) = SUBCOMMANDS.iter().find(|(name, _)| *name == gate) else {
+            let Some((name, handler)) = SUBCOMMANDS.iter().find(|(name, _)| *name == gate) else {
                 return ExitCode::from(EXIT_USAGE);
             };
             // The adapters translate a PreToolUse answer for their client.
             install_panic_ask(Unfinished::PreToolUse);
             if client == adapt::Client::OpenCode {
                 return run_with_deadline(
+                    name,
                     gate_deadline(),
                     Unfinished::PreToolUse,
                     cmd_adapt_opencode,
@@ -2130,6 +2235,7 @@ fn cmd_adapt(rest: &[String]) -> ExitCode {
                 );
             }
             run_with_deadline(
+                name,
                 gate_deadline(),
                 Unfinished::PreToolUse,
                 *handler,
@@ -2890,7 +2996,7 @@ fn cmd_verify_session() -> ExitCode {
     let platform_notices = if adapt::is_codex() {
         Vec::new()
     } else {
-        platform::session_notices()
+        platform::session_notices(&cwd)
     };
     let client_scope = match adapt::is_codex() {
         true => Some(adapt::codex::SESSION_SCOPE.to_string()),
@@ -4545,6 +4651,7 @@ fn cmd_status() -> ExitCode {
         "spend": spend_view,
         "pending": confirm::pending_list(&dir, now),
         "recent_audit": recent_audit_lines(&plugin_data, 5),
+        "recent_interruptions": recent_interruptions(&plugin_data, now),
         "grok": grok_status(),
     }));
     ExitCode::SUCCESS
@@ -4578,22 +4685,49 @@ const RECENT_AUDIT_BYTES: u64 = 1 << 20;
 /// fewer (just after a rotation), from the generation the rotation kept. Best-effort; `[]` on
 /// error.
 fn recent_audit_lines(plugin_data: &Path, n: usize) -> Vec<serde_json::Value> {
+    recent_audit_where(plugin_data, n, |_| true)
+}
+
+/// Audit entries that kept what was called ([`audit::keeps_call`]) shown by `status`.
+const RECENT_CALLS: usize = 10;
+
+/// The last [`RECENT_CALLS`] entries that kept their call or that a deadline wrote, one line
+/// each ([`audit::interruption_line`]), oldest first.
+fn recent_interruptions(plugin_data: &Path, now: u64) -> Vec<String> {
+    recent_audit_where(plugin_data, RECENT_CALLS, |entry| {
+        entry.get("call").is_some() || entry.get("hook").is_some()
+    })
+    .iter()
+    .filter_map(|entry| audit::interruption_line(entry, now))
+    .collect()
+}
+
+/// [`recent_audit_lines`] for the entries `keep` accepts.
+fn recent_audit_where(
+    plugin_data: &Path,
+    n: usize,
+    keep: fn(&serde_json::Value) -> bool,
+) -> Vec<serde_json::Value> {
     let mut recent = Vec::new();
     for name in [audit::AUDIT_FILE, audit::PREVIOUS_AUDIT_FILE] {
         let want = n.saturating_sub(recent.len());
         if want == 0 {
             break;
         }
-        let mut older = tail_json_lines(&plugin_data.join(name), want);
+        let mut older = tail_json_lines(&plugin_data.join(name), want, keep);
         older.append(&mut recent);
         recent = older;
     }
     recent
 }
 
-/// The last `n` lines of `path` that parse as JSON, oldest first, read from its last
-/// [`RECENT_AUDIT_BYTES`]; a line that window cuts is skipped.
-fn tail_json_lines(path: &Path, n: usize) -> Vec<serde_json::Value> {
+/// The last `n` lines of `path` that parse as JSON and `keep` accepts, oldest first, read from
+/// its last [`RECENT_AUDIT_BYTES`]; a line that window cuts is skipped.
+fn tail_json_lines(
+    path: &Path,
+    n: usize,
+    keep: fn(&serde_json::Value) -> bool,
+) -> Vec<serde_json::Value> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
@@ -4619,6 +4753,7 @@ fn tail_json_lines(path: &Path, n: usize) -> Vec<serde_json::Value> {
     let mut tail: Vec<serde_json::Value> = lines
         .rev()
         .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(keep)
         .take(n)
         .collect();
     tail.reverse();
@@ -4861,6 +4996,84 @@ mod tests {
         std::fs::write(dir.join(audit::PREVIOUS_AUDIT_FILE), big).unwrap();
         std::fs::write(dir.join(audit::AUDIT_FILE), lines(3..=3)).unwrap();
         assert_eq!(ts(recent_audit_lines(&dir, 5)), [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deadline_entry_names_the_hook_the_time_and_the_call_when_it_was_read() {
+        let payload = serde_json::json!({
+            "session_id": "s-1", "hook_event_name": "PreToolUse", "cwd": "/p",
+            "tool_name": "Bash", "tool_input": { "command": "solana balance" },
+        })
+        .to_string();
+        let entry = deadline_entry(
+            "gate-bash",
+            "ask",
+            Some(payload.as_bytes()),
+            Duration::from_millis(8_012),
+        );
+        let v = serde_json::to_value(&entry).unwrap();
+        assert_eq!(v["classification"], "deadline");
+        assert_eq!(v["decision"], "ask");
+        assert_eq!(v["reason"], DEADLINE_REASON);
+        assert_eq!(v["hook"], "gate-bash");
+        assert_eq!(v["elapsed_ms"], 8_012);
+        assert_eq!(v["tool"], "Bash");
+        assert_eq!(v["session_id"], "s-1");
+        assert_eq!(v["call"], "solana balance");
+        assert_eq!(v["input_sha256"], audit::sha256_hex(payload.as_bytes()));
+        // Before the gate read its payload, or when it cannot be read: no call, no tool.
+        for raw in [None, Some(&b"{not json"[..])] {
+            let v = serde_json::to_value(deadline_entry("gate-mcp", "deny", raw, Duration::ZERO))
+                .unwrap();
+            assert_eq!(v["hook"], "gate-mcp");
+            assert_eq!(v["decision"], "deny");
+            assert!(v.get("call").is_none(), "{v}");
+            assert_eq!(v["tool"], "");
+        }
+    }
+
+    #[test]
+    fn status_lists_the_calls_kept_one_line_each_across_a_rotation() {
+        let dir = std::env::temp_dir().join(format!("main_status_calls_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |ts: u64, decision: &str, call: Option<&str>| -> String {
+            let mut v = serde_json::json!({
+                "ts": ts, "tool": "Bash", "decision": decision, "reason": "",
+            });
+            if let Some(call) = call {
+                v["call"] = call.into();
+                v["reason"] = "safe-ai-skill git guard: this runs git reset --hard; confirm".into();
+            }
+            format!("{v}\n")
+        };
+        // The kept generation holds two calls; the live log many entries without one.
+        let previous = [
+            line(10, "ask", Some("git reset --hard")),
+            line(11, "defer", None),
+        ];
+        std::fs::write(dir.join(audit::PREVIOUS_AUDIT_FILE), previous.concat()).unwrap();
+        let mut live: Vec<String> = (12..40).map(|ts| line(ts, "defer", None)).collect();
+        live.push(line(40, "deny", Some("rm -rf ~")));
+        live.extend((41..60).map(|ts| line(ts, "allow", None)));
+        std::fs::write(dir.join(audit::AUDIT_FILE), live.concat()).unwrap();
+        assert_eq!(
+            recent_interruptions(&dir, 70),
+            [
+                "1 min ago, ask, Bash: git reset --hard | git guard: this runs git reset --hard",
+                "just now, deny, Bash: rm -rf ~ | git guard: this runs git reset --hard",
+            ]
+        );
+        // At most RECENT_CALLS, the newest.
+        let many: Vec<String> = (100..130).map(|ts| line(ts, "deny", Some("x"))).collect();
+        std::fs::write(dir.join(audit::AUDIT_FILE), many.concat()).unwrap();
+        let shown = recent_interruptions(&dir, 130);
+        assert_eq!(shown.len(), RECENT_CALLS);
+        assert!(
+            shown[RECENT_CALLS - 1].starts_with("just now, deny, Bash: x"),
+            "{shown:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

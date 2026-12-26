@@ -1674,7 +1674,11 @@ impl LineLinks {
             Made::At { links, within } => {
                 self.leads.resize(self.made.len(), Vec::new());
                 self.made.extend_from_slice(links);
-                self.within.extend_from_slice(within);
+                for folder in within {
+                    if !self.within.contains(folder) {
+                        self.within.push(folder.clone());
+                    }
+                }
                 // A relative one counts from the link's folder and, as `ln -r` and a link that is no
                 // symbolic one take it, from where the command runs.
                 let from = |link: &PathBuf| {
@@ -3187,19 +3191,164 @@ fn walk_at<'a>(
     scripts: &mut usize,
     visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
 ) -> Scope<'a> {
-    let mut outer: Vec<Scope<'a>> = Vec::new();
-    let mut scope = start;
-    // With `in_order`, what the commands run so far could make.
-    let (mut made_links, mut made_folders) = (false, false);
-    let rebinds = std::cell::OnceCell::new();
+    let mut walk = Walk {
+        parsed,
+        depth,
+        loops: loops_that_move(parsed),
+        rebinds: std::cell::OnceCell::new(),
+        made_links: false,
+        made_folders: false,
+    };
     // The first step enters the line itself, and the last one leaves it.
-    for step in parsed.steps.iter().skip(1) {
+    let mut scope = walk.steps(1..parsed.steps.len(), start, true, scripts, visit);
+    // The line's end comes after all it runs.
+    if scope.in_order {
+        scope.links_may = walk.made_links;
+        scope.folders_may = walk.made_folders;
+    }
+    scope
+}
+
+/// A loop of a line that goes to another folder, as numbers of the line's steps.
+#[derive(Debug)]
+struct Loop {
+    /// Its first step, after the `for` and its words where it is one.
+    from: usize,
+    /// The first step after it.
+    to: usize,
+}
+
+/// The loops of `parsed` that hold a `cd`, `pushd` or `popd` ([`Parsed::loops`]).
+fn loops_that_move(parsed: &Parsed) -> Vec<Loop> {
+    let moves = |&[from, to]: &&[usize; 2]| {
+        let commands = parsed.commands.get(*from..*to).unwrap_or_default();
+        commands
+            .iter()
+            .any(|cmd| matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd" | "popd"))
+    };
+    let mut loops = parsed.loops().iter().filter(moves).peekable();
+    if loops.peek().is_none() {
+        return Vec::new();
+    }
+    // How many subshells and substitutions each step is in, before it.
+    let mut inside = 0usize;
+    let levels: Vec<usize> = parsed
+        .steps
+        .iter()
+        .map(|step| {
+            let level = inside;
+            match step {
+                Step::Enter { .. } => inside += 1,
+                Step::Leave => inside = inside.saturating_sub(1),
+                _ => {}
+            }
+            level
+        })
+        .collect();
+    loops
+        .filter_map(|&[first, end]| {
+            let runs = |step: &Step| matches!(step, Step::Run(at) if (first..end).contains(at));
+            let last = parsed.steps.iter().rposition(runs)?;
+            let begins = parsed.steps.iter().position(runs)?;
+            // Its own level: the least one in it, as a substitution or a subshell may begin or end it.
+            let level = *levels[begins..=last].iter().min()?;
+            let own = (begins..=last).find(|at| levels[*at] == level && runs(&parsed.steps[*at]));
+            let head = own.filter(|at| {
+                let Step::Run(command) = &parsed.steps[*at] else {
+                    return false;
+                };
+                let program = parsed.commands.get(*command).map(SimpleCommand::program);
+                matches!(program.as_deref(), Some("for" | "foreach" | "select"))
+            });
+            let from = match head {
+                Some(at) => at + 1,
+                None => (0..=begins).rev().find(|at| levels[*at] == level)?,
+            };
+            // Past the subshells that its last command ends.
+            let after = levels.get(last + 1..)?.iter().position(|at| *at == level);
+            Some(Loop {
+                from,
+                to: after.map_or(parsed.steps.len(), |at| last + 1 + at),
+            })
+        })
+        .collect()
+}
+
+/// A walk over the steps of one line ([`walk_at`]).
+struct Walk<'p> {
+    parsed: &'p Parsed,
+    depth: usize,
+    loops: Vec<Loop>,
+    rebinds: std::cell::OnceCell<bool>,
+    /// With [`Scope::in_order`], what the commands run so far could make.
+    made_links: bool,
+    made_folders: bool,
+}
+
+impl Walk<'_> {
+    /// The steps `range`, from a scope as `start`. A loop that ends in another folder than it began in
+    /// runs its commands there from its second round on: with `again`, its steps are walked once more
+    /// from where they ended, and the line goes on from the first round's end.
+    fn steps<'a>(
+        &mut self,
+        range: std::ops::Range<usize>,
+        start: Scope<'a>,
+        again: bool,
+        scripts: &mut usize,
+        visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+    ) -> Scope<'a> {
+        let place = |scope: &Scope| {
+            (
+                scope.dir.clone(),
+                scope.physical.clone(),
+                scope.unknown_cd,
+                scope.unseen_cd,
+            )
+        };
+        let mut outer: Vec<Scope<'a>> = Vec::new();
+        let mut scope = start;
+        let mut begun = vec![None; self.loops.len()];
+        for at in range.start..=range.end {
+            for (number, begun) in begun.iter_mut().enumerate().filter(|_| again) {
+                let Loop { from, to } = self.loops[number];
+                if at == to && begun.take().is_some_and(|begun| begun != place(&scope)) {
+                    self.steps(from..to, scope.clone(), false, scripts, visit);
+                }
+                if at == from {
+                    *begun = Some(place(&scope));
+                }
+            }
+            let step = match at < range.end {
+                true => self.parsed.steps.get(at),
+                false => None,
+            };
+            let Some(step) = step else {
+                break;
+            };
+            self.step(step, &mut scope, &mut outer, scripts, visit);
+        }
+        scope
+    }
+
+    fn step<'a>(
+        &mut self,
+        step: &Step,
+        scope: &mut Scope<'a>,
+        outer: &mut Vec<Scope<'a>>,
+        scripts: &mut usize,
+        visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+    ) {
+        let (parsed, depth) = (self.parsed, self.depth);
         match step {
             Step::Enter { process } => {
                 let inner = scope.inner(*process);
-                outer.push(std::mem::replace(&mut scope, inner));
+                outer.push(std::mem::replace(scope, inner));
             }
-            Step::Leave => scope = outer.pop().unwrap_or(scope),
+            Step::Leave => {
+                if let Some(around) = outer.pop() {
+                    *scope = around;
+                }
+            }
             Step::Assign(word) => scope.assign(word, false),
             Step::Prefix(words) => {
                 let given = words.iter().filter_map(|w| scope.given(w));
@@ -3211,28 +3360,28 @@ fn walk_at<'a>(
             }
             Step::Run(at) => {
                 let Some(cmd) = parsed.commands.get(*at) else {
-                    continue;
+                    return;
                 };
-                let makes = scope.in_order && may_make_link(parsed, cmd, &rebinds);
+                let makes = scope.in_order && may_make_link(parsed, cmd, &self.rebinds);
                 if scope.in_order {
-                    scope.links_may = made_links || makes;
-                    scope.folders_may = made_folders;
+                    scope.links_may = self.made_links || makes;
+                    scope.folders_may = self.made_folders;
                 }
-                visit(cmd, parsed.streams_of(*at), &scope);
+                visit(cmd, parsed.streams_of(*at), scope);
                 if matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
                     scope.cdpath = cdpath_at(parsed, *at, scope.env);
                 }
                 // `sh -c "rm -rf $D"`: this shell makes the text that one runs.
                 if let Some(text) = dynamic_script(cmd) {
                     let process = cmd.program() != "eval";
-                    walk_script(&text, &scope, process, depth, scripts, visit);
+                    walk_script(&text, scope, process, depth, scripts, visit);
                 }
                 scope.after(cmd);
-                made_links |= makes;
-                made_folders |= makes || cmd.program() == "mkdir";
+                self.made_links |= makes;
+                self.made_folders |= makes || cmd.program() == "mkdir";
                 if scope.containers_later
                     && runs_a_container(cmd)
-                    && may_make_link(parsed, cmd, &rebinds)
+                    && may_make_link(parsed, cmd, &self.rebinds)
                 {
                     scope.links_may = true;
                 }
@@ -3240,17 +3389,11 @@ fn walk_at<'a>(
             // `sh <<< "rm -rf $D"`, `watch "…"`, `echo '…' | sh`.
             Step::Script(at) => {
                 if let Some(text) = parsed.opaque_shell_scripts.get(*at) {
-                    walk_script(text, &scope, true, depth, scripts, visit);
+                    walk_script(text, scope, true, depth, scripts, visit);
                 }
             }
         }
     }
-    // The line's end comes after all it runs.
-    if scope.in_order {
-        scope.links_may = made_links;
-        scope.folders_may = made_folders;
-    }
-    scope
 }
 
 /// Walk the script `text`, which a shell that sees `scope` makes and hands another one.
@@ -5547,7 +5690,29 @@ mod tests {
             ),
             // One pass: a loop that leaves its folder, words that are not spelled out, no `cd` into
             // one, too many, and a line that may not run as it is spelled.
-            ("for d in a b; do cd $d; show; done", vec!["?".to_string()]),
+            (
+                "for d in a b; do cd $d; show; done",
+                vec!["?".to_string(), "?".to_string()],
+            ),
+            // Its second round starts where the first one ended, and what follows goes on from there.
+            ("for d in a b; do show; cd c; done", vec![at("."), at("c")]),
+            (
+                "while x; do show; cd c; done; show",
+                vec![at("."), at("c"), at("c")],
+            ),
+            ("until x; do show; (cd c; y); done", vec![at(".")]),
+            (
+                "(for d in a b; do show; cd c; done); show",
+                vec![at("."), at("c"), at(".")],
+            ),
+            (
+                "for d in $(x y); do show; cd c; done",
+                vec![at("."), at("c")],
+            ),
+            (
+                "while (x); do show; (cd c); cd c; done",
+                vec![at("."), at("c")],
+            ),
             (
                 "for d in a $X; do (cd $d; show); done",
                 vec!["?".to_string()],

@@ -3,7 +3,7 @@
 //!
 //! A recursive delete is `rm` (or `srm`) with `-r`/`-R`/`--recursive` in any spelling, a
 //! `find … -delete` or `find … -exec rm …` with no test before the action that narrows it
-//! ([`narrowed`]), and an `rsync --delete…` onto a destination. Its target is catastrophic when it is:
+//! ([`Finder::takes_all`]), and an `rsync --delete…` onto a destination. Its target is catastrophic when it is:
 //! - `/`, or a directory of the system (`/usr`, `/etc`, `/Users`, `/usr/lib`, …);
 //! - a home (`~`, `$HOME`, `~user`, `/home/<u>`, `/Users/<u>`, `/root`), a directory above one, or
 //!   a folder directly in one that holds documents, keys or settings ([`holds_stores`]:
@@ -60,6 +60,7 @@ use std::time::{Duration, SystemTime};
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
+use crate::gates::finddelete::{self, Finder, FDS, FINDS};
 use crate::gates::keyfiles::clean::BUILD_DIRS;
 use crate::gates::targets::{self, Scope, Text};
 use crate::headless::{self, Unattended};
@@ -141,6 +142,9 @@ const NAME_TESTS: &[&str] = &[
 
 /// `find` tests of a file's age.
 const AGE_TESTS: &[&str] = &["-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin"];
+
+/// `fd`'s options for files older than a time.
+const FD_AGE_OPTIONS: &[&str] = &["--changed-before", "--change-older-than", "--older"];
 
 /// How long what the session made counts as its own.
 const RECENT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -230,15 +234,6 @@ impl Act {
     /// work the session does (`mv * app/`, `mv .git .git-old`).
     fn loses(self, kind: Kind) -> bool {
         self == Act::Delete || !matches!(kind, Kind::Project | Kind::Git)
-    }
-
-    /// Whether `program` does it to each path it is given.
-    fn by(self, program: &str) -> bool {
-        let name = shell::base_name(program);
-        match self {
-            Act::Delete => matches!(name.as_str(), "rm" | "unlink" | "shred" | "srm" | "grm"),
-            Act::Move => matches!(name.as_str(), "mv" | "gmv"),
-        }
     }
 }
 
@@ -331,6 +326,15 @@ impl Hit {
             all: false,
             kind: Kind::Unseen,
             ..Hit::unnamed(shown)
+        }
+    }
+
+    /// A delete of everything a finder reaches from `shown`, a folder that only variables nothing in
+    /// sight sets name.
+    fn all_unseen(shown: &str) -> Hit {
+        Hit {
+            all: true,
+            ..Hit::unseen(shown)
         }
     }
 
@@ -514,7 +518,7 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
                 .or_else(|| keypair(&operands(), scope, &places, &mut reads))
                 .map(|hit| (hit, how)),
             How::Unlink => keypair(&operands(), scope, &places, &mut reads).map(|hit| (hit, how)),
-            How::Find => find(args, scope, &places),
+            How::Find => find(cmd, scope, &places),
             How::Rsync => rsync(args, scope, &places).map(|hit| (hit, how)),
             How::Move | How::Remove => None,
         };
@@ -556,7 +560,7 @@ fn deleter(cmd: &SimpleCommand) -> Option<(How, &[Word])> {
     let (first, args) = words.split_first()?;
     let how = match shell::base_name(&first.text).as_str() {
         "rm" | "grm" | "srm" => How::Rm,
-        "find" | "gfind" => How::Find,
+        name if FINDS.contains(&name) || FDS.contains(&name) => How::Find,
         "rsync" => How::Rsync,
         "unlink" => How::Unlink,
         _ => return None,
@@ -573,7 +577,8 @@ fn is_relative(text: &str) -> bool {
 fn may_concern(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     [
-        "rm", "find", "rsync", "unlink", "$'", "mv", "remove", "zip", "sdel", "trash", "rclone",
+        "rm", "find", "bfs", "rsync", "unlink", "shred", "$'", "mv", "remove", "zip", "sdel",
+        "trash", "rclone",
     ]
     .iter()
     .any(|n| lower.contains(n))
@@ -951,23 +956,31 @@ impl Places {
                 let mut operands = args.iter().filter(|w| !w.text.starts_with('-'));
                 let any = |w: &Word| matches!(w.text.as_str(), "" | "." | ".*" | "^" | "$");
                 let any = operands.next().is_some_and(any);
-                let mut words: Vec<Word> = operands.cloned().collect();
+                let mut words = vec![Word::spelled("find")];
+                words.extend(operands.cloned());
                 words.push(Word::spelled("-delete"));
-                return find(&words, scope, self)
-                    .filter(|_| any)
-                    .map(|(hit, _)| hit);
+                let all = SimpleCommand {
+                    words,
+                    ..cmd.clone()
+                };
+                return find(&all, scope, self).filter(|_| any).map(|(hit, _)| hit);
             }
             if cmd.program().ends_with("find") {
                 let starts = args
                     .iter()
                     .take_while(|w| !w.text.starts_with(['-', '(', '\\', '!']));
                 let starts = starts.count();
-                let mut words = args[..starts].to_vec();
+                let mut words = vec![Word::spelled("find")];
+                words.extend_from_slice(&args[..starts]);
                 words.push(Word::spelled("("));
                 words.extend_from_slice(&args[starts..]);
                 words.push(Word::spelled(")"));
                 words.push(Word::spelled("-delete"));
-                return find(&words, scope, self).map(|(hit, _)| hit);
+                let deletes = SimpleCommand {
+                    words,
+                    ..cmd.clone()
+                };
+                return find(&deletes, scope, self).map(|(hit, _)| hit);
             }
             let given = |letter: char| {
                 let has = |w: &Word| w.text.starts_with('-') && w.text.contains(letter);
@@ -1275,17 +1288,19 @@ impl Places {
             let here = (!deeper).then_some(start);
             here.into_iter().chain(below).collect::<Vec<_>>()
         });
-        found.find_map(|dir| {
-            let git = dir.join(".git");
-            let kind = self.classify(&git, false)?;
-            (kind == Kind::Git).then(|| Hit {
-                any_name: false,
-                shown: git.to_string_lossy().into_owned(),
-                kind,
-                all: false,
-                empty: None,
-                keeps_git: false,
-            })
+        found.find_map(|dir| self.git_at(&dir.join(".git")))
+    }
+
+    /// The hit of a delete of `git`, where that is a repository's history with work in it.
+    fn git_at(&self, git: &Path) -> Option<Hit> {
+        let kind = self.classify(git, false)?;
+        (kind == Kind::Git).then(|| Hit {
+            any_name: false,
+            shown: git.to_string_lossy().into_owned(),
+            kind,
+            all: false,
+            empty: None,
+            keeps_git: false,
         })
     }
 
@@ -1861,6 +1876,12 @@ fn refusal(hit: &Hit, how: How) -> String {
              command substitution names, which the hook cannot work out without running it, and \
              in the home or the project it removes what cannot be undone; spell the folder out, \
              or ask the user to run it."
+        ),
+        _ if hit.kind == Kind::Unseen && hit.all => format!(
+            "safe-ai-skill delete guard: this deletes everything `find` reaches under `{shown}`, a \
+             folder only a variable names that nothing in sight sets, and with no value it may be the \
+             folder the command runs in; write `${{NAME:?}}` so an unset variable stops the command, \
+             spell the folder out, or ask the user to run it."
         ),
         _ if hit.kind == Kind::Unseen => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, the name of a personal folder below \
@@ -2861,83 +2882,65 @@ fn holds_keypair(text: &str) -> bool {
     bytes.len() == 64 && crate::redact::is_keypair_bytes(&bytes)
 }
 
-/// `find` with `args`: its start points when it deletes all it finds there, or moves it away, and
+/// A finder `cmd` (`find`, `bfs`, `fd`, [`crate::gates::finddelete`]): its start points when it deletes
+/// all it finds there, or moves it away, in some branch of its expression ([`Finder::takes_all`]), and
 /// the `.git` it finds by name; with how it does so.
-fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<(Hit, How)> {
-    let mut i = 0;
-    // `-H` or `-L` takes a start point that is a link as what it points to; the last of `-H`,
-    // `-L` and `-P` counts.
-    let mut follows = false;
-    while let Some(w) = args.get(i) {
-        match w.text.as_str() {
-            "-D" => i += 2,
-            "--" => i += 1,
-            t if t.starts_with("-O") => i += 1,
-            // BSD's are one letter each (`-E`, `-x`).
-            t if t.strip_prefix('-').is_some_and(is_find_option) => {
-                if let Some(last) = t.chars().rev().find(|c| matches!(c, 'H' | 'L' | 'P')) {
-                    follows = last != 'P';
-                }
-                i += 1;
-            }
-            _ => break,
-        }
-    }
-    let starts: Vec<&Word> = args[i.min(args.len())..]
-        .iter()
-        .take_while(|w| {
-            let t = w.text.as_str();
-            !(t.starts_with('-') || matches!(t, "(" | "!" | "," | "\\(" | "\\!"))
-        })
-        .collect();
-    let expr: Vec<&str> = args[(i + starts.len()).min(args.len())..]
-        .iter()
-        .map(|w| w.text.as_str())
-        .collect();
-    let (act, how) = match () {
-        _ if acts(&expr, Act::Delete) => (Act::Delete, How::Find),
-        _ if acts(&expr, Act::Move) => (Act::Move, How::Move),
-        _ => return None,
-    };
-    // `-follow` is `-L` spelled in the expression.
-    let follows = follows || expr.contains(&"-follow");
-    let dot = Word {
-        text: ".".into(),
-        ..Word::default()
-    };
-    let starts = match starts.is_empty() {
-        true => vec![&dot],
-        false => starts,
-    };
-    if narrowed(&expr, act) {
-        let mut hits = starts
-            .iter()
-            .filter_map(|w| places.git_found(w, &expr, scope))
-            .filter(|hit| act.loses(hit.kind));
-        return hits.next().map(|hit| (hit, how));
-    }
+fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places) -> Option<(Hit, How)> {
+    let finder = Finder::read(cmd)?;
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let starts = finder.start_words().into_iter();
+    let starts: Vec<Word> = starts.map(|w| in_dir(finder.base(), &w)).collect();
     // One that deletes by age keeps what is new: a log or backup rotation.
-    let by_age = expr
+    let by_age = words
         .windows(2)
-        .any(|w| AGE_TESTS.contains(&w[0]) && w[1].starts_with('+'));
-    let hit = starts
-        .iter()
-        .filter_map(|word| {
-            let hit = places.target_as(word, scope, follows, act);
-            hit.or_else(|| (act == Act::Delete).then(|| places.below_unseen(word, scope))?)
-        })
-        .filter(|hit| !(by_age && hit.kind.is_one_folder()))
-        .map(|hit| Hit {
-            keeps_git: leaves_git_out(&expr) && places.has_git(),
-            ..hit
-        })
-        .min_by_key(Hit::rank);
-    hit.map(|hit| (hit, how))
-}
-
-/// Whether `letters` are options a `find` takes before its start points.
-fn is_find_option(letters: &str) -> bool {
-    !letters.is_empty() && letters.chars().all(|c| "EHLPXdsx".contains(c))
+        .any(|w| AGE_TESTS.contains(&w[0]) && w[1].starts_with('+'))
+        || words.iter().any(|w| {
+            let mut options = FD_AGE_OPTIONS.iter();
+            options.any(|o| {
+                w.strip_prefix(o)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('='))
+            })
+        });
+    let keeps_git = finder.skips_hidden() || leaves_git_out(&words);
+    let taken = |act: Act, how: How| {
+        let hit = if finder.takes_all(act == Act::Move) {
+            let hits = starts.iter().filter_map(|word| {
+                let hit = places.target_as(word, scope, finder.follows_starts(), act);
+                let unseen = || {
+                    // All of a folder only a variable names stays refused.
+                    let all = finder.untested() && scope.only_unseen(word);
+                    let all = all.then(|| Hit::all_unseen(&word.text));
+                    all.or_else(|| places.below_unseen(word, scope))
+                };
+                hit.or_else(|| (act == Act::Delete).then(unseen).flatten())
+            });
+            hits.filter(|hit| !(by_age && hit.kind.is_one_folder()))
+                .map(|hit| Hit {
+                    keeps_git: keeps_git && places.has_git(),
+                    ..hit
+                })
+                .min_by_key(Hit::rank)
+        } else {
+            let by_name = starts
+                .iter()
+                .find_map(|w| places.git_found(w, &words, scope));
+            // `fd`'s pattern is evaluated.
+            let by_pattern = || {
+                let git = places.root.as_ref()?.join(".git");
+                let fd = FDS.contains(&cmd.program().as_str()) && finder.removes();
+                (fd && finddelete::takes_folder(cmd, scope, &git))
+                    .then(|| places.git_at(&git))
+                    .flatten()
+            };
+            by_name
+                .or_else(by_pattern)
+                .filter(|hit| act.loses(hit.kind))
+        };
+        hit.map(|hit| (hit, how))
+    };
+    let deletes = finder.removes().then(|| taken(Act::Delete, How::Find));
+    let moves = || finder.moves().then(|| taken(Act::Move, How::Move));
+    deletes.flatten().or_else(|| moves().flatten())
 }
 
 /// Whether a `find` expression leaves `.git` out: a name test for it that is negated (`! -path
@@ -2972,157 +2975,8 @@ fn names_git(expr: &[&str]) -> bool {
         })
 }
 
-/// Whether a `find` expression does `act`: deletes with `-delete`, or runs a program that does it
-/// ([`Act::by`]).
-fn acts(expr: &[&str], act: Act) -> bool {
-    (0..expr.len()).any(|i| acts_at(expr, i, act))
-}
-
-/// Whether the action at `i` of a `find` expression does `act`, itself or through a shell's script.
-fn acts_at(expr: &[&str], i: usize, act: Act) -> bool {
-    let rest = expr.get(i + 1..).unwrap_or_default();
-    let run = || {
-        rest.iter()
-            .take_while(|t| !matches!(**t, ";" | "\\;" | "+"))
-    };
-    match expr.get(i) {
-        Some(&"-delete") => act == Act::Delete,
-        Some(t) if is_exec(t) => rest.first().is_some_and(|program| {
-            let script = |t: &&str| t.contains(' ') && acts_in(t, act);
-            act.by(program) || run().any(script)
-        }),
-        _ => false,
-    }
-}
-
-/// Whether the script `text` runs a program that does `act`.
-fn acts_in(text: &str, act: Act) -> bool {
-    let commands = shell::parse(text).commands;
-    commands.iter().any(|c| act.by(&c.program()))
-}
-
-fn is_exec(t: &str) -> bool {
-    matches!(t, "-exec" | "-execdir" | "-ok" | "-okdir")
-}
-
-/// Programs a `find` runs as a test of its own (`-exec grep -q x {} \; -delete`).
-const TESTERS: &[&str] = &[
-    "grep", "egrep", "fgrep", "rg", "test", "[", "sh", "bash", "zsh", "cmp", "diff", "git", "awk",
-    "jq", "perl", "python", "python3",
-];
-
-/// Whether something narrows every alternative of a `find` expression that does `act`, before it
-/// does: a name test with a part of its own, `-empty`, `-size 0`, `-inum`, links, pipes or sockets
-/// only, or a program that tests ([`TESTERS`]).
-fn narrowed(expr: &[&str], act: Act) -> bool {
-    alternatives(expr)
-        .iter()
-        .filter(|alt| acts(alt, act) || alt.iter().any(|t| is_open(t)))
-        .all(|alt| alternative_narrowed(alt, act))
-}
-
-fn is_open(t: &str) -> bool {
-    matches!(t, "(" | "\\(")
-}
-
-fn is_close(t: &str) -> bool {
-    matches!(t, ")" | "\\)")
-}
-
-/// The top-level `-o`/`-or` alternatives of an expression.
-fn alternatives<'a>(expr: &[&'a str]) -> Vec<Vec<&'a str>> {
-    let mut out = vec![Vec::new()];
-    let mut depth = 0usize;
-    for t in expr {
-        if is_open(t) {
-            depth += 1;
-        } else if is_close(t) {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && matches!(*t, "-o" | "-or") {
-            out.push(Vec::new());
-            continue;
-        }
-        if let Some(last) = out.last_mut() {
-            last.push(*t);
-        }
-    }
-    out
-}
-
-/// Whether one alternative is narrowed before it does `act`: by a test of its own that is not
-/// negated, or by a parenthesised group whose alternatives all are.
-fn alternative_narrowed(alt: &[&str], act: Act) -> bool {
-    let mut i = 0;
-    let mut negated = false;
-    while let Some(t) = alt.get(i) {
-        let value = alt.get(i + 1).copied().unwrap_or("");
-        if matches!(*t, "!" | "-not" | "\\!") {
-            negated = true;
-            i += 1;
-            continue;
-        }
-        if is_open(t) {
-            let mut depth = 0usize;
-            let mut j = i;
-            while let Some(u) = alt.get(j) {
-                if is_open(u) {
-                    depth += 1;
-                } else if is_close(u) {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            let group = &alt[i + 1..j.min(alt.len())];
-            if !negated
-                && alternatives(group)
-                    .iter()
-                    .all(|g| alternative_narrowed(g, act))
-            {
-                return true;
-            }
-            if acts(group, act) {
-                return false;
-            }
-            negated = false;
-            i = j + 1;
-            continue;
-        }
-        if acts_at(alt, i, act) {
-            return false;
-        }
-        if is_exec(t) {
-            if TESTERS.contains(&shell::base_name(value).as_str()) {
-                return true;
-            }
-            let end = alt[i..]
-                .iter()
-                .position(|t| matches!(*t, ";" | "\\;" | "+"));
-            i += end.unwrap_or(alt.len()) + 1;
-            negated = false;
-            continue;
-        }
-        // Empty files, and links: what they point to stays.
-        let narrows = match *t {
-            t if NAME_TESTS.contains(&t) => has_part(value),
-            "-empty" | "-inum" | "-samefile" => true,
-            "-size" => matches!(value, "0" | "0c" | "0b" | "0k"),
-            "-type" | "-xtype" => matches!(value, "l" | "p" | "s"),
-            _ => false,
-        };
-        if narrows && !negated {
-            return true;
-        }
-        i += if NAME_TESTS.contains(t) { 2 } else { 1 };
-        negated = false;
-    }
-    false
-}
-
 /// Whether a part of the pattern of a name test leaves something out (`*~`, `*.[oa]`, `*/src/*`).
-fn has_part(pattern: &str) -> bool {
+pub(crate) fn has_part(pattern: &str) -> bool {
     pattern
         .split('/')
         .any(|part| !matches!(part, "" | "." | "..") && !leaves_nothing_out(part))
@@ -3784,6 +3638,16 @@ mod tests {
 
     #[test]
     fn find_narrowing() {
+        let narrowed = |expr: &[&str], act: Act| {
+            let words = ["find", "."].iter().chain(expr);
+            let cmd = SimpleCommand {
+                words: words.map(|w| Word::spelled(w)).collect(),
+                ..shell::parse("find").commands[0].clone()
+            };
+            let finder = Finder::read(&cmd).unwrap();
+            assert!(finder.removes() || finder.moves(), "{expr:?}");
+            !finder.takes_all(act == Act::Move)
+        };
         let n = |e: &str| narrowed(&e.split_whitespace().collect::<Vec<_>>(), Act::Delete);
         assert!(n("-name *.pyc -delete"));
         assert!(n("-type d -name node_modules -prune -exec rm -rf {} +"));
@@ -3835,6 +3699,17 @@ mod tests {
         assert!(!n("-name * -delete"));
         assert!(!n("-name keep -prune -o -delete"));
         assert!(!n("( -name a -o -type f ) -delete"));
+        // An action counts where it stands.
+        assert!(!n("-name x.bak -o -delete"));
+        assert!(!n("-name x.bak , -delete"));
+        assert!(!n("( -name x.bak , -delete )"));
+        assert!(n("-name *.txt -prune -o -name x.bak -delete"));
+        assert!(n("-name *.pyc -delete , -name x.bak -print"));
+        assert!(n("! -exec grep -q KEEP {} ; -delete"));
+        assert!(n("-exec python3 old.py {} ; -delete"));
+        assert!(!n("-exec grep -q x {} ; -delete -o -delete"));
+        assert!(n("-lname * -delete"));
+        assert!(!n("-type f -exec sudo rm {} +"));
     }
 
     #[test]

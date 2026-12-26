@@ -878,6 +878,12 @@ pub fn scrub_env_lines(text: &str) -> Option<String> {
     env_line_pass(text, Some(Source::Environment))
 }
 
+/// [`scrub_env_lines`] for text that may be either a dump or a command and its output: what the
+/// audit log keeps of a call ([`crate::audit::call_text`]).
+pub fn scrub_env_pairs(text: &str) -> Option<String> {
+    env_line_pass(text, None)
+}
+
 /// [`scrub_env_lines`] for `source`: with [`Source::Output`], the secrets themselves, not the code, the
 /// settings and the words around them. Without one it can be either ([`pairs::collect`]).
 fn env_line_pass(text: &str, source: Option<Source>) -> Option<String> {

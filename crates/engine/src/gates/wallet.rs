@@ -29,6 +29,7 @@ use serde_json::Value;
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::glob_match;
+use crate::gates::finddelete::{self, Finder};
 use crate::lists::{self, VerbCluster};
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -102,7 +103,7 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
             || p == "solana"
             || is_file_clobber(&p)
             || (target.extended && EXTENDED.contains(&p.as_str()))
-            || (!target.extended && matches!(p.as_str(), "find" | "gfind"))
+            || Finder::read(c).is_some()
     };
     let scripts: Vec<String> = parsed
         .commands
@@ -164,11 +165,9 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
         if let Some(reason) = xargs_clobber(cmd, text, &dirs, &homes, &wallets) {
             return Some(reason);
         }
-        if !target.extended {
-            if let Some(reason) = find_deletes_wallet(cmd, &dirs, &homes, &wallets) {
-                return Some(reason);
-            }
-        }
+    }
+    if let Some(reason) = finder_deletes(text, cwd, &homes, &wallets) {
+        return Some(reason);
     }
     if redirects {
         if let Some(found) = redirect_target(text, &parsed, &dirs, &homes, &wallets) {
@@ -1671,216 +1670,33 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
     None
 }
 
-const FIND_DELETERS: &[&str] = &["rm", "grm", "unlink", "rmdir", "shred", "srm", "trash"];
-
-/// What a `find`'s arguments ask for.
-#[derive(Default)]
-struct FindArgs<'a> {
-    /// The folders it starts from.
-    starts: Vec<&'a Word>,
-    /// It takes a start that is a link as what it points to: `-H`, `-L` or `-follow`, the last of
-    /// `-H`, `-L` and `-P` counting.
-    follows: bool,
-    /// Each name or path test, with its pattern.
-    filters: Vec<(&'a str, &'a Word)>,
-    /// A test is negated (`!`, `-not`): it may match what its pattern does not.
-    negated: bool,
-    /// Its tests are joined by `-o` or `,`: one of them matching is enough.
-    either: bool,
-    /// A test no wallet file passes: `-type` with no `f`, or `-empty`.
-    no_file: bool,
-    /// It deletes what it finds: `-delete`, or a deleter it runs ([`runs_deleter`]).
-    deletes: bool,
-}
-
-/// [`FindArgs`] of the arguments `args` of a `find`.
-fn find_args(args: &[Word]) -> FindArgs<'_> {
-    let mut found = FindArgs::default();
-    let mut at = 0;
-    // Options before the starts: `-H`, `-L`, `-P`, BSD's `-E`, `-X`, `-d`, `-s`, `-x` and `-f
-    // start`, GNU's `-O3` and `-D what`.
-    while let Some(word) = args.get(at) {
-        let text = word.text.as_str();
-        match text {
-            "-D" => at += 2,
-            "-f" => {
-                found.starts.extend(args.get(at + 1));
-                at += 2;
-            }
-            _ if text.starts_with("-O") => at += 1,
-            _ if text.len() > 1
-                && text.starts_with('-')
-                && text[1..].chars().all(|c| "EHLPXdsx".contains(c)) =>
-            {
-                if let Some(last) = text.chars().rev().find(|c| matches!(c, 'H' | 'L' | 'P')) {
-                    found.follows = last != 'P';
-                }
-                at += 1;
-            }
-            _ => break,
-        }
-    }
-    while let Some(word) = args.get(at) {
-        if word.text.starts_with('-') || matches!(word.text.as_str(), "(" | ")" | "!" | ",") {
-            break;
-        }
-        found.starts.push(word);
-        at += 1;
-    }
-    while let Some(word) = args.get(at) {
-        at += 1;
-        match word.text.as_str() {
-            "-delete" => found.deletes = true,
-            "-follow" => found.follows = true,
-            "!" | "-not" => found.negated = true,
-            "-o" | "-or" | "," => found.either = true,
-            "-empty" => found.no_file = true,
-            "-type" | "-xtype" => {
-                found.no_file |= args.get(at).is_some_and(|t| !t.text.contains('f'));
-                at += 1;
-            }
-            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
-            | "-iregex" => {
-                if let Some(pattern) = args.get(at) {
-                    found.filters.push((word.text.as_str(), pattern));
-                    at += 1;
-                }
-            }
-            "-exec" | "-execdir" | "-ok" | "-okdir" => {
-                let rest = args.get(at..).unwrap_or_default();
-                let end = rest
-                    .iter()
-                    .position(|w| matches!(w.text.as_str(), ";" | "\\;" | "+"));
-                found.deletes |= runs_deleter(&rest[..end.unwrap_or(rest.len())]);
-                at += end.map_or(rest.len(), |end| end + 1);
-            }
-            _ => {}
-        }
-    }
-    found
-}
-
-/// Whether the words a `find` runs on what it finds delete it: a deleter ([`FIND_DELETERS`])
-/// after any wrapper or assignment (`sudo rm -f {}`), or a shell whose code names one.
-fn runs_deleter(run: &[Word]) -> bool {
-    const WRAPPERS: &[&str] = &["sudo", "doas", "command", "env", "nice", "nohup", "xargs"];
-    let mut words = run.iter().skip_while(|w| {
-        let assignment = w.text.contains('=') && !w.text.starts_with('-');
-        assignment || WRAPPERS.contains(&shell::base_name(&w.text).as_str())
-    });
-    let Some(program) = words.next().map(|w| shell::base_name(&w.text)) else {
-        return false;
-    };
-    if FIND_DELETERS.contains(&program.as_str()) {
-        return true;
-    }
-    let shells = ["sh", "bash", "zsh", "dash", "ksh"];
-    shells.contains(&program.as_str())
-        && words.any(|w| {
-            let mut tokens = w
-                .text
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-            tokens.any(|token| FIND_DELETERS.contains(&token))
-        })
-}
-
-fn find_test_matches(flag: &str, word: &Word, printed: Option<&str>, name: &str) -> bool {
-    let options = glob::MatchOptions {
-        case_sensitive: !flag.starts_with("-i"),
-        require_literal_separator: false,
-        require_literal_leading_dot: false,
-    };
-    if word.dynamic || word.text.contains(['$', '`']) {
-        return true;
-    }
-    let Ok(glob) = glob::Pattern::new(&word.text) else {
-        return true;
-    };
-    match flag.trim_start_matches("-i").trim_start_matches('-') {
-        "name" => glob.matches_with(name, options),
-        "path" | "wholename" => printed.is_none_or(|printed| glob.matches_with(printed, options)),
-        _ => true,
-    }
-}
-
-/// Why a `find` deletes a wallet: it deletes what it finds (`-delete`, or a deleter through
-/// `-exec`, `-execdir`, `-ok` or `-okdir`), a start holds the wallet or is it (through a link only
-/// where `find` follows one: `-H`, `-L`, `-follow` or a slash after it), and its name and path
-/// tests could match the wallet, at their worst ([`find_test_matches`]). With no such test it
-/// deletes all it finds. A start the hook cannot place may be anywhere.
-fn find_deletes_wallet(
-    cmd: &SimpleCommand,
-    dirs: &Dirs,
-    homes: &Homes,
-    wallets: &Wallets,
-) -> Option<String> {
-    if !matches!(cmd.program().as_str(), "find" | "gfind") {
-        return None;
-    }
-    let args = find_args(cmd.words.get(1..).unwrap_or_default());
-    if !args.deletes || (args.no_file && !args.either && !args.negated) {
-        return None;
-    }
-    let dot = Word {
-        text: ".".into(),
-        ..Word::default()
-    };
-    let starts = match args.starts.is_empty() {
-        true => vec![&dot],
-        false => args.starts.clone(),
-    };
-    for word in starts {
-        let follows = args.follows || word.text.ends_with('/');
-        let mut places: Vec<PathBuf> = dirs.resolve_all(&word.text, homes);
-        places.extend(dirs.in_homes(&word.text, homes));
-        let globbed = word.splits && word.text.contains(['*', '?', '[']);
-        if globbed {
-            let matched = places
-                .iter()
-                .flat_map(|p| crate::gates::targets::matched(&p.to_string_lossy(), None));
-            places = matched.collect();
-        }
-        let unknown = places.is_empty() && !globbed;
-        if unknown {
-            places.push(PathBuf::from("/"));
-        }
-        for start in &places {
-            let Some(real) = real_path(start, follows) else {
+/// Why a finder of the line `text` (`find`, `bfs`, `fd`) deletes a wallet: some branch of its
+/// expression deletes a file its tests could match there, from a start that holds it
+/// ([`finddelete::line_could_delete`]). One with no test that picks a file out deletes all it finds: it
+/// counts from the wallet's folder and from each above it but the root, which is the delete guard's.
+fn finder_deletes(text: &str, cwd: &Path, homes: &Homes, wallets: &Wallets) -> Option<String> {
+    let mut targets = Vec::new();
+    let mut named = Vec::new();
+    for wallet in &wallets.canonical {
+        let above = wallet.ancestors().skip(1);
+        for root in above.filter(|root| root.parent().is_some()) {
+            let Ok(file) = wallet.strip_prefix(root) else {
                 continue;
             };
-            for wallet in &wallets.canonical {
-                let Ok(rel) = wallet.strip_prefix(&real) else {
-                    continue;
-                };
-                let name = wallet.file_name().map(|n| n.to_string_lossy().into_owned());
-                let shown = word.text.trim_end_matches('/');
-                let printed = match rel.as_os_str().is_empty() {
-                    true => shown.to_string(),
-                    false => format!("{shown}/{}", rel.display()),
-                };
-                let printed = (!unknown && !globbed).then_some(printed.as_str());
-                let name = name.unwrap_or_default();
-                let mut tests = args.filters.iter();
-                let matches = |(flag, pattern): &&(&str, &Word)| {
-                    find_test_matches(flag, pattern, printed, &name)
-                };
-                let could = args.negated
-                    || args.filters.is_empty()
-                    || match args.either {
-                        true => tests.any(|t| matches(&t)),
-                        false => tests.all(|t| matches(&t)),
-                    };
-                if could {
-                    return Some(format!(
-                        "`find` from `{}` deletes what its tests match, and they could match {}",
-                        word.text,
-                        wallet.display()
-                    ));
-                }
-            }
+            targets.push(finddelete::Target {
+                root: root.to_path_buf(),
+                whole: false,
+                files: vec![file.to_string_lossy().into_owned()],
+            });
+            named.push(wallet);
         }
     }
-    None
+    let found = finddelete::line_could_delete(text, Some(cwd), homes.expand_base(), &targets)?;
+    Some(format!(
+        "`find` from `{}` deletes what its tests match, and they could match {}",
+        found.start,
+        named.get(found.target)?.display()
+    ))
 }
 
 /// The `-t DIR` / `--target-directory[=]DIR` operand of a file command, as the directory word

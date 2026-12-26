@@ -29,6 +29,16 @@
 //! a session without one (first sighting, an untrusted or unresolved data dir, a tampered state file)
 //! only the changed file is judged, and every switch in it counts.
 //!
+//! **One copy of several.** Turning one `safe-ai-skill@…` copy off is no switch when the copy whose
+//! hooks run this session stays enabled, at the same version or newer ([`copies_off`]): what the
+//! duplicate-install notice advises ([`crate::platform`]). The running copy and both versions come
+//! from Claude Code's plugin cache folders (`CLAUDE_PLUGIN_ROOT`, and the install folder of the copy
+//! that goes), never from `installed_plugins.json` alone. The running copy is still kept out of the
+//! session, which it would otherwise leave without hooks, and where another copy stays on, the reason
+//! says that it takes effect when Claude Code restarts: the block leaves the change in its file,
+//! which Claude Code reads when it starts. Turning off the newer copy, the only one, one whose folder
+//! is not a version folder with hooks, or any copy where the running one is not known stays refused.
+//!
 //! Limits: the payload has no previous text, so a change that removes the `safe-ai-skill@…`
 //! entry or a guard hook (rather than setting a switch) is not seen.
 
@@ -47,6 +57,7 @@ use crate::firewall::guard::{self, Loss, Managed, Session};
 use crate::firewall::{rules, target};
 use crate::gate::Verdict;
 use crate::gates::tamper::{self, ConfigHomes};
+use crate::platform;
 use crate::policy::tier::Tier;
 use crate::statefile::{self, FileLock, Loaded};
 
@@ -75,7 +86,8 @@ const JUST_CHANGED: Duration = Duration::from_secs(10);
 /// How long the answer of such a hook is waited for.
 const ANSWER_WAIT: Duration = Duration::from_secs(4);
 
-/// Lowercase needles one of which a disabling settings text must hold.
+/// Lowercase needles one of which a disabling settings text must hold, besides the `env` switches
+/// ([`tamper::ENV_SWITCHES`]).
 const NEEDLES: &[&str] = &[
     "safe-ai-skill@",
     "disableallhooks",
@@ -87,6 +99,129 @@ const NEEDLES: &[&str] = &[
 
 /// Disabling switches by settings path.
 type Switches = BTreeMap<String, BTreeSet<String>>;
+
+/// How [`tamper::settings_disable_reasons`] starts the switch that turns a copy of safe-ai-skill
+/// off (`turns off the `safe-ai-skill@stbr` plugin`).
+const PLUGIN_OFF: &str = "turns off the `safe-ai-skill@";
+
+/// Words of the switch that turns off the copy whose hooks run the session: kept out until Claude
+/// Code starts again. [`blocked`] knows such a switch by [`copies_off`]'s own set, not by these
+/// words.
+const RUNNING_COPY: &str = "the copy of safe-ai-skill whose hooks run this session";
+
+/// The switches that turn a copy of safe-ai-skill off that count as none, or as one Claude Code
+/// takes at its next start, by the switch's text. The copy whose hooks run this session is the one
+/// `CLAUDE_PLUGIN_ROOT` names, read from that path ([`PluginCache`]), not from
+/// `installed_plugins.json`, which only says what is installed for the project
+/// ([`platform::copies_here`]):
+/// - another copy may go (`None`) when the running copy stays enabled, at the version of the copy
+///   that goes or newer, as its own folder in the cache gives it;
+/// - the running copy is still kept out of the session, which it would leave without hooks, and
+///   said as such (`Some`, [`RUNNING_COPY`]) when another copy stays enabled at its version or
+///   newer, as that copy's folder gives it.
+///
+/// Nothing counts where the running copy is not known: no `CLAUDE_PLUGIN_ROOT`, or one that is not
+/// a version folder of safe-ai-skill with hooks in the cache. The list and the user's settings are
+/// read from `$CLAUDE_CONFIG_DIR`, else from `.claude` in the home the user database gives, never
+/// `$HOME`, which a repo's settings `env` can set.
+fn copies_off(cwd: Option<&Path>, homes: &ConfigHomes) -> BTreeMap<String, Option<String>> {
+    let root = std::env::var_os("CLAUDE_PLUGIN_ROOT").filter(|v| !v.is_empty());
+    let (Some(cwd), Some(root)) = (cwd, root.map(PathBuf::from)) else {
+        return BTreeMap::new();
+    };
+    let home = || datadir::passwd_home().map(|home| home.join(".claude"));
+    let config = homes.config_dir.clone().or_else(home);
+    let Some(cache) = PluginCache::of(config.as_deref()) else {
+        return BTreeMap::new();
+    };
+    let Some((running, running_version)) = cache.copy_at(&root) else {
+        return BTreeMap::new();
+    };
+    let inputs = platform::Inputs::of_copies(cwd, config.as_deref());
+    let copies = platform::copies_here(&inputs).unwrap_or_default();
+    // The versions of a copy as its folders in the cache give them.
+    let folders = |c: &platform::Copy| {
+        let of = |path: &PathBuf| cache.copy_at(path).filter(|(id, _)| *id == c.id);
+        let versions: Option<Vec<platform::Version>> = c
+            .install_paths
+            .iter()
+            .map(|p| of(p).map(|(_, v)| v))
+            .collect();
+        let versions = versions?;
+        Some((*versions.iter().min()?, *versions.iter().max()?))
+    };
+    let running_on = copies.iter().any(|c| c.id == running && c.enabled);
+    let mut out = BTreeMap::new();
+    for off in &copies {
+        let id = off.id.to_lowercase();
+        let switch = format!("turns off the `{id}` plugin");
+        if off.id != running {
+            let older = folders(off).is_some_and(|(_, highest)| running_version >= highest);
+            if running_on && older {
+                out.insert(switch, None);
+            }
+            continue;
+        }
+        let not_older = |c: &&platform::Copy| {
+            c.id != running
+                && c.enabled
+                && folders(c).is_some_and(|(low, _)| low >= running_version)
+        };
+        if let Some(stays) = copies.iter().find(not_older) {
+            let said = format!(
+                "turns off `{id}`, {RUNNING_COPY}, while `{}` stays on",
+                stays.id
+            );
+            out.insert(switch, Some(said));
+        }
+    }
+    out
+}
+
+/// Claude Code's plugin cache, `cache` in the plugins root (`$CLAUDE_CODE_PLUGIN_CACHE_DIR`, else
+/// `plugins` in its config dir): each installed version of a marketplace plugin has a folder
+/// `<marketplace>/<plugin>/<version>` there, and `CLAUDE_PLUGIN_ROOT` names the one that runs (its
+/// plugin loading docs, "Find plugins on disk").
+struct PluginCache(PathBuf);
+
+impl PluginCache {
+    fn of(config: Option<&Path>) -> Option<PluginCache> {
+        let var = std::env::var_os("CLAUDE_CODE_PLUGIN_CACHE_DIR").filter(|v| !v.is_empty());
+        let root = var
+            .map(PathBuf::from)
+            .or_else(|| config.map(|dir| dir.join("plugins")))?;
+        Some(PluginCache(root.join("cache")))
+    }
+
+    /// The copy of safe-ai-skill (`safe-ai-skill@<marketplace>`) and the version whose folder in the
+    /// cache `path` is, as spelled or where the system has both, when it holds `hooks/hooks.json`.
+    fn copy_at(&self, path: &Path) -> Option<(String, platform::Version)> {
+        let rest = match path.strip_prefix(&self.0) {
+            Ok(rest) => rest.to_path_buf(),
+            Err(_) => {
+                let real = |p: &Path| crate::localfs::canonicalize(p).ok();
+                real(path)?.strip_prefix(real(&self.0)?).ok()?.to_path_buf()
+            }
+        };
+        let parts: Option<Vec<&str>> = rest
+            .components()
+            .map(|part| match part {
+                std::path::Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .collect();
+        let parts = parts?;
+        let [market, "safe-ai-skill", version] = parts.as_slice() else {
+            return None;
+        };
+        let hooks = std::fs::symlink_metadata(path.join("hooks").join("hooks.json"));
+        if !hooks.is_ok_and(|meta| meta.is_file()) {
+            return None;
+        }
+        let version = platform::parse_version(version)?;
+        Some((format!("safe-ai-skill@{market}"), version))
+    }
+}
 
 /// What a session has.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,12 +392,23 @@ pub fn judge(input: &Value, homes: &ConfigHomes, dir: &DataDir) -> Option<Judgem
     let mut loss = None;
     let mut files: Vec<Judged> = Vec::new();
     let moved_file = session.moved_file();
+    let going = std::cell::OnceCell::new();
     for (n, (path, user)) in paths.0.iter().enumerate() {
         let key = file_key(path);
         let is_moved = moved_file.as_ref() == Some(path);
         let on = &note.on_in(&key, is_moved.then_some(&session));
         let text = client::read(path);
-        let found = reasons(path, *user, &text, block.as_ref());
+        let mut found = reasons(path, *user, &text, block.as_ref());
+        if found.always.iter().any(|s| s.starts_with(PLUGIN_OFF)) {
+            let going = going.get_or_init(|| copies_off(cwd.as_deref(), homes));
+            let always = std::mem::take(&mut found.always).into_iter();
+            found.always = always
+                .filter_map(|s| match going.get(&s) {
+                    Some(said) => said.clone(),
+                    None => Some(s),
+                })
+                .collect();
+        }
         // Where there is no sandbox block the sandbox is the user's to switch, and a switch the
         // block's own file outranks changes nothing.
         let sandbox = block
@@ -305,8 +451,15 @@ pub fn judge(input: &Value, homes: &ConfigHomes, dir: &DataDir) -> Option<Judgem
             .collect();
         (!what.is_empty() && !lost.paths.is_empty()).then(|| (lost, told(what)))
     });
+    // What `copies_off` said of the running copy, by its own set, not by what a text holds.
+    let restart: BTreeSet<&String> = going
+        .get()
+        .into_iter()
+        .flatten()
+        .flat_map(|(_, s)| s)
+        .collect();
     Some(Judgement {
-        blocked: blocked(&files, &note.refused, loss),
+        blocked: blocked(&files, &note.refused, loss, &restart),
         session: id,
         files,
     })
@@ -355,7 +508,14 @@ fn changed_just_now(path: &Path) -> bool {
 
 /// The change that brought what `files` are refused for, if they are for anything. `before`: what the
 /// session refused already. `loss`: what the sandbox block lost with it, and how to say so.
-fn blocked(files: &[Judged], before: &Switches, loss: Option<(Loss, String)>) -> Option<Blocked> {
+/// `restart`: the switches [`copies_off`] said turn off the copy that runs this session while
+/// another stays on.
+fn blocked(
+    files: &[Judged],
+    before: &Switches,
+    loss: Option<(Loss, String)>,
+    restart: &BTreeSet<&String>,
+) -> Option<Blocked> {
     let all = || {
         files
             .iter()
@@ -364,12 +524,22 @@ fn blocked(files: &[Judged], before: &Switches, loss: Option<(Loss, String)>) ->
     let (file, _) = all().next()?;
     let what = told(all().map(|(_, what)| what.as_str()).collect());
     let (loss, lost) = loss.unzip();
-    Some(Blocked {
-        reason: format!(
+    // Only the copy that runs this session's hooks goes, another staying on.
+    let switches_copies = all().all(|(_, s)| restart.contains(s));
+    let reason = match switches_copies {
+        true => format!(
+            "safe-ai-skill: kept a settings change out of this session: `{}` {what}. That takes \
+             effect when Claude Code restarts.",
+            shown(&file.path)
+        ),
+        false => format!(
             "safe-ai-skill: blocked a settings change: `{}` {what}, which turns off protection; turn \
              safe-ai-skill down with the `safe-ai-skill` CLI and its confirmation code instead.",
             shown(&file.path)
         ),
+    };
+    Some(Blocked {
+        reason,
         is_news: all().any(|(f, s)| !before.get(&f.key).is_some_and(|b| b.contains(s))),
         file: file.path.clone(),
         what,
@@ -542,7 +712,7 @@ pub fn settle(
         note.refused.retain(|_, refused| !refused.is_empty());
         store(dir, &state);
     }
-    blocked(&new, &note.refused, None)
+    blocked(&new, &note.refused, None, &BTreeSet::new())
 }
 
 /// The change this process judges gets no answer that is noted, because it takes too long or fails.
@@ -809,7 +979,8 @@ fn reasons(path: &Path, user: bool, text: &Text, block: Option<&Managed>) -> Fou
     match text {
         Text::Read(text) => {
             let lower = text.to_ascii_lowercase();
-            if NEEDLES.iter().any(|n| lower.contains(n)) {
+            let env = |s: &&str| lower.contains(&s.to_ascii_lowercase());
+            if NEEDLES.iter().any(|n| lower.contains(n)) || tamper::ENV_SWITCHES.iter().any(env) {
                 out.always = tamper::settings_disable_reasons(text, !user);
             }
             let every = rules::closed_reads(Tier::High);

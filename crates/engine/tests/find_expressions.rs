@@ -72,6 +72,10 @@ fn wallet() -> Vec<(Call, Call)> {
             // A later branch that names it, and a depth bound it is within.
             "find ~ -name '*.bak' -delete -o -name id.json -exec rm {} \\;",
             "find ~ -maxdepth 3 -name id.json -delete",
+            // What picks no file out takes all, from any folder above it.
+            "find ~/.config/solana -type f -delete",
+            "find ~ -name id.json -print0 | xargs -0 rm",
+            "fd -H id.json ~ -X rm",
         ],
         &named,
     )
@@ -88,6 +92,12 @@ fn delete_guard() -> Vec<(Call, Call)> {
             "find ~/Documents \\( -name x.bak , -delete \\)",
             "find ~/Documents -delete -name x.bak",
             "fd . ~/Documents -X rm -rf",
+            "fd -t f . -C ~/Documents -x rm",
+            "fd . ~ -X mv -t /tmp/x",
+            "bfs ~/Documents -type f -delete",
+            "find ~/Documents -exec sudo rm -rf {} +",
+            "find ~/Documents -name x.bak -o -exec mv {} /tmp/x \\;",
+            "find ~/Documents -exec grep -q x {} \\; -delete -o -delete",
         ],
         &all,
     )
@@ -106,6 +116,15 @@ fn narrowed() -> Vec<Call> {
         "find . -name '*.pyc' | xargs rm",
         "find ~/Documents -name '*.tmp' -print0 | xargs -0 rm -f",
         "find ~/.claude -name '*.log' | xargs ls -l",
+        "fd -e bak . ~/Documents -X rm",
+        "fd -t l . ~/Documents -X rm",
+        "fd -t f . src -x mv {} out/",
+        "find ~/Documents ! -exec grep -q KEEP {} \\; -delete",
+        // A program that may change what it is handed takes nothing away.
+        "find . -type f -exec perl -pi -e 's/a/b/' {} +",
+        "find . -type f -name '*.py' -exec python3 fix.py {} \\;",
+        "find . -type f -exec sh -c 'sed s/a/b/ \"$1\" > \"$1.n\" && mv \"$1.n\" \"$1\"' _ {} \\;",
+        "fd . -X prettier --write",
     ]
     .into_iter()
     .map(Call::bash)

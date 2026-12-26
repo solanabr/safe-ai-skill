@@ -367,7 +367,7 @@ pub fn render_updated_input_for(
 
 /// Emit a PreToolUse input rewrite (see [`render_updated_input`]) and flush.
 pub fn emit_updated_input(updated: Value, unasked: bool) -> std::io::Result<()> {
-    write_json(&render_updated_input(updated, unasked))
+    write_json(&render_updated_input(updated, unasked)).map(|_| ())
 }
 
 /// Build the PostToolUse redaction JSON value (no I/O).
@@ -415,25 +415,31 @@ pub fn emit_value(value: Option<Value>) -> std::io::Result<()> {
 
 /// Write `value` like [`write_json`]; `None` (no opinion) writes nothing.
 fn write_opinion(value: Option<Value>) -> std::io::Result<()> {
-    match value {
-        Some(value) => write_json(&value),
-        None => Ok(()),
-    }
+    emit_reported(value).map(|_| ())
+}
+
+/// Emit an already-built hook output, and say whether this call wrote it: `Ok(false)` for
+/// `None` or when an answer is already out ([`write_json`]). A gate's deadline logs only an
+/// answer it gave.
+pub fn emit_reported(value: Option<Value>) -> std::io::Result<bool> {
+    value.map_or(Ok(false), |value| write_json(&value))
 }
 
 /// Set once a decision has been written: a process writes at most one.
 static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Serialize `value` as a single line to stdout and flush. Only the first call in a process
-/// writes (a gate and its deadline may race to answer); later calls are no-ops.
-fn write_json(value: &Value) -> std::io::Result<()> {
+/// Serialize `value` as a single line to stdout and flush, and say whether it was written. Only
+/// the first call in a process writes (a gate and its deadline may race to answer); later calls
+/// write nothing and return `Ok(false)`.
+fn write_json(value: &Value) -> std::io::Result<bool> {
     let mut out = std::io::stdout().lock();
     if WRITTEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Ok(());
+        return Ok(false);
     }
     let s = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     out.write_all(s.as_bytes())?;
-    out.flush()
+    out.flush()?;
+    Ok(true)
 }
 
 #[cfg(test)]

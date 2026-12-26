@@ -48,7 +48,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::context::shell::{self, SimpleCommand, Word};
-use crate::gates::{secretpath, targets};
+use crate::gates::{secretpath, targets, wipe};
 
 use expr::{Act, Kind, Node, Oracle, Takes, Test, Tri};
 use fd::{FileKind, Seen};
@@ -435,6 +435,21 @@ fn line_reach(
     found
 }
 
+/// Whether the finder `cmd`, which sees `scope`, could hand the folder `folder`, resolved on disk, or
+/// one above it that it finds by name, to a program that takes a folder with all in it.
+pub(crate) fn takes_folder(cmd: &SimpleCommand, scope: &targets::Scope, folder: &Path) -> bool {
+    let target = Target {
+        root: folder.to_path_buf(),
+        whole: false,
+        files: Vec::new(),
+    };
+    let question = Question::Delete {
+        piped: false,
+        takes: Takes::Whole,
+    };
+    reach(cmd, scope, &[target], question, &Reading::worst()).is_some()
+}
+
 /// Whether `cmd`, the program an `xargs` runs on the names it is handed (the parse keeps that
 /// program), reads or changes those files, not only shows their names or how they are
 /// ([`expr::LISTERS`]).
@@ -642,6 +657,52 @@ impl Finder {
                 .has(&|act| matches!(act, Act::Delete | Act::Print | Act::Other))
     }
 
+    /// Whether it deletes what it finds, in any branch: itself, or with a program that takes it away.
+    pub(crate) fn removes(&self) -> bool {
+        self.expr.away().deletes
+    }
+
+    /// Whether it moves what it finds away, in any branch.
+    pub(crate) fn moves(&self) -> bool {
+        self.expr.away().moves
+    }
+
+    /// Whether some branch deletes, or with `moves` moves away, a plain file that no test picks out
+    /// ([`Plain`]): all of a folder then goes (the delete guard's question). A program it runs as a
+    /// test narrows it whichever way that is asked.
+    pub(crate) fn takes_all(&self, moves: bool) -> bool {
+        let of = |tested: Tri| Plain { moves, tested };
+        match self.worst {
+            true => self.expr.has(&|act| of(Tri::Maybe).wants(act)),
+            false => [Tri::No, Tri::Yes]
+                .iter()
+                .all(|tested| self.expr.eval(&of(*tested)).acts),
+        }
+    }
+
+    /// Whether it has no test at all: it takes everything below its starts.
+    pub(crate) fn untested(&self) -> bool {
+        let mut tests = Vec::new();
+        self.expr.tests(&mut tests);
+        let every = |test: &&Test| matches!(&test.kind, Kind::Fd(select) if select.takes_every());
+        tests.iter().all(every)
+    }
+
+    /// Whether a start that is a link is taken as where it leads, however it is spelled.
+    pub(crate) fn follows_starts(&self) -> bool {
+        self.follow_starts
+    }
+
+    /// Whether it leaves out the names that start with a dot.
+    pub(crate) fn skips_hidden(&self) -> bool {
+        !self.hidden
+    }
+
+    /// The folder its relative starts are in, where it names one (fd's `-C`).
+    pub(crate) fn base(&self) -> Option<&Word> {
+        self.base.as_ref()
+    }
+
     /// Whether it prints what it finds with no action that says so: find, when its expression
     /// holds none but `-prune`.
     fn prints(&self) -> bool {
@@ -796,7 +857,9 @@ impl Place {
             shown: None,
             spelled: None,
             real: PathBuf::from("/"),
-            name: None,
+            // Whichever folder on the way to a protected file it is, that one counts by its own name
+            // ([`candidates`]).
+            name: Some("/".to_string()),
             kind: FileKind::Dir,
             trail: PathBuf::new(),
             loose: true,
@@ -1344,6 +1407,52 @@ impl Oracle for Unnamed {
             Act::Delete => true,
             Act::Run(run) => run.deletes,
             Act::Print => self.piped,
+            _ => false,
+        }
+    }
+}
+
+/// A plain file that no test picks out by its name, its path or what it is: what
+/// [`Finder::takes_all`] asks about.
+struct Plain {
+    /// A move counts, else a delete.
+    moves: bool,
+    /// What a program run as a test returns for it.
+    tested: Tri,
+}
+
+impl Oracle for Plain {
+    fn test(&self, test: &Test) -> Tri {
+        let value = test.value.as_ref().map_or("", |(_, w)| w.text.as_str());
+        let left_out = match &test.kind {
+            Kind::Name { .. } | Kind::Path { .. } | Kind::Regex => wipe::has_part(value),
+            Kind::Type { .. } => value.split(',').all(|kind| matches!(kind, "l" | "p" | "s")),
+            // What a link points to stays.
+            Kind::Lname | Kind::Empty | Kind::Inum | Kind::SameFile => true,
+            Kind::Size => matches!(value, "0" | "0c" | "0b" | "0k"),
+            Kind::Fd(select) => select.leaves_out_plain_files(),
+            Kind::Perm | Kind::Links | Kind::Other => false,
+        };
+        match left_out {
+            true => Tri::No,
+            false => Tri::Maybe,
+        }
+    }
+
+    fn returns(&self, act: &Act) -> Tri {
+        match act {
+            Act::Run(run) if run.each && run.asks => self.tested,
+            Act::Run(run) if run.each => Tri::Maybe,
+            Act::Delete => Tri::Maybe,
+            _ => Tri::Yes,
+        }
+    }
+
+    fn wants(&self, act: &Act) -> bool {
+        match act {
+            Act::Delete => !self.moves,
+            Act::Run(run) if self.moves => run.away.moves,
+            Act::Run(run) => run.away.deletes,
             _ => false,
         }
     }
