@@ -8,10 +8,9 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::context::shell::{Parsed, SimpleCommand, Step, Word};
-use crate::gates::fetchexec;
+use crate::context::shell::{SimpleCommand, Word};
 use crate::gates::secretpath;
-use crate::gates::targets::{self, KnownSource, Scope};
+use crate::gates::targets::{self, Scope};
 use crate::gates::unknowns::{LineNames, UNSET};
 
 /// Most folders a `cd` may go into, each judged by itself; past it the names in them are not read.
@@ -94,6 +93,9 @@ pub(crate) fn folder_after(
             ),
         };
     }
+    if let Some(folder) = folder_read(target, scope, names) {
+        return folder;
+    }
     let texts = scope.texts(target);
     let filled = |text: &targets::Text| text.empty.is_empty() && text.any.is_empty();
     if texts.is_empty() || !texts.iter().all(filled) {
@@ -158,22 +160,13 @@ pub(crate) fn folder_after(
     }
 }
 
-/// The most bytes read of a file whose lines a loop goes into.
-const MAX_LIST: u64 = 64 << 10;
-
-/// Commands that pass on lines of what they read as they are.
-const PASS_LINES: &[&str] = &["cat", "head", "tail", "sort", "uniq", "grep"];
-
-/// `scope` has its command in the folder the guard knows the line to be in ([`scope_in`]). Where that is
-/// not known either no file is read, and what is below it is for the guard to say.
-pub(crate) fn folder_read(
-    parsed: &Parsed,
-    at: usize,
-    cmd: &SimpleCommand,
-    scope: &Scope,
-) -> Option<Folder> {
-    let mut words = cmd.words.iter().skip(1);
-    let target = words.find(|w| !w.text.starts_with('-'))?;
+/// Where a `cd` to `target`, for a command that sees `scope`, goes when a `read` of the line fills the
+/// variable it starts with (`while read -r d; do (cd "$d" && make); done < names.txt`): each folder
+/// the lines of its file name, a few of them, or one below the folder the line is in. `None` for any
+/// other word, and where the names may be anything ([`crate::gates::readfrom`]).
+///
+/// `scope` has its command in the folder the guard knows the line to be in ([`scope_in`]).
+pub(crate) fn folder_read(target: &Word, scope: &Scope, names: &LineNames) -> Option<Folder> {
     let spelled = target.text.strip_prefix('$')?;
     let (name, rest) = match spelled.strip_prefix('{') {
         Some(inner) => inner.split_once('}')?,
@@ -182,77 +175,17 @@ pub(crate) fn folder_read(
             spelled.split_at(spelled.find(|c| !word(c)).unwrap_or(spelled.len()))
         }
     };
-    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.is_empty();
-    if !plain
-        || rest.contains(['$', '`', '*', '?', '['])
-        || !(rest.is_empty() || rest.starts_with('/'))
-    {
+    let plain = rest.is_empty() || rest.starts_with('/');
+    if !plain || rest.contains(['$', '`', '*', '?', '[']) {
         return None;
     }
-    let reads = |cmd: &SimpleCommand| {
-        cmd.program() == "read" && cmd.words.iter().skip(1).any(|w| w.text == name)
-    };
-    // The innermost loop around the `cd` whose `read` gives the name.
-    let read_in = |&&[from, to]: &&[usize; 2]| {
-        (from..to).contains(&at)
-            && parsed
-                .commands
-                .get(from..at)
-                .is_some_and(|before| before.iter().any(reads))
-    };
-    let &[from, _] = parsed.loops().iter().find(read_in)?;
-    let gives = |step: &Step| match step {
-        Step::Assign(word) => word.text.split_once('=').is_some_and(|(n, _)| n == name),
-        _ => false,
-    };
-    if parsed.steps.iter().any(gives) {
-        return None;
-    }
+    let taken = names.read_into(name)?;
     let tail = folded(Path::new(rest.trim_start_matches('/')));
-    let files: Vec<Word> = match parsed.group_reads.iter().rfind(|(first, _)| *first == from) {
-        Some((_, file)) => vec![file.clone()],
-        None => match piped_into(parsed, from)? {
-            Fed::Files(files) => files,
-            Fed::Listed => return Some(Folder::Unset(tail)),
-        },
+    let placed = scope.dir.as_deref().filter(|_| !scope.unplaced_dir());
+    let lines = taken.lines.as_ref().filter(|lines| !lines.is_empty());
+    let (Some(dir), Some(lines)) = (placed, lines) else {
+        return taken.below.then_some(Folder::Unset(tail));
     };
-    let only = parsed
-        .commands
-        .get(from..at)?
-        .iter()
-        .find(|cmd| reads(cmd))?;
-    let only = only
-        .words
-        .iter()
-        .skip(1)
-        .filter(|w| !w.text.starts_with('-'))
-        .count()
-        == 1;
-    let Some(dir) = scope.dir.as_deref().filter(|_| !scope.unplaced_dir()) else {
-        return Some(Folder::Unset(tail));
-    };
-    let mut lines: Vec<String> = Vec::new();
-    for path in files.iter().flat_map(|file| scope.paths(file)) {
-        if scope.wrote_text(&path) {
-            return None;
-        }
-        let text = fetchexec::read_capped(&path, MAX_LIST).unwrap_or_default();
-        lines.extend(text.lines().map(|line| line.trim().to_string()));
-    }
-    lines.retain(|line| !line.is_empty());
-    lines.sort();
-    lines.dedup();
-    let elsewhere = |line: &str| line.starts_with(['/', '~']) || line.split('/').any(|p| p == "..");
-    // More than one name for a line's words: which is this one is not read.
-    if !only || lines.len() > MAX_FOLDERS {
-        let mut words = lines
-            .iter()
-            .flat_map(|line| line.split([' ', '\t', ',', ':', ';']));
-        return (!words.any(elsewhere)).then_some(Folder::Unset(tail));
-    }
-    if lines.is_empty() {
-        return Some(Folder::Unset(tail));
-    }
     let home = scope.texts(&Word::spelled("~"));
     let home = home.first().map(|t| t.text.clone()).unwrap_or_default();
     let folder = |line: &String| {
@@ -264,41 +197,6 @@ pub(crate) fn folder_read(
         targets::lexical(&dir.join(line).join(&tail))
     };
     Some(Folder::Among(lines.iter().map(folder).collect()))
-}
-
-/// What a pipe hands a loop.
-enum Fed {
-    /// The lines of these files.
-    Files(Vec<Word>),
-    /// Names that `find`, `ls` or `git ls-files` lists from where the line spells out.
-    Listed,
-}
-
-/// What the pipe before the line's command `first` hands it, where the hook can tell ([`PASS_LINES`]).
-fn piped_into(parsed: &Parsed, first: usize) -> Option<Fed> {
-    let piped = |at: usize| parsed.streams_of(at).is_some_and(|s| s.pipes_out);
-    let from = (0..first).rev().take_while(|at| piped(*at)).last()?;
-    let (source, filters) = parsed.commands.get(from..first)?.split_first()?;
-    if !filters
-        .iter()
-        .all(|cmd| PASS_LINES.contains(&cmd.program().as_str()))
-    {
-        return None;
-    }
-    if source.program() == "cat" {
-        let files = source
-            .words
-            .iter()
-            .skip(1)
-            .filter(|w| !w.text.starts_with('-'));
-        let files: Vec<Word> = files.cloned().collect();
-        return (!files.is_empty()).then_some(Fed::Files(files));
-    }
-    let code: Vec<&str> = source.words.iter().map(|w| w.text.as_str()).collect();
-    match targets::known_source(&code.join(" "))? {
-        KnownSource::Listed | KnownSource::Names => Some(Fed::Listed),
-        KnownSource::Fresh | KnownSource::Own => None,
-    }
 }
 
 /// What `text` spells after its last part that holds an [`UNSET`] one, `..` folded as text.

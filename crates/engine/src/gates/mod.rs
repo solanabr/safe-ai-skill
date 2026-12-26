@@ -33,6 +33,7 @@ pub mod pathplant;
 pub mod permreq;
 pub mod publish;
 pub mod read;
+pub(crate) mod readfrom;
 pub mod secretpath;
 pub mod secrets;
 pub mod shellcmd;

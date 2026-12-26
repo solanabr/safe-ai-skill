@@ -61,6 +61,8 @@ pub fn bash(command: &str, cwd: &Path) -> Decision {
 /// The verdict on one Bash line run in `cwd`: the tamper tripwire's own files, then a lock or an
 /// opening of the folders and files that hold the plugin ([`locks`]).
 fn own_line(line: &str, cwd: &Path) -> Decision {
+    // A list the line reads is read from there ([`crate::gates::readfrom`]).
+    let _project = crate::gates::envread::Project::enter(cwd);
     let decision = tamper::own_files_bash(line, cwd);
     if let (Decision::Defer, Some(Verdict::Deny(reason))) =
         (&decision, locks::decide_own(line, cwd))

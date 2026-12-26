@@ -422,6 +422,29 @@ pub fn decide(
     )
 }
 
+/// Whether a command of the line `parsed` deletes something, or moves it away: a `find` that does so with
+/// what it finds, an `rsync` into a folder the line does not spell out.
+pub(crate) fn takes_away(parsed: &shell::Parsed) -> bool {
+    let takes = |c: &SimpleCommand| match deleter(c) {
+        Some((How::Find, _)) => {
+            let finder = Finder::read(c);
+            finder.is_none_or(|finder| finder.deletes() || finder.moves())
+        }
+        Some((How::Rsync, args)) => {
+            let into = args
+                .last()
+                .is_some_and(|to| to.dynamic || to.text.starts_with('.'));
+            into || mover(c).is_some()
+        }
+        Some(_) => true,
+        None => mover(c).is_some() || dynamic_script(c).is_some(),
+    };
+    // A value a loop goes over counts as a script too: what is in one says whether it takes something.
+    let scripts = parsed.opaque_shell_scripts.iter().map(|s| shell::parse(s));
+    let any = |parsed: &shell::Parsed| parsed.commands.iter().any(takes);
+    any(parsed) || scripts.into_iter().any(|script| any(&script))
+}
+
 /// [`decide`] with the session given.
 pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Option<Verdict> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {

@@ -37,7 +37,7 @@ mod printed;
 
 pub use calls::TEST_LOOKED_ENV;
 
-pub(crate) use printed::{holds_keyed_value, is_secret_variable, secret_in, Project};
+pub(crate) use printed::{holds_keyed_value, is_secret_variable, line_folder, secret_in, Project};
 
 use std::path::{Path, PathBuf};
 

@@ -222,6 +222,15 @@ impl Redirection {
     }
 }
 
+/// An input redirection of a loop, a group, a compound command or a subshell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRead {
+    /// The index in [`Parsed::commands`] of the first command in it, and of the first after it.
+    pub commands: [usize; 2],
+    /// The redirection; a process substitution (`< <(…)`) is its target as it is spelled.
+    pub input: Redirection,
+}
+
 /// The redirections of one simple command the command line spells, the pipes it reads and
 /// feeds, and the environment it is given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -377,9 +386,9 @@ pub struct Parsed {
     /// command, a subshell or a function's body (`{ …; } > f`, `f() { …; } > f`), or of no command
     /// at all (`> f`, `exec 3>f`), whose index is the next command's.
     pub group_writes: Vec<(usize, String)>,
-    /// The files that loops, groups and subshells read (`while read d; do …; done < f`), each with the
-    /// index in [`Parsed::commands`] of the first command in it.
-    pub group_reads: Vec<(usize, Word)>,
+    /// What redirections give loops, groups and subshells to read (`while read d; do …; done < f`), in
+    /// source order.
+    pub group_reads: Vec<GroupRead>,
     /// Bodies of dynamic shell scripts the parser leaves opaque and does NOT list as commands,
     /// because they are not a word of any [`SimpleCommand`]: a dynamic here-string fed to a shell
     /// (`sh <<< "…$VAR…"`), a launcher's quoted command line (`watch "…$VAR…"`, `tmux new "…"`),

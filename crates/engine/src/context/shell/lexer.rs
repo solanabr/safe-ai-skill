@@ -13,8 +13,8 @@ use super::written::{self, executed, By};
 use super::{
     assignment_name, cmd_word_boundary, elsewhere, finish_command, inline, is_harmless_target,
     is_metachar, is_reserved, opaque_code, parse_given, parse_into, parse_perhaps, reads_code,
-    unread, variables, xargs, zsh, Output, Parsed, Pending, Reads, Redirection, Script, Stdin,
-    Step, Word, RESERVED,
+    unread, variables, xargs, zsh, GroupRead, Output, Parsed, Pending, Reads, Redirection, Script,
+    Stdin, Step, Word, RESERVED,
 };
 
 /// A here-document waiting for its body.
@@ -673,9 +673,18 @@ impl Lexer<'_> {
             self.out.group_writes.extend(writes);
         }
         if let Some(group) = &group {
-            let reads = pending.redirections.iter().filter(|r| r.op == "<");
-            let files = reads.filter_map(|r| r.target.clone());
-            let reads = files.map(|w| (group.first, w));
+            let reads = pending
+                .redirections
+                .iter()
+                .filter(|r| r.op.starts_with('<'));
+            let substituted = pending.input.iter().map(|word| Redirection {
+                fd: None,
+                op: "<".to_string(),
+                target: Some(word.clone()),
+            });
+            let commands = [group.first, self.out.commands.len()];
+            let reads = reads.cloned().chain(substituted);
+            let reads = reads.map(|input| GroupRead { commands, input });
             self.out.group_reads.extend(reads);
         }
         let shares = !pending.piped_in && !pending.has_input();

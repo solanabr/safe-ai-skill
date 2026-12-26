@@ -86,3 +86,42 @@ fn an_unset_cd_from_the_home_stays_there_for_a_finder() {
     ];
     w.assert_silent(&silent.map(Call::bash));
 }
+
+/// `$_` is what the shells hold there: nothing after an assignment, nothing or its last command's last
+/// word after a pipe, and what it was after a test or a loop's head.
+#[test]
+fn the_last_word_is_the_one_the_shell_holds() {
+    let w = world("moves-last-word");
+    w.assert_refused(&against(
+        "rm -rf ~/Documents",
+        &[
+            "ls ~/Documents; rm -rf \"$_\"",
+            "ls ~/Documents; [[ -d app ]]; rm -rf \"$_\"",
+            "ls ~/Documents; [[ -d app ]] && rm -rf \"$_\"/*",
+            "ls ~/Documents; for i in 1; do rm -rf \"$_\"; done",
+            "cat a.txt | ls ~/Documents; rm -rf \"$_\"",
+            "f() { ls app; }; f ~/Documents; rm -rf \"$_\"",
+            "eval \"ls ~/Documents\"; rm -rf \"$_\"",
+        ],
+    ));
+    w.assert_refused(&against(
+        "rm -rf /*",
+        &[
+            "mkdir -p app/new; X=1; rm -rf \"$_\"/*",
+            "mkdir -p app/new; X=$(date); rm -rf \"$_\"/*",
+            "ls app | tee app/out.txt; rm -rf \"$_\"/*",
+        ],
+    ));
+    let silent = [
+        "mkdir -p app/new && rm -rf \"$_\"/*",
+        "mkdir -p app/new && cd \"$_\" && rm -rf dist",
+        "mkdir -p app/new; [[ -d app ]] && rm -rf \"$_\"/*",
+        "mkdir -p app/new; X=1; rm -rf \"$_\"",
+        "mkdir -p app/new; X=1; cd \"$_\" && grep -rn TODO .",
+        "ls app | tee app/out.txt; cat \"$_\"",
+        "ls app | tee app/out.txt; rm -f \"$_\"",
+        "test -d app/dist && rm -rf \"$_\"",
+        "f() { ls app; }; f app/dist; rm -rf \"$_\"",
+    ];
+    w.assert_silent(&silent.map(Call::bash));
+}

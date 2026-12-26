@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::context::shell;
-use crate::gates::{credpaths, secretpath};
+use crate::gates::{credpaths, readfrom, secretpath, targets, wipe};
 
 /// Commands whose `NAME=value` arguments are statements of the line, as `NAME=value;` is.
 const STATEMENTS: &[&str] = &[
@@ -928,13 +928,29 @@ fn takes_input(text: &str) -> bool {
     text.contains('<') && ["read", "mapfile"].iter().any(|word| text.contains(word))
 }
 
-/// What a `read`, `mapfile` or `readarray` with a file or a here-string of its own gives variables (`read -r D < f`): each name, whether it is a list
-/// (`read -a`, `mapfile`), and a value it may have. A file's is what a command that prints the file gives (`$(cat f)`, as for `D=$(cat f)`), and a
-/// process substitution's (`< <(cat f)`) its command; a here-string's is any word of it, or all of it. One that takes its input from around it
-/// (`while read -r f; do …; done < f`) gives none here.
+/// What a `read`, `mapfile` or `readarray` with a file or a here-string of its own gives variables
+/// (`read -r D < f`): each name, whether it is a list (`read -a`, `mapfile`), and a value it may
+/// have. A file's is what a command that prints the file gives (`$(cat f)`, as for `D=$(cat f)`),
+/// and a process substitution's (`< <(cat f)`) its command; a here-string's is any word of it, or
+/// all of it. One that takes its input from around it (`while read -r f; do …; done < f`) gives none
+/// here, and neither does one whose names lie below the folder the line is in ([`readfrom`]), but on
+/// a line that deletes, moves or locks something.
 fn from_input(parsed: &shell::Parsed) -> Vec<(String, bool, String)> {
+    const LOCKS: [&str; 5] = ["chmod", "chown", "chgrp", "chflags", "setfacl"];
     let mut out = Vec::new();
-    for (at, cmd) in parsed.commands.iter().enumerate() {
+    let locks = |cmd: &shell::SimpleCommand| LOCKS.contains(&cmd.program().as_str());
+    let kept = wipe::takes_away(parsed) || parsed.commands.iter().any(locks);
+    let names = match kept {
+        true => Vec::new(),
+        false => readfrom::taken(parsed, &targets::Retooled::of(parsed)),
+    };
+    let below = |at: usize| names.iter().any(|(read, taken)| *read == at && taken.below);
+    for (at, cmd) in parsed
+        .commands
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !below(*at))
+    {
         let program = cmd.program();
         let all = matches!(program.as_str(), "mapfile" | "readarray");
         if !all && program != "read" {

@@ -270,7 +270,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     let mut found = Findings::default();
     let mut what = "container run";
     // `cd infra && docker compose up`: compose reads the files where it runs.
-    targets::walk(&parsed, start, &mut |cmd, streams, scope| {
+    targets::walk(&parsed, start, &mut |cmd, _, scope| {
         if scope.pass() != pass {
             (pass, ran, cds) = (scope.pass(), false, ByCd::default());
         }
@@ -282,7 +282,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
             if scope.redefines(&cmd.program()) {
                 return;
             }
-            let read = streams.and_then(|s| read_dirs(&parsed, s.command, cmd, scope, &dirs));
+            let read = read_dirs(cmd, scope, &dirs);
             cds.then(read.or_else(|| cd_dirs(cmd, scope, &dirs)));
             return;
         }
@@ -1162,23 +1162,22 @@ fn cd_dirs<'a>(
     Some(out)
 }
 
-/// Where the `cd` `cmd`, the line's command `at`, leaves the line from each of `dirs` when it goes into a
-/// folder that a loop's `read` gives ([`folder_read`]); `None` for any other, and from a folder the hook
-/// cannot place.
+/// Where the `cd` `cmd` leaves the line from each of `dirs` when it goes into a folder that a `read`
+/// gives ([`folder_read`]); `None` for any other, and from a folder the hook cannot place.
 fn read_dirs<'a>(
-    parsed: &shell::Parsed,
-    at: usize,
     cmd: &SimpleCommand,
     scope: &targets::Scope,
     dirs: &[Here<'a>],
 ) -> Option<Vec<Here<'a>>> {
+    let mut words = cmd.words.iter().skip(1);
+    let target = words.find(|w| !w.text.starts_with('-'))?;
     let mut out: Vec<Here<'a>> = Vec::new();
     for here in dirs {
         if here.placed != Placed::Here {
             return None;
         }
         let under = here.below.clone().unwrap_or_default();
-        match folder_read(parsed, at, cmd, &scope_in(scope, &here.dir))? {
+        match folder_read(target, &scope_in(scope, &here.dir), here.names)? {
             Folder::Among(folders) => {
                 for dir in &folders {
                     // A relative one is in the folder that names nothing, as the file is.

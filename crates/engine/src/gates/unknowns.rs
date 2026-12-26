@@ -7,6 +7,7 @@
 use std::rc::Rc;
 
 use crate::context::shell::{Parsed, SimpleCommand, Step};
+use crate::gates::readfrom::{self, Taken};
 use crate::gates::{secretpath, targets};
 
 /// Stands in a word for a part that names nothing by itself. No file name has this character.
@@ -41,6 +42,10 @@ pub(crate) struct LineNames {
     arguments: bool,
     /// What it changes about the programs its substitutions run.
     retooled: Option<Rc<targets::Retooled>>,
+    /// What each of its `read`s takes, by the command's index ([`readfrom`]).
+    taken: Option<Rc<Vec<(usize, Taken)>>>,
+    /// The variables that something else than those gives a value.
+    given: Vec<String>,
 }
 
 impl LineNames {
@@ -50,13 +55,22 @@ impl LineNames {
         unseen: false,
         arguments: false,
         retooled: None,
+        taken: None,
+        given: Vec::new(),
     };
 
     pub(crate) fn of(parsed: &Parsed) -> LineNames {
-        let line = LineNames::read(parsed, !parsed.functions.is_empty());
+        let tools = Rc::new(targets::Retooled::of(parsed));
+        let none = LineNames {
+            unseen: parsed.sets_unseen,
+            taken: Some(Rc::new(readfrom::taken(parsed, &tools))),
+            retooled: Some(tools),
+            ..LineNames::NEW
+        };
+        let line = none.clone().read(parsed, !parsed.functions.is_empty());
         // `step() { cat "$1"/x; }; step app`: its arguments are what the line gives it.
         match !parsed.functions.is_empty() && line.calls_name_nothing(parsed) {
-            true => LineNames::read(parsed, false),
+            true => none.read(parsed, false),
             false => line,
         }
     }
@@ -78,14 +92,11 @@ impl LineNames {
                 })
     }
 
-    /// The line's variables, `arguments` saying whether a positional parameter may hold anything.
-    fn read(parsed: &Parsed, arguments: bool) -> LineNames {
-        let mut line = LineNames {
-            unseen: parsed.sets_unseen,
-            arguments,
-            retooled: Some(Rc::new(targets::Retooled::of(parsed))),
-            ..LineNames::NEW
-        };
+    /// These with the line's variables, `arguments` saying whether a positional parameter may hold
+    /// anything.
+    fn read(self, parsed: &Parsed, arguments: bool) -> LineNames {
+        let mut line = LineNames { arguments, ..self };
+        let taken = line.taken.clone();
         // `$_` is the last word of the command before; a loop's first command follows its last.
         let loops = !parsed.loops().is_empty();
         let mut before: Option<&str> = None;
@@ -101,7 +112,14 @@ impl LineNames {
                             line.set("_", quiet);
                         }
                         before = words.last().copied();
-                        line.command(&words);
+                        match taken
+                            .iter()
+                            .flat_map(|t| t.iter())
+                            .find(|(read, _)| read == at)
+                        {
+                            Some((_, taken)) => line.fill(taken),
+                            None => line.command(&words),
+                        }
                         words.iter().for_each(|word| line.defaults(word));
                     }
                 }
@@ -169,11 +187,32 @@ impl LineNames {
         }
     }
 
-    /// `name` set to a value that names nothing (`quiet`) or may name anything; once it may, it does.
+    /// What a `read` sets, whose file or list the hook has seen.
+    fn fill(&mut self, taken: &Taken) {
+        for name in &taken.names {
+            self.hold(name, taken.below);
+        }
+    }
+
+    /// The `read` that alone gives the variable `name` its value.
+    pub(crate) fn read_into(&self, name: &str) -> Option<&Taken> {
+        let fills = |(_, taken): &&(usize, Taken)| taken.names.iter().any(|known| known == name);
+        let mut reads = self.taken.iter().flat_map(|t| t.iter()).filter(fills);
+        let (_, only) = reads.next()?;
+        let alone = reads.next().is_none() && !self.unseen;
+        (alone && !self.given.iter().any(|given| given == name)).then_some(only)
+    }
+
     fn set(&mut self, name: &str, quiet: bool) {
         if !is_name(name) {
             return;
         }
+        self.given.push(name.to_string());
+        self.hold(name, quiet);
+    }
+
+    /// `name` set to a value that names nothing (`quiet`) or may name anything; once it may, it does.
+    fn hold(&mut self, name: &str, quiet: bool) {
         match self.names.iter_mut().find(|(known, _)| known == name) {
             Some((_, was)) => *was &= quiet,
             None => self.names.push((name.to_string(), quiet)),

@@ -1237,10 +1237,23 @@ impl<'a> Scope<'a> {
     /// Whether `word` names all of a folder through a command substitution the hook cannot work
     /// out: `"$(cmd)"`, `"$(cmd)"/*`, but not `mktemp`'s, a fresh folder, and not a part named
     /// inside it (`"$(cmd)"/build`, [`Scope::unknown_folder_rest`]). After a `cd` into such a
-    /// folder, `$PWD` is that folder too.
+    /// folder, `$PWD` is that folder too. So does `"$d"/*` with a `d` that a `read` fills: an empty
+    /// line makes it all of the root.
     pub(crate) fn unknown_folder(&self, word: &Word) -> bool {
-        self.after_unknown_folder(word)
-            .is_some_and(|after| matches!(after.as_str(), "" | "/" | "/*" | "/." | "/.*" | "/*/"))
+        let after = self.after_unknown_folder(word);
+        after.is_some_and(|after| matches!(after.as_str(), "" | "/" | "/*" | "/." | "/.*" | "/*/"))
+            || self.all_below_a_read(word)
+    }
+
+    /// Whether `word` names everything in a folder whose name the line reads (`"$d"/*`).
+    fn all_below_a_read(&self, word: &Word) -> bool {
+        let Some((spelled, after)) = leading_expansion(word) else {
+            return false;
+        };
+        let name = leading_name(spelled.trim_start_matches(['$', '{']));
+        matches!(after.as_str(), "/*" | "/.*" | "/*/")
+            && self.from_texts.iter().any(|known| known == name)
+            && self.texts(word).is_empty()
     }
 
     /// The part `word` names inside a folder [`Scope::unknown_folder`] reads it to start with,
@@ -1655,14 +1668,28 @@ impl<'a> Scope<'a> {
         self.variables.insert(name.to_string(), variable);
     }
 
-    /// What `$_` holds once `cmd` has run: its last word, as it read there.
-    fn last_word(&self, cmd: &SimpleCommand) -> Option<Value> {
+    /// What `$_` holds once `cmd` has run: its last word, as it read there, and after a pipe in bash
+    /// nothing. `None` where it stays what it was: a test, the head of a loop, a command that feeds a
+    /// pipe, and an `eval`, whose text sets it.
+    fn last_word(&self, cmd: &SimpleCommand, streams: Option<&Streams>) -> Option<Value> {
+        const LEAVES_IT: [&str; 6] = ["[[", "for", "foreach", "select", "case", "eval"];
+        let feeds = streams.is_some_and(|s| s.pipes_out);
+        if feeds || LEAVES_IT.contains(&cmd.program().as_str()) {
+            return None;
+        }
         let last = cmd.words.last()?;
         let given = Word {
             text: format!("_={}", last.text),
             ..last.clone()
         };
-        self.given(&given).map(|(_, value)| value)
+        let (_, mut value) = self.given(&given)?;
+        if let Value::Set(texts) = &mut value {
+            texts.extend(streams.filter(|s| s.pipes_in).map(|_| Text {
+                empty: vec!["_".to_string()],
+                ..Text::default()
+            }));
+        }
+        Some(value)
     }
 
     /// What `CDPATH` holds for the command this is the scope of: `CDPATH=… cd x` sees its own.
@@ -2002,13 +2029,6 @@ impl<'a> Scope<'a> {
         self.unknown_cd = true;
         self.unseen_cd = false;
         self.moves_on();
-    }
-
-    /// Whether the line has written text into a file of `path`'s name so far: what is on disk may not be
-    /// what a command reads now.
-    pub(crate) fn wrote_text(&self, path: &Path) -> bool {
-        let name = path.file_name().map(|n| n.to_string_lossy());
-        name.is_some_and(|name| self.wrote.iter().any(|w| *w == name))
     }
 
     /// The line writes text into `file` ([`Scope::wrote`]).
@@ -4263,7 +4283,12 @@ impl<'p> Walk<'p> {
                 }
                 None => {}
             },
-            Step::Assign(word) => scope.assign(word, false),
+            Step::Assign(word) => {
+                scope.assign(word, false);
+                if self.takes_last {
+                    scope.set("_", Value::Set(vec![Text::default()]), false);
+                }
+            }
             Step::Prefix(words) => {
                 let given = words.iter().filter_map(|w| scope.given(w));
                 let given = given.map(|(name, value)| {
@@ -4281,7 +4306,8 @@ impl<'p> Walk<'p> {
                     scope.links_may = self.made_links || makes;
                     scope.folders_may = self.made_folders;
                 }
-                let last = self.takes_last.then(|| scope.last_word(cmd)).flatten();
+                let last = self.takes_last.then(|| parsed.streams_of(*index));
+                let last = last.and_then(|streams| scope.last_word(cmd, streams));
                 self.run(at, *index, cmd, scope, scripts, visit);
                 if let Some(last) = last {
                     scope.set("_", last, false);
@@ -5111,8 +5137,13 @@ impl Retooled {
     }
 
     /// Whether `program` may be one of the line's own.
-    fn renames(&self, program: &str) -> bool {
+    pub(crate) fn renames(&self, program: &str) -> bool {
         self.path || self.names.iter().any(|name| name == program)
+    }
+
+    /// Whether the line gives the shell's own command `name` to a function or an alias.
+    pub(crate) fn redefines(&self, name: &str) -> bool {
+        self.names.iter().any(|known| known == name)
     }
 
     /// Whether the line changes where the tool `program` keeps its cache or build.

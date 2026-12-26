@@ -66,6 +66,11 @@ impl Drop for Project {
     }
 }
 
+/// The folder the line being judged starts in, while a [`Project`] lives.
+pub(crate) fn line_folder() -> Option<PathBuf> {
+    PROJECT.with(|p| p.borrow().as_ref().map(|(cwd, _)| cwd.clone()))
+}
+
 /// The keys of the project's env files whose value holds a credential: under the session's root
 /// and under `cwd`.
 fn project_keyed_keys(cwd: &Path) -> Names {

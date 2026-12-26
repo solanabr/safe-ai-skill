@@ -84,6 +84,16 @@ impl Parsed {
         &self.order.loops
     }
 
+    /// The commands whose output a pipe gives `commands[at]`, or the loop or group it is in: the number of
+    /// the first, and of the first past the pipe.
+    pub fn piped_from(&self, at: usize) -> Option<[usize; 2]> {
+        let holds = |[_, pipe, to]: &&[usize; 3]| (*pipe..*to).contains(&at);
+        let pipes = self.order.pipes.iter().filter(holds);
+        pipes
+            .max_by_key(|p| p[1])
+            .map(|&[from, pipe, _]| [from, pipe])
+    }
+
     /// The number of the first command after the compound command that holds `commands[at]` most
     /// closely, past the pipeline that one is in; that of the next command where none holds it.
     pub fn compound_end(&self, at: usize) -> usize {
