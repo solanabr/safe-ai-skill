@@ -323,6 +323,66 @@ fn at_off_a_find_that_matches_none_among_many_of_ours_stays_silent() {
     w.assert_off_silent(&none_among_many());
 }
 
+/// Finders that go through a link the line itself makes, against the same from where it leads.
+fn through_a_link_the_line_makes() -> Vec<(Call, Call)> {
+    let plugins = "find ~/.claude -name plugins -exec rm -rf {} +";
+    let tier = "find ~/.claude -name tier.json -delete";
+    [
+        (
+            "ln -s ~/.claude nl; find -L nl -name plugins -exec rm -rf {} +",
+            plugins,
+        ),
+        (
+            "ln -sfn ~/.claude nl && find -L nl -name 'plug*' -exec rm -rf {} +",
+            plugins,
+        ),
+        (
+            "ln -s ~/.claude nl; find -L nl -name plugins | xargs rm -rf",
+            plugins,
+        ),
+        ("ln -s ~/.claude nl; fd -L -H plugins nl -x rm -rf", plugins),
+        (
+            "ln -s ~/.claude nl; find -L nl -name tier.json -delete",
+            tier,
+        ),
+        ("ln -s ~/.claude nl; find nl/ -name tier.json -delete", tier),
+        (
+            "ln -s ~/.claude nl; find nl/plugins -name tier.json -delete",
+            tier,
+        ),
+        // The link below the start.
+        (
+            "ln -s ~/.claude nl; find -L . -name plugins -exec rm -rf {} +",
+            plugins,
+        ),
+    ]
+    .map(|(line, there)| (Call::bash(line), Call::bash(there)))
+    .to_vec()
+}
+
+#[test]
+fn a_find_through_a_link_the_line_makes_is_refused_as_from_where_it_leads() {
+    let w = world("find-made-link");
+    w.assert_refused(&through_a_link_the_line_makes());
+    w.assert_silent(
+        &[
+            // The link itself, not what it leads to.
+            "ln -s ~/.claude nl; find nl -name tier.json -delete",
+            "ln -s ~/.claude nl; find . -name tier.json -delete",
+            "ln -s ~/.claude nl; find -L nl -name '*.log' -delete",
+            "ln -s ../build bl; find -L bl -name '*.json' -delete",
+            "ln -s build bl; find -L . -name '*.pyc' -delete",
+        ]
+        .map(Call::bash),
+    );
+}
+
+#[test]
+fn at_off_a_find_through_a_link_the_line_makes_gets_what_it_gets_from_where_it_leads() {
+    let w = world("find-made-link-off");
+    w.assert_off_like_targets(&through_a_link_the_line_makes());
+}
+
 #[test]
 fn a_name_test_that_matches_only_our_folders_stays_silent() {
     let w = world("find-folder-names");

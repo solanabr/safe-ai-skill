@@ -459,14 +459,9 @@ jobs:
             }
           done
           # GitHub's latest release is what safeai.sh/install.sh installs: a patch to an older
-          # line, released after a newer one, is not made the latest.
-          latest="$(gh release view --json tagName --jq .tagName 2>/dev/null || :)"
-          make_latest=true
-          if [ -n "$latest" ] \
-            && [ "$(printf '%s\n%s\n' "${latest#v}" "${TAG#v}" | sort -V | tail -n 1)" != "${TAG#v}" ]; then
-            make_latest=false
-          fi
-          echo "latest release: ${latest:-none}; $TAG made latest: $make_latest"
+          # line, released after a newer one, is not made the latest. Stops the job when GitHub
+          # does not say which one is the latest now.
+          make_latest="$(sh scripts/release-is-latest.sh "$TAG")"
           # shellcheck disable=SC2086 # one word per file
           ( cd dist && sha256sum $BINARIES safe-ai-skill-shim install.sh install-pinned.sh > SHA256SUMS && cat SHA256SUMS )
           set -- dist/safe-ai-skill-shim dist/install.sh dist/install-pinned.sh

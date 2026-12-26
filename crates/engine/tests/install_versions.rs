@@ -394,7 +394,7 @@ fn without_a_version_the_plugin_follows_its_catalog() {
     assert_eq!(out.calls, plain, "{}", out.stderr);
     assert!(
         out.stderr
-            .contains("the plugin follows its catalog's releases"),
+            .contains("the plugin goes to its catalog's newest release when you update it"),
         "{}",
         out.stderr
     );
@@ -497,4 +497,28 @@ fn an_unknown_option_is_refused() {
         out.stderr
     );
     assert!(installed(&s).is_empty());
+}
+
+/// A catalog at a branch is not pinned: at `main`, which the releases are on, it follows them like one with
+/// no ref, and at another branch it has what is there. Only one at a release's tag stays where it is.
+#[test]
+fn a_catalog_at_a_branch_is_not_called_pinned() {
+    let Some(s) = without_a_version("install-version-branch", None, "9.9.9") else {
+        return;
+    };
+    let list = r#"[{"id":"safe-ai-skill@safe-ai-skill","scope":"user","version":"1.3.10","enabled":true}]"#;
+    for installed in ["[]", list] {
+        let out = s.install(installed, &catalog(OURS, Some("main")));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        for said in ["pinned", "Its catalog is", "delete \"ref\""] {
+            assert!(!out.stderr.contains(said), "{said}: {}", out.stderr);
+        }
+        let out = s.install(installed, &catalog(OURS, Some("try-this")));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        let at = "Its catalog is at try-this, not at the branch the releases are on.";
+        assert!(out.stderr.contains(at), "{}", out.stderr);
+        assert!(out.stderr.contains("delete \"ref\""), "{}", out.stderr);
+        assert!(!out.stderr.contains("pinned"), "{}", out.stderr);
+        removed_nothing(&out);
+    }
 }

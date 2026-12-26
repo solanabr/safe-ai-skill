@@ -67,6 +67,17 @@ struct Places {
     targets: Vec<Target>,
     holds: Vec<Matched>,
     home: Option<PathBuf>,
+    /// Only what a delete loses counts ([`is_lost`]).
+    lost: bool,
+}
+
+/// Whether a delete of the file at `path` in a store loses something: not of a folder, which goes only
+/// once it is empty, nor of a log or a lock.
+fn is_lost(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.to_lowercase();
+    let ends = [".log", ".tmp", ".lock", ".pyc", ".ds_store"];
+    !ends.iter().any(|end| name.ends_with(end)) && !crate::localfs::is_dir(path)
 }
 
 impl Places {
@@ -112,12 +123,16 @@ impl Places {
             targets,
             holds,
             home: homes.home,
+            lost: false,
         }
     }
 
     /// Whether the entry `path` of the target `at` is one the guard keeps: not a store's public
     /// file, nor a part of a projects tree the agent may read (its memory, saved output).
     fn counts(&self, at: usize, path: &Path) -> bool {
+        if self.lost && !is_lost(path) {
+            return false;
+        }
         match self.holds.get(at) {
             Some(Matched::CredentialStore) => credpaths::is_credential(path),
             Some(Matched::Transcripts) => {
@@ -271,13 +286,24 @@ pub(super) fn deletes_stores(command: &str, cwd: &Path) -> Option<(String, Match
     if !finddelete::may_act(command) {
         return None;
     }
-    // One that is not there is not lost.
-    let mut places = Places::read(false);
-    for target in &mut places.targets {
+    // The stores' files that are there: one that is not is not lost. The transcripts have their own
+    // question ([`super::find_deletes_transcripts`]).
+    let all = Places::read(false);
+    let stores = all.targets.into_iter().zip(all.holds);
+    let stores = stores.filter(|(_, holds)| matches!(holds, Matched::CredentialStore));
+    let there = stores.filter_map(|(mut target, holds)| {
         let root = &target.root;
         let there = |file: &String| crate::localfs::symlink_metadata(root.join(file)).is_ok();
         target.files.retain(there);
-    }
+        (target.whole || !target.files.is_empty()).then_some((target, holds))
+    });
+    let (targets, holds) = there.unzip();
+    let places = Places {
+        targets,
+        holds,
+        home: all.home,
+        lost: true,
+    };
     let home = places.home.as_deref();
     let reach = places.ask(|targets, reading| {
         finddelete::line_could_delete(command, Some(cwd), home, targets, reading)

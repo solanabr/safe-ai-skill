@@ -65,7 +65,7 @@ mod wrappers;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2113,7 +2113,11 @@ fn secret_refusal(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     if !names.iter().any(|name| lower.contains(name)) {
         return None;
     }
-    let keypair = || line.split_whitespace().any(names_keypair_file);
+    // Also in code: `python3 -c "print(open('~/x/id.json').read())"`.
+    let ends = |c: char| c.is_whitespace() || "()'\"`".contains(c);
+    let keypair = || {
+        line.split_whitespace().any(names_keypair_file) || line.split(ends).any(names_keypair_file)
+    };
     if let Decision::Deny { reason } = secrets::decide(line, dir, typed) {
         let sent = reason.starts_with("Uploading secret file") && keypair();
         return (sent || guarded_secret(&reason, keypair)).then_some(reason);
@@ -2305,17 +2309,28 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let lines = lines
         .into_iter()
         .flat_map(|(at, line)| with_functions(&line, &functions).map(move |line| (at, line)));
-    // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
-    let lines = lines.flat_map(|(at, line)| {
-        let (set, rest) = loop_over(&line).unwrap_or((None, line));
-        let set = set.into_iter().map(move |line| (at, line));
-        set.chain((!rest.is_empty()).then_some((at, rest)))
-    });
-    for (at, line) in lines {
+    let mut lines: VecDeque<(usize, String)> = lines.collect();
+    // The folder the last `cd` went to, where it is spelled out from the root or the home.
+    let mut here: Option<String> = None;
+    while let Some((at, line)) = lines.pop_front() {
         let line = paths
             .iter()
             .fold(line, |line, (name, path)| with_value(&line, name, path));
+        // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
+        if let Some((set, rest)) = loop_over(&line) {
+            if !rest.is_empty() {
+                lines.push_front((at, rest));
+            }
+            if let Some(set) = set {
+                lines.push_front((at, set));
+            }
+            continue;
+        }
         let line = set_by_default(&line).unwrap_or_else(|| with_defaults(&line));
+        let line = told_aside(&match &here {
+            Some(folder) => with_folder(&line, folder),
+            None => line,
+        });
         let line = folders.iter().fold(line, |line, (name, folder)| {
             let filled = with_value(&line, name, folder);
             let names = filled != line && filled.split_whitespace().any(names_keypair_file);
@@ -2345,6 +2360,15 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                 if path.starts_with(['/', '$']) {
                     folders.push((name.clone(), path));
                 }
+            }
+            // `DIR=$(dirname "$WALLET")`
+            let printed = bare
+                .strip_prefix("$(dirname ")
+                .and_then(|v| v.strip_suffix(')'));
+            let printed = printed.map(|path| path.trim().trim_matches(['"', '\'']));
+            let folder = printed.filter(|path| spelled_out(path) && names_keypair_file(path));
+            if let Some((folder, _)) = folder.and_then(|path| path.rsplit_once('/')) {
+                folders.push((name.clone(), folder.to_string()));
             }
         }
         let key = keys.iter().find(|key| key.goes_out(&line));
@@ -2385,11 +2409,19 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                 shown(&line)
             ));
         }
-        moved |= has_word(&line, &["cd", "pushd", "popd"]);
+        if has_word(&line, &["cd", "pushd", "popd"]) {
+            moved = true;
+            here = folder_entered(&line);
+        }
         if !judged {
             continue;
         }
-        if let Some((refused, reason)) = refused_typed(&line, dir, typed) {
+        // Code typed in double quotes has the home put in by the shell.
+        let code = line.contains("$HOME/") && (line.contains(" -c ") || line.contains(" -e "));
+        let code = code.then(|| line.replace("$HOME/", "~/"));
+        let refused = refused_typed(&line, dir, typed);
+        let refused = refused.or_else(|| refused_typed(&code?, dir, typed));
+        if let Some((refused, reason)) = refused {
             return Some(format!(
                 "line {at} runs `{}`, which is refused typed in Bash ({reason})",
                 shown(&refused)
@@ -2537,17 +2569,8 @@ fn with_functions(line: &str, functions: &[(String, Vec<String>)]) -> std::vec::
         while let Some(found) = line[from..].find(name.as_str()) {
             let at = from + found;
             from = at + name.len();
-            let before = line[..at].trim_end();
-            let word = before
-                .rsplit(char::is_whitespace)
-                .next()
-                .unwrap_or_default();
-            let starts = before.is_empty()
-                || before.ends_with([';', '&', '|', '(', '{', '!', '`'])
-                || ["then", "do", "else", "if", "while", "until", "time"].contains(&word);
-            let apart = before.len() < at || before.is_empty() || !before.ends_with('{');
             let given = &line[from..];
-            if !starts || !apart || !given.starts_with(char::is_whitespace) {
+            if !starts_a_command(&line, at) || !given.starts_with(char::is_whitespace) {
                 continue;
             }
             let words = words_of(given);
@@ -2645,6 +2668,105 @@ fn with_words(line: &str, words: &[&str]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The folder a shell `line` goes to and stays in, where it is spelled out from the root or the home: `cd
+/// ~/.config/solana`, `cd ~/x || exit 1`.
+fn folder_entered(line: &str) -> Option<String> {
+    let given = line.trim().strip_prefix("cd ")?;
+    let words = words_of(given);
+    let folder = given.get(words.first()?.clone())?.trim_matches(['"', '\'']);
+    let after = given.get(words.last()?.end..)?.trim_start();
+    let stays = words.len() == 1 && (after.is_empty() || after.starts_with([';', '|']));
+    let folder = match folder.strip_prefix("~/") {
+        Some(rest) => format!("$HOME/{rest}"),
+        None => folder.to_string(),
+    };
+    let spelled = spelled_out(&folder) && folder.starts_with(['/', '$']);
+    (stays && spelled).then(|| folder.trim_end_matches('/').to_string())
+}
+
+/// Shell `line` with each keypair file it names from the `folder` it runs in spelled from the root: `cat
+/// id.json` in `$HOME/.config/solana`.
+fn with_folder(line: &str, folder: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for (i, word) in line.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let bare = word.trim_matches(['"', '\'', ';', ')']);
+        let relative = !bare.starts_with(['/', '~', '$', '-', '.', '`', '(']);
+        match relative && spelled_out(bare) && names_keypair_file(bare) && !bare.contains('*') {
+            true => out.push_str(&word.replacen(bare, &format!("{folder}/{bare}"), 1)),
+            false => out.push_str(word),
+        }
+    }
+    out
+}
+
+/// Commands that say what a file is and show none of its text.
+const MEASURES: &[&str] = &[
+    "b2sum",
+    "cksum",
+    "md5",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "shasum",
+];
+/// Commands of git that take a file out of what it keeps, or say what it knows of it.
+const GIT_LEAVES: &[&str] = &["check-ignore", "ls-files", "reset", "restore", "status"];
+
+/// Shell `line` without the keypairs' paths it gives a command only to tell them, or to say what the file
+/// is: `jq --arg w "$WALLET" '.wallet = $w' c.json`, `shasum "$WALLET"`, `git reset -q x-keypair.json`.
+fn told_aside(line: &str) -> String {
+    let mut out = line.to_string();
+    let programs = ["jq", "git"].iter().chain(MEASURES);
+    for program in programs {
+        let mut from = 0;
+        while let Some(found) = out[from..].find(program) {
+            let at = from + found;
+            from = at + program.len();
+            if !starts_a_command(&out, at) || !out[from..].starts_with(char::is_whitespace) {
+                continue;
+            }
+            let given = out[from..].to_string();
+            let words = words_of(&given);
+            let word = |i: usize| words.get(i).map(|range| &given[range.clone()]);
+            let told: Vec<usize> = match *program {
+                "jq" => (0..words.len())
+                    .filter(|i| matches!(word(*i), Some("--arg" | "--argjson")))
+                    .map(|i| i + 2)
+                    .collect(),
+                "git" if !word(0).is_some_and(|verb| GIT_LEAVES.contains(&verb)) => continue,
+                _ => (0..words.len()).collect(),
+            };
+            for i in told.into_iter().rev() {
+                let Some(range) = words
+                    .get(i)
+                    .filter(|_| word(i).is_some_and(names_keypair_file))
+                else {
+                    continue;
+                };
+                out.replace_range(from + range.start..from + range.end, "x");
+            }
+        }
+    }
+    out
+}
+
+/// Whether a command may start at `at` of a shell `line`.
+fn starts_a_command(line: &str, at: usize) -> bool {
+    let before = line[..at].trim_end();
+    let word = before
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    let starts = before.is_empty()
+        || before.ends_with([';', '&', '|', '(', '{', '!', '`'])
+        || ["then", "do", "else", "if", "while", "until", "time"].contains(&word);
+    starts && (before.len() < at || !before.ends_with('{'))
 }
 
 /// The variable that a shell `line` sets to its default and does nothing else, as setting it alone
@@ -2779,8 +2901,12 @@ fn assignment_alone(line: &str) -> Option<(String, String)> {
     (alone && ends && parsed.output_files.is_empty()).then(|| (name.to_string(), value.to_string()))
 }
 
-/// Shell `line` with `$name` and `${name}` replaced by `value` outside single quotes.
+/// Shell `line` with `$name` and `${name}` replaced by `value` outside single quotes, and `${name%/*}` by its
+/// folder.
 fn with_value(line: &str, name: &str, value: &str) -> String {
+    let folder = value.rsplit_once('/').map(|(folder, _)| folder);
+    let filled = folder.map(|folder| line.replace(&format!("${{{name}%/*}}"), folder));
+    let line = filled.as_deref().unwrap_or(line);
     let braced = format!("${{{name}}}");
     let plain = format!("${name}");
     // A pattern stands for the files it matches, which quotes around it would keep it from.

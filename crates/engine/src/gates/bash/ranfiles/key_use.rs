@@ -945,6 +945,21 @@ pub(super) fn path_goes(
     }
 }
 
+/// Whether the value at `at` stands in the `env` that the call at `call` of `code` is given.
+pub(super) fn in_the_environment(code: &str, at: usize, call: usize) -> bool {
+    let mut start = at;
+    for bracket in calls::around(code, at) {
+        if bracket.start < call {
+            return false;
+        }
+        if given_as_env(code, bracket.start, start) {
+            return true;
+        }
+        start = bracket.start;
+    }
+    false
+}
+
 /// Whether the value at `at` stands in what the bracket at `open` is given as `env`: `env={**os.environ,
 /// 'ANCHOR_WALLET': p}`, `{ env: { ...process.env, ANCHOR_WALLET: p } }`, `env=env`.
 fn given_as_env(code: &str, open: usize, at: usize) -> bool {

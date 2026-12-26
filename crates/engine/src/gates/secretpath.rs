@@ -1501,6 +1501,17 @@ impl Made {
 }
 
 impl Made {
+    /// The links the line makes below `folder`, by the path after it, each with a place it leads to as
+    /// the line spells it.
+    pub(crate) fn below(&self, folder: &Path) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+        let links = self.links.made.iter().zip(&self.links.leads);
+        let below = links.filter_map(|(link, leads)| {
+            let rest = link.strip_prefix(folder).ok()?;
+            Some((rest.to_path_buf(), leads.first()?.clone()))
+        });
+        below.collect()
+    }
+
     /// Whether the line makes any link.
     pub(crate) fn any(&self) -> bool {
         self.links.makes

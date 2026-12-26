@@ -209,6 +209,8 @@ fn what_the_line_shows_xargs_is_refused_from_relaxed() {
         "echo build ~/Documents >> /tmp/l && sort -u /tmp/l | xargs rm -rf",
         "echo ~/Documents | tee l; cat l | xargs rm -rf",
         "(echo build; echo ~/Documents) > l; cat l | xargs rm -rf",
+        // A finder that prints all of a folder of the home into a deleter, as with -exec rm.
+        "find ~/Documents -type f | xargs rm",
         "ls -d ~/D* > l; cat l | xargs rm -rf",
         "find ~ -maxdepth 1 -name 'D*' > l; awk '{print $1}' l | xargs rm -rf",
     ];

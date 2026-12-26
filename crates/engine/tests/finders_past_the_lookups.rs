@@ -24,6 +24,10 @@ fn world(tag: &str) -> World {
     std::fs::create_dir_all(w.proj.join("small")).unwrap();
     std::fs::write(w.proj.join("big/a.txt"), "x\n").unwrap();
     std::fs::write(w.proj.join("small/a.txt"), "x\n").unwrap();
+    // A store that is a folder, with what a real one has beside its keys.
+    std::fs::create_dir_all(w.home.join(".config/gcloud/logs/empty")).unwrap();
+    std::fs::write(w.home.join(".config/gcloud/logs/a.log"), "x\n").unwrap();
+    std::fs::write(w.home.join(".config/gcloud/credentials.db"), "x\n").unwrap();
     w
 }
 

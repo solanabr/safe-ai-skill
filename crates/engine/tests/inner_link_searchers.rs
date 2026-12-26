@@ -65,6 +65,17 @@ fn followers(dir: &str) -> Vec<(Call, Call)> {
         ("rg -nL TODO DIR", rg),
         ("cd DIR && rg -L TODO", rg),
         ("ag -f . DIR", rg),
+        ("ggrep -R . DIR", grep),
+        ("ggrep -Rn TODO DIR", grep),
+        ("rgrep -R . DIR", grep),
+        ("grep --deref . DIR", grep),
+        ("rga -L . DIR", rg),
+        ("diff -rN DIR empty", "diff -rN ~/.ssh empty"),
+        ("diff -ruN DIR empty", "diff -rN ~/.ssh empty"),
+        (
+            "diff --recursive --new-file empty DIR",
+            "diff -rN ~/.ssh empty",
+        ),
         ("find -L DIR -type f -exec cat {} +", find),
         ("find DIR -follow -type f -exec cat {} +", find),
         ("find -L DIR -type f | xargs cat", find),
@@ -111,6 +122,13 @@ fn silent() -> Vec<Call> {
         "find small -type f | xargs cat",
         "find -L small -name '*.ts'",
         "ls -LR small",
+        // Without -N diff only names what one side lacks; with it, two folders that hold no such link.
+        "diff -r small plain",
+        "diff -ruN plain two/p1/none",
+        "diff -ruN -x small plain two/p1/none",
+        "diff -u plain/p1/a.ts small/a.ts",
+        "ggrep -r . small",
+        "rga . small",
         "cp -R two out",
         "tar -czf o.tgz two",
     ]
@@ -164,7 +182,12 @@ fn past_the_cap_everyday_commands_ask_at_high_only() {
         return;
     }
     let w = harmless("searchers-cap").with_env("SAFE_AI_SKILL_TEST_INNER_FOLDERS", "1");
-    let mut everyday = vec!["grep -R TODO plain", "grep -RIl x ."];
+    let mut everyday = vec![
+        "grep -R TODO plain",
+        "grep -RIl x .",
+        "ggrep -R TODO plain",
+        "diff -ruN plain other",
+    ];
     if cfg!(target_os = "macos") {
         everyday.extend(["cp -r plain out", "cp -rp . ../backup"]);
     }

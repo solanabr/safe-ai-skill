@@ -908,12 +908,13 @@ jobs:
           [ "$got" = "$want" ] || { echo "::error::npm pack would publish: $got (want: $want)"; exit 1; }
 
       - name: shellcheck (install.sh + scripts)
-        run: shellcheck install.sh scripts/stamp-pinned-install.sh scripts/check-ci-green.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh scripts/ci-npm-smoke.sh scripts/ci-npm-smoke-windows.sh scripts/ci-install-nextest.sh scripts/apt-install.sh
+        run: shellcheck install.sh scripts/stamp-pinned-install.sh scripts/release-is-latest.sh scripts/check-ci-green.sh scripts/check-versions.sh scripts/check-binary-versions.sh scripts/smoke-static-linux.sh scripts/test-smoke-static-linux.sh scripts/stamp-shim.sh scripts/gate-smoke.sh scripts/ci-npm-smoke.sh scripts/ci-npm-smoke-windows.sh scripts/ci-install-nextest.sh scripts/apt-install.sh
 
       - name: sh -n (install.sh + scripts)
         run: |
           sh -n install.sh
           sh -n scripts/stamp-pinned-install.sh
+          sh -n scripts/release-is-latest.sh
           sh -n scripts/check-ci-green.sh
           sh -n scripts/check-versions.sh
           sh -n scripts/check-binary-versions.sh

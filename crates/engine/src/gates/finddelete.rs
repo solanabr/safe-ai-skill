@@ -543,6 +543,8 @@ fn line_reach(
         .collect();
     let mut found = None;
     let names = LineNames::of(&parsed);
+    let made = cwd.filter(|_| targets::may_make_links(&parsed));
+    let made = made.map(|cwd| secretpath::Made::of(&parsed, cwd));
     let outside = |dir: Option<&Path>| {
         let inside = |dir: &Path| {
             [Some(from), project.as_deref()]
@@ -587,6 +589,7 @@ fn line_reach(
             };
             let line = Line {
                 names: &names,
+                made: made.as_ref(),
                 folder,
             };
             found = scopes
@@ -600,6 +603,8 @@ fn line_reach(
 /// What the line says of the names its finder starts from, beside its scope.
 struct Line<'a> {
     names: &'a LineNames,
+    /// The links it makes, for a start or a folder below one that goes through them.
+    made: Option<&'a secretpath::Made>,
     /// Where the finder runs.
     folder: Folder,
 }
@@ -609,6 +614,7 @@ impl<'a> Line<'a> {
     fn alone(names: &'a LineNames) -> Line<'a> {
         Line {
             names,
+            made: None,
             folder: Folder::Placed,
         }
     }
@@ -711,13 +717,14 @@ fn reach(
         reading,
         values: finder.values(scope),
         dir: scope.dir.clone(),
+        made: line.made,
     };
     for word in finder.start_words() {
         let reached = |target: usize| Reach {
             start: word.text.clone(),
             target,
         };
-        let places = finder.places(&word, scope);
+        let places = finder.places(&word, scope, line.made);
         // What is spelled of a start that names nothing by itself, after the part that does not.
         let unseen = !reading.unset_anywhere && places.iter().any(|place| place.loose);
         let tail = match unseen.then(|| line.start(&finder, &word, scope, reading)) {
@@ -980,7 +987,12 @@ impl Finder {
     /// Where it starts from `word` in `scope`: each place it names, as printed and on disk. A start
     /// the hook cannot place may be anywhere ([`Place::anywhere`]); a pattern starts from each
     /// place it matches, printed in a way the hook does not follow.
-    fn places(&self, word: &Word, scope: &targets::Scope) -> Vec<Place> {
+    fn places(
+        &self,
+        word: &Word,
+        scope: &targets::Scope,
+        made: Option<&secretpath::Made>,
+    ) -> Vec<Place> {
         let texts = scope.texts(word);
         let mut lost = texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty());
         let dir = match &self.base {
@@ -990,6 +1002,29 @@ impl Finder {
         };
         let mut out = Vec::new();
         for text in &texts {
+            // Where a link the line makes leads, as it spells it (`ln -s ~/.claude nl; find -L nl …`). A
+            // finder that enters a start that is a link goes on after it, as with a slash.
+            let slash = match self.enters(&text.text) && !text.text.ends_with('/') {
+                true => "/",
+                false => "",
+            };
+            let through = targets::Text {
+                text: format!("{}{slash}", text.text),
+                ..text.clone()
+            };
+            let led = made.and_then(|made| made.led(&through, dir.as_deref()));
+            for to in led.unwrap_or_default() {
+                let found = resolve(Path::new(&to.text), true);
+                out.extend(found.map(|(real, kind)| Place {
+                    shown: Some(text.text.trim_end_matches('/').to_string()),
+                    spelled: targets::absolute(&text.text, dir.as_deref()),
+                    real,
+                    name: Some(start_name(&text.text)),
+                    kind,
+                    trail: PathBuf::new(),
+                    loose: false,
+                }));
+            }
             let spelled: Vec<(String, bool)> = match text.pattern {
                 false => vec![(text.text.clone(), true)],
                 true => {
@@ -1096,6 +1131,27 @@ struct Place {
 }
 
 impl Place {
+    /// The links the line makes below it, each a place of its own where it leads.
+    fn made_links(&self, made: &secretpath::Made) -> Vec<Place> {
+        let folders = self.spelled.iter().chain([&self.real]);
+        let mut below: Vec<(PathBuf, PathBuf)> = folders.flat_map(|f| made.below(f)).collect();
+        below.dedup();
+        let place = |(rest, to): (PathBuf, PathBuf)| {
+            let (real, kind) = resolve(&to, true)?;
+            let shown = self.shown.as_ref();
+            Some(Place {
+                shown: shown.map(|shown| format!("{shown}/{}", rest.display())),
+                spelled: self.spelled.as_ref().map(|spelled| spelled.join(&rest)),
+                real,
+                name: Some(rest.file_name()?.to_string_lossy().into_owned()),
+                kind,
+                trail: self.trail.join(&rest),
+                loose: false,
+            })
+        };
+        below.into_iter().filter_map(place).collect()
+    }
+
     /// A start the hook cannot place: anywhere, printed in any way.
     fn anywhere() -> Place {
         Place {
@@ -1331,6 +1387,8 @@ struct Ask<'a> {
     values: Vec<Option<Vec<String>>>,
     /// Where the finder runs, when known: what a relative `-samefile` names.
     dir: Option<PathBuf>,
+    /// The links the line makes.
+    made: Option<&'a secretpath::Made>,
 }
 
 impl Ask<'_> {
@@ -1349,6 +1407,11 @@ impl Ask<'_> {
         let first = worst.next()?;
         if place.loose {
             return Some(first);
+        }
+        let made = self.made.map(|made| place.made_links(made));
+        let mut made = made.unwrap_or_default().into_iter();
+        if let Some(target) = made.find_map(|link| self.reaches_from(&link)) {
+            return Some(target);
         }
         match inner_links(place) {
             Some(links) => links.iter().find_map(|link| self.reaches_from(link)),

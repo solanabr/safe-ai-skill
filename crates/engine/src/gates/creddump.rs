@@ -8945,13 +8945,23 @@ fn tree_hit(
     cwds: &[PathBuf],
     dots: bool,
 ) -> Option<(String, Matched)> {
+    // GNU's grep as Homebrew names it, and ripgrep-all, which hands rg its options.
+    let by_default = program == "rgrep";
+    let program = match program {
+        "ggrep" | "rgrep" => "grep",
+        "gegrep" => "egrep",
+        "gfgrep" => "fgrep",
+        "rga" => "rg",
+        program => program,
+    };
     let grep_family = matches!(program, "grep" | "egrep" | "fgrep" | "zgrep");
     let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
-    let recursive = RECURSIVE_SEARCHERS.contains(&program)
+    let recursive = by_default
+        || RECURSIVE_SEARCHERS.contains(&program)
         || (grep_family
             && words.iter().any(|w| {
                 *w == "--recursive"
-                    || *w == "--dereference-recursive"
+                    || w.starts_with("--deref")
                     || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains(['r', 'R']))
                     || *w == "-d=recurse"
             }));
@@ -8982,7 +8992,8 @@ fn tree_hit(
     let archive =
         TREE_READERS.contains(&program) && (!tar || empties || tar_does(&words) == Tar::Packs);
     // A `find` that runs programs is the find reader's ([`find_reads_stores`]).
-    if !(recursive || archive) {
+    let compares = DIFFS.contains(&program) && prints_new_files(&words);
+    if !(recursive || archive || compares) {
         return None;
     }
     let mut operands: Vec<&Word> = Vec::new();
@@ -9000,6 +9011,7 @@ fn tree_hit(
             let names_target = program == "cp" && (short || w == "--target-directory");
             target |= names_target || (program == "cp" && w.starts_with("--target-directory="));
             skip_next = (recursive || grep_family) && VALUE_FLAGS.contains(&w)
+                || compares && DIFF_VALUES.contains(&w)
                 || names_target
                 || program == "rsync" && RSYNC_VALUES.contains(&w);
             continue;
@@ -9038,7 +9050,7 @@ fn tree_hit(
     let keeps_links = archive && keeps_given_links(program, &words);
     let inner = match archive {
         true => follows_inner_links(program, &words),
-        false => searcher_follows(program, &words),
+        false => searcher_follows(program, &words) || compares,
     };
     // Past the walk's cap an everyday command asks at High only.
     let asks = || match everyday_follower(program, &words) {
@@ -9232,6 +9244,37 @@ fn follows_inner_links(program: &str, words: &[&str]) -> bool {
     }
 }
 
+/// Programs that compare two folders, through the links inside them.
+const DIFFS: &[&str] = &["diff", "gdiff", "colordiff"];
+
+/// Their options whose value is the next word.
+const DIFF_VALUES: &[&str] = &[
+    "-x",
+    "--exclude",
+    "-X",
+    "--exclude-from",
+    "-I",
+    "-F",
+    "-L",
+    "--label",
+    "-U",
+    "-C",
+    "-W",
+];
+
+/// Whether a `diff` with `words` after it prints all of a file that only one of its folders has
+/// (`-rN`, `-ruN`): without -N it names such a file, and prints of one that both have what differs.
+fn prints_new_files(words: &[&str]) -> bool {
+    let letter = |letter: char| {
+        let has = |w: &&str| option_letters(w, "CDFILSUWXx").contains(letter);
+        words.iter().any(has)
+    };
+    let long = |names: &[&str]| words.iter().any(|w| names.contains(w));
+    (letter('r') || long(&["--recursive"]))
+        && (letter('N') || letter('P') || long(&["--new-file", "--unidirectional-new-file"]))
+        && !long(&["--no-dereference"])
+}
+
 /// Whether the searcher `program`, with `words` after it, goes through the links inside a folder it
 /// searches: rg with -L or --follow, ag with -f or --follow, ack with --follow; GNU's grep and ugrep
 /// with -R or --dereference-recursive, and so Claude Code's own `grep`, which is ugrep; the Mac's
@@ -9247,7 +9290,8 @@ fn searcher_follows(program: &str, words: &[&str]) -> bool {
     let mut follows = false;
     for word in words.iter().take_while(|w| **w != "--") {
         match *word {
-            "--follow" | "--dereference-recursive" => follows = true,
+            "--follow" => follows = true,
+            word if word.starts_with("--deref") => follows = true,
             "--no-follow" => follows = false,
             _ => follows |= option_letters(word, valued).contains(|c| follow.contains(c)),
         }
@@ -9282,7 +9326,7 @@ fn everyday_follower(program: &str, words: &[&str]) -> bool {
             !words.iter().any(|w| w.starts_with("--deref") || mac(w))
         }
         "cp" => !words.iter().any(asked),
-        _ => false,
+        program => DIFFS.contains(&program),
     }
 }
 

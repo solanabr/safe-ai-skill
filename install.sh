@@ -638,6 +638,8 @@ own_catalog() {
         | "git@github.com:${REPO}" | "ssh://git@github.com/${REPO}.git") catalog_ours=1 ;;
     esac
     if [ "${repo}" = "${REPO}" ]; then catalog_ours=1; fi
+    # The default branch by its name: the releases are on it.
+    if [ -n "${catalog_ours}" ] && [ "${catalog_ref}" = main ]; then catalog_ref=""; fi
     return 0
   done
 }
@@ -645,6 +647,17 @@ own_catalog() {
 # The ref a catalog is at, as said to the user.
 shown_ref() {
   if [ -n "$1" ]; then printf 'at %s' "$1"; else printf 'at its default branch'; fi
+}
+
+# off_releases: what keeps the plugin from following the releases, said before the steps that change it: a
+# catalog at a tag stays there, one at another branch or a commit has what is there.
+off_releases() {
+  case "${catalog_ref}" in
+    v[0-9]*.[0-9]*.[0-9]*)
+      err "Its catalog is pinned at ${catalog_ref}, so it does not follow updates. To have it follow them, run:" ;;
+    *)
+      err "Its catalog is at ${catalog_ref}, not at the branch the releases are on. To move it there, run:" ;;
+  esac
 }
 
 # repoint_steps <install|update>: the commands that move the safe-ai-skill catalog to the ref this
@@ -670,7 +683,7 @@ if [ -n "${own_user}" ]; then
     if [ -n "${want_ref}" ]; then
       err "Its catalog is $(shown_ref "${catalog_ref}"). To move it to ${VERSION}, run:"
     else
-      err "Its catalog is pinned at ${catalog_ref}, so it does not follow updates. To have it follow them, run:"
+      off_releases
     fi
     repoint_steps update
   elif [ -n "${own_version}" ] && [ "${own_version}" != "${VERSION}" ]; then
@@ -759,9 +772,9 @@ if [ -n "${want_ref}" ] && [ "${installed}" != "${VERSION}" ]; then
 fi
 err "installed the Claude Code plugin ${PLUGIN_ID}${installed:+ ${installed}}: the hooks run from your next Claude Code session."
 if [ -z "${want_ref}" ] && [ -n "${catalog_ref}" ]; then
-  err "Its catalog is pinned at ${catalog_ref}, so it does not follow updates. To have it follow them, run:"
+  off_releases
   repoint_steps update
 elif [ -z "${want_ref}" ] && [ -n "${installed}" ] && [ "${installed}" != "${VERSION}" ]; then
-  err "note: the CLI is ${VERSION}; the plugin follows its catalog's releases. To have both at one release, run this installer with --version."
+  err "note: the CLI is ${VERSION}; the plugin goes to its catalog's newest release when you update it. To have both at one release, run this installer with --version."
 fi
 exit "${install_status}"

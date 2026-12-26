@@ -6,9 +6,9 @@ use super::checks::{
 use super::discovery::Kind;
 use super::key_use::{
     assigned_to, assigned_whole, calls_to, check_at, destructured_keypair, first_word, given_by,
-    gives_the_path, held_keypair, last_name, loads_a_keypair, path_goes, returned_by,
-    returned_from, secret_taken, solana_cli, starts_a_solana_cli, Own, PathGoes, PASSES, SENDS,
-    SIGNS_WITH,
+    gives_the_path, held_keypair, in_the_environment, last_name, loads_a_keypair, path_goes,
+    returned_by, returned_from, secret_taken, solana_cli, starts_a_solana_cli, Own, PathGoes,
+    PASSES, SENDS, SIGNS_WITH,
 };
 #[cfg(doc)]
 use super::keys_sent;
@@ -491,12 +491,13 @@ pub(super) fn keypair_sent<'a>(
         && !only_checked(read, path, kind)
 }
 
-/// Whether a line of code of `kind` that names `path` also sends ([`SENDS`]): `requests.post(u,
-/// data=open(p).read())`, whatever else the code does with the file. Not a line that names no
-/// upload ([`names_a_network_program`]) and gives `path`, each time it names it, to a program it
-/// starts that is a Solana CLI (`subprocess.run(['solana', 'balance', '--keypair', p])`), as a
-/// path ([`gives_the_path`]): one signs with it there, as when a variable holds it
-/// ([`key_sent`]).
+/// Whether a line of code of `kind` that names `path` also sends ([`SENDS`]):
+/// `requests.post(u, data=open(p).read())`, whatever else the code does with the file. Not a line that
+/// names no upload ([`names_a_network_program`]) and gives `path`, each time it names it, to a program
+/// it starts that is a Solana CLI (`subprocess.run(['solana', 'balance', '--keypair', p])`), as a path
+/// ([`gives_the_path`]): one signs with it there, as when a variable holds it ([`key_sent`]). Nor one
+/// that starts a program with the path in its environment alone, where that line typed is not refused
+/// (`subprocess.run(['npm', 'test'], env={…, 'ANCHOR_WALLET': p})`).
 pub(super) fn sent_directly(text: &str, path: &str, kind: Kind, cli: &CliLines) -> bool {
     let mut starts = None;
     let mut at = 0;
@@ -541,8 +542,9 @@ pub(super) fn sent_directly(text: &str, path: &str, kind: Kind, cli: &CliLines) 
                 let rebuilt = gives_the_path(text, at, end, call.start)
                     .then(|| rebuilt_line(text, call, at, end, path))
                     .flatten();
+                let told = in_the_environment(text, at, call.start);
                 starts.runs(text, call, kind)
-                    && kept(rebuilt, starts_a_solana_cli(text, call, path))
+                    && kept(rebuilt, told || starts_a_solana_cli(text, call, path))
             })
         });
         if !solana_cli || names_a_network_program(&line.replace(path, "")) {

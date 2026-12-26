@@ -12196,6 +12196,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn protected_state_through_a_link_without_dotdot_is_denied() {
+        // Not the config folder of the session this test runs in.
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
         let world = LinkWorld::new("tamper-nodots");
         let protected = world.protected();
         let (t, d) = (world.temp.display(), world.data.display());
