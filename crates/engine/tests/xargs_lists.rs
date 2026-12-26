@@ -246,3 +246,129 @@ fn what_the_line_shows_xargs_is_refused_from_relaxed() {
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+/// Deletes and moves in a loop over a list that the line shows, each refused as with an `xargs`.
+const LOOPS: &[&str] = &[
+    // A finder that finds a folder of the home by name, or takes all of one.
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do rm -rf "$f"; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read f; do rm -rf $f; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' -print0 | while IFS= read -r -d '' f; do rm -rf "$f"; done"#,
+    r#"find ~ -maxdepth 1 -type d | while read -r f; do rm -rf "$f"; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | sort | head -3 | while read -r f; do rm -rf -- "${f}"; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do [ -d "$f" ] && rm -rf "$f"; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do rm -rf "$f"/*; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do f="${f%/}"; rm -rf "$f"; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do mv "$f" /tmp/x; done"#,
+    r#"while read -r f; do rm -rf "$f"; done < <(find ~ -maxdepth 1 -name 'D*')"#,
+    r#"while read -r -u3 f; do rm -rf "$f"; done 3< <(find ~ -maxdepth 1 -name 'D*')"#,
+    r#"for f in $(find ~ -maxdepth 1 -name 'D*'); do rm -rf "$f"; done"#,
+    r#"for f in $(find ~ -maxdepth 1 -name 'D*' | sort); do rm -rf "$f"; done"#,
+    r#"for f in `find ~ -maxdepth 1 -name 'D*'`; do rm -rf "$f"; done"#,
+    r#"fd -d1 '^Doc' ~ | while read -r f; do rm -rf "$f"; done"#,
+    r#"find ~/Documents -type f | while read -r f; do rm "$f"; done"#,
+    r#"find ~/Documents -type f | while read -r f; do echo "$f"; rm -f "$f"; done"#,
+    r#"cd ~ && find . -maxdepth 1 -name 'D*' | while read -r f; do rm -rf "$f"; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do bash -c "rm -rf '$f'"; done"#,
+    r#"d() { while read -r f; do rm -rf "$f"; done; }; find ~ -maxdepth 1 -name 'D*' | d"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do rm -rf "${f%/*}"; done"#,
+    r#"find ~/Documents -type f | while read -r f; do rm -rf "$(dirname "$f")"; done"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do case $f in *s) rm -rf "$f";; esac; done"#,
+    // What the line spells, or an `ls` lists.
+    r#"echo ~/Documents | while read -r f; do rm -rf "$f"; done"#,
+    r#"printf '%s\n' build ~/Documents | while read -r f; do rm -rf "$f"; done"#,
+    r#"(echo build; echo ~/Documents) | while read -r f; do rm -rf "$f"; done"#,
+    r#"echo "$HOME" | while read -r d; do rm -rf "$d/Documents"; done"#,
+    r#"while read -r f; do rm -rf "$f"; done <<< ~/Documents"#,
+    r#"while read -r f; do rm -rf "$f"; done <<< "$HOME/Documents""#,
+    "while read -r f; do rm -rf \"$f\"; done <<EOF\nbuild\n$HOME/Documents\nEOF",
+    "cat <<EOF | while read -r f; do rm -rf \"$f\"; done\nbuild\n$HOME/Documents\nEOF",
+    r#"ls -d ~/D* | while read -r f; do rm -rf "$f"; done"#,
+    r#"ls -d ~/D* | head -2 | while read -r f; do rm -rf "$f"; done"#,
+    r#"while read -r f; do rm -rf "$f"; done < <(ls -d ~/D*)"#,
+    r#"while read -r f; do rm -rf "$f"; done <<< "$(ls -d ~/D*)""#,
+    r#"for f in $(ls -d ~/D*); do rm -rf "$f"; done"#,
+    r#"for f in build $(ls -d ~/D*); do rm -rf "$f"; done"#,
+    // A file the line writes itself.
+    r#"echo ~/Documents > l; while read -r f; do rm -rf "$f"; done < l"#,
+    r#"echo ~/Documents > l; cat l | while read -r f; do rm -rf "$f"; done"#,
+    r#"echo ~/Documents > l; for f in $(cat l); do rm -rf "$f"; done"#,
+    r#"ls -d ~/D* > l; while read -r f; do rm -rf "$f"; done < l"#,
+    r#"find ~ -maxdepth 1 -name 'D*' > l; while read -r f; do rm -rf "$f"; done < l"#,
+    // A finder that moves such a folder itself.
+    r#"find ~ -maxdepth 1 -name Documents -exec mv {} /tmp/x \;"#,
+    r#"find ~ -maxdepth 1 -name 'D*' | xargs -I{} mv {} /tmp/x"#,
+];
+
+#[test]
+fn a_loop_over_a_list_the_line_shows_is_judged_as_an_xargs() {
+    let w = world("loop-lists");
+    let mut wrong = Vec::new();
+    for setting in DECIDING {
+        for line in LOOPS {
+            let (got, why) = w.decide(setting, &Call::bash(*line));
+            println!("{:<18} {got:<5} {line} | {why:.110}", shown(setting));
+            if got.is_empty() {
+                wrong.push(format!("{}: `{line}` is silent", shown(setting)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Loops over names that no folder of the home has, over the project's own files and over lists the line
+/// does not show, and loops that delete something else than what they go over: silent at every setting.
+#[test]
+fn everyday_loops_over_a_list_are_silent() {
+    let w = world("loop-everyday");
+    let lines = [
+        r#"find . -name '*.log' | while read -r f; do rm "$f"; done"#,
+        r#"find . -name '*.log' | while read -r f; do rm -rf "$f"; done"#,
+        r#"find build -type f | while read -r f; do rm "$f"; done"#,
+        r#"find . -type f | while read -r f; do grep -q TODO "$f" && rm "$f"; done"#,
+        r#"find . -type f | while read -r f; do case "$f" in *.bak) rm "$f";; esac; done"#,
+        r#"find . -type f | while read -r f; do [[ "$f" == *.orig ]] && rm "$f"; done"#,
+        r#"find . -type f | while read -r f; do if [ ! -s "$f" ]; then rm "$f"; fi; done"#,
+        r#"find . -name package.json | while read -r f; do rm -rf "$(dirname "$f")/node_modules"; done"#,
+        r#"find . -name package.json | while read -r f; do rm -rf "${f%/*}/dist"; done"#,
+        r#"find . -type f -name '* *' | while read -r f; do mv "$f" "${f// /_}"; done"#,
+        r#"find . -type f | while read -r f; do mv "$f" "$(echo "$f" | tr A-Z a-z)"; done"#,
+        r#"find ~ -name '*.log' | while read -r f; do rm -f "$f"; done"#,
+        r#"find ~ -name node_modules -type d -prune | while read -r d; do rm -rf "$d"; done"#,
+        r#"find ~ -maxdepth 1 -type d | while read -r d; do rm -rf "$d/node_modules"; done"#,
+        r#"find ~ -maxdepth 1 -type d | while read -r d; do ls "$d"; done"#,
+        r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do ls "$f"; done"#,
+        r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do echo "$f"; rm -f x.log; done"#,
+        r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do f="build/x"; rm -rf "$f"; done"#,
+        r#"find ~ -maxdepth 1 -name 'D*' | while read -r f; do echo "$f"; done; f=build; rm -rf "$f""#,
+        r#"find ~/Downloads -name '*.zip' | while read -r f; do rm "$f"; done"#,
+        r#"for d in $(find . -name dist -type d); do rm -rf "$d"; done"#,
+        r#"for f in $(ls build); do rm -rf "build/$f"; done"#,
+        r#"ls -d build/* | while read -r f; do rm -rf "$f"; done"#,
+        r#"ls | grep tmp | while read -r f; do rm -rf "$f"; done"#,
+        r#"ls -t ~/Downloads | tail -n +5 | while read -r f; do rm -rf ~/Downloads/"$f"; done"#,
+        r#"echo build dist | while read -r a b; do rm -rf "$a" "$b"; done"#,
+        r#"printf '%s\n' build dist | while read -r d; do rm -rf "$d"; done"#,
+        r#"while read -r f; do rm -rf "$f"; done < list"#,
+        r#"cat list | while read -r f; do rm -rf "$f"; done"#,
+        r#"cat list | while read -r f; do rm -rf "build/$f"; done"#,
+        r#"for f in $(cat list); do rm -rf "$f"; done"#,
+        r#"git ls-files -o --exclude-standard | while read -r f; do rm "$f"; done"#,
+        r#"git branch --merged | while read -r b; do git log -1 "$b"; done"#,
+        r#"echo build > l; while read -r f; do rm -rf "$f"; done < l"#,
+        r#"echo ~/Documents > l; while read -r f; do rm -rf "$f"; done < list"#,
+        "while read -r f; do rm -rf \"$f\"; done <<EOF\nbuild\ndist\nEOF",
+        r#"find . -name '*.orig' -exec mv {} old/ \;"#,
+        r#"find ~ -maxdepth 1 -name '*.zip' -exec mv {} ~/Downloads \;"#,
+    ];
+    let mut wrong = Vec::new();
+    for setting in settings() {
+        for line in lines {
+            let (got, why) = w.decide(setting, &Call::bash(line));
+            println!("{:<18} {got:<5} {line} | {why:.110}", shown(setting));
+            if !got.is_empty() {
+                wrong.push(format!("{}: `{line}` is `{got}`: {why}", shown(setting)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

@@ -191,6 +191,16 @@ impl SimpleCommand {
             .unwrap_or_default()
     }
 
+    /// The words it prints that the line spells, for an `echo` or a `printf` ([`xargs::emitted`]).
+    pub(crate) fn printed_words(&self) -> Vec<Word> {
+        xargs::emitted(&self.words)
+    }
+
+    /// It as a line spells it, for a substitution of what it prints ([`xargs::spelled`]).
+    pub(crate) fn spelled(&self) -> Option<String> {
+        xargs::spelled(&self.words)
+    }
+
     /// Whether the program is `solana`, `spl-token` or `anchor`.
     pub fn is_family(&self) -> bool {
         FAMILY.contains(&self.program().as_str())
@@ -481,6 +491,12 @@ impl Parsed {
     pub fn is_claimed(&self, file: &str) -> bool {
         let mut all = self.streams.iter().flat_map(|s| &s.redirections);
         all.any(|r| r.target.as_ref().is_some_and(|w| w.text == file))
+    }
+
+    /// What the line wrote to the files that `source` names (`cat l`), as far as it spells it
+    /// ([`xargs::read_back`]).
+    pub(crate) fn written_back(&self, source: &str) -> Vec<Word> {
+        xargs::read_back(&self.listed, source, &mut Vec::new())
     }
 
     /// Whether `commands[index]` runs in a virtual machine that shares this machine's home folder
@@ -927,8 +943,10 @@ struct Pending {
     output_runs: bool,
     /// The command substitutions among its words, each with its output ([`Lexer::subs`]).
     subs: Vec<(String, Output)>,
-    /// The process substitution it reads its input from (`cmd < <(…)`).
+    /// The process substitution it reads its input from (`cmd < <(…)`), and the descriptor it is on
+    /// where the line names one (`3< <(…)`).
     input: Option<Word>,
+    input_fd: Option<String>,
     /// Its redirections, in source order.
     redirections: Vec<Redirection>,
     /// A descriptor glued to the redirection being lexed (`2` in `2>f`).

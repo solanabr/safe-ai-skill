@@ -250,6 +250,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         output_runs: _,
         subs,
         input,
+        input_fd: _,
         redirections,
         glued_fd: _,
         both: _,

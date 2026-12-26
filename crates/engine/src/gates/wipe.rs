@@ -63,6 +63,7 @@ use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
 use crate::gates::codeuse;
 use crate::gates::finddelete::{self, Finder, FDS, FINDS};
 use crate::gates::keyfiles::clean::BUILD_DIRS;
+use crate::gates::readfrom::loops::{self, Turn};
 use crate::gates::secretpath::Made;
 use crate::gates::targets::{self, Scope, Text};
 use crate::headless::{self, Unattended};
@@ -544,6 +545,7 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
         places.lists = parsed.lists.clone();
     }
     places.made = targets::may_make_links(&parsed).then(|| Made::of(&parsed, &session.cwd));
+    let looped = loops::loops(&parsed);
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
     let mut reads = Reads::default();
@@ -560,10 +562,6 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
         if let Some(on) = crate::gates::tamper::folders::dotglob_change(cmd) {
             places.dots.set(on);
         }
-        if let Some((how, sources)) = mover(cmd) {
-            let hit = moved(&sources, scope, &places, &mut reads);
-            found.extend(hit.map(|hit| (hit, how)));
-        }
         let discards = |hit: &Hit| hit.is_discard() || hit.kind == Kind::GitFiles;
         let committed = kept.all && tier < Tier::Medium;
         let lost = |(hit, _): &(Hit, How)| !(discards(hit) && committed);
@@ -572,22 +570,61 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
         if let Some((fed, some)) = at.and_then(|at| finddelete::fed_deleter(&parsed, at)) {
             found.extend(find(&fed, scope, &places, some).filter(lost));
         }
-        let Some((how, args)) = deleter(cmd) else {
+        found.extend(taken_away(cmd, scope, &places, &mut reads));
+        found.extend(deleted(cmd, scope, &places, &mut reads).filter(lost));
+        // On each name of the loop it is in, where the line shows them; also in a script it runs there
+        // (`bash -c "rm -rf '$f'"`).
+        let Some(at) = at.filter(|_| !looped.is_empty()) else {
             return;
         };
-        let operands = || rm_operands(args).1;
-        let hit = match how {
-            How::Rm => rm(args, scope, &places)
-                .or_else(|| keypair(&operands(), scope, &places, &mut reads))
-                .map(|hit| (hit, how)),
-            How::Unlink => keypair(&operands(), scope, &places, &mut reads).map(|hit| (hit, how)),
-            How::Find => find(cmd, scope, &places, false),
-            How::Rsync => rsync(args, scope, &places).map(|hit| (hit, how)),
-            How::Move | How::Remove => None,
-        };
-        found.extend(hit.filter(lost));
+        let script = dynamic_script(cmd).map(|script| shell::parse(&script).commands);
+        let commands = script.iter().flatten().chain([cmd]);
+        let takes = |cmd: &&SimpleCommand| deleter(cmd).is_some() || mover(cmd).is_some();
+        let turns = commands.filter(takes);
+        for turn in turns.flat_map(|cmd| loops::turns(&looped, &parsed, at, cmd)) {
+            match turn {
+                Turn::Command(cmd) => {
+                    found.extend(taken_away(&cmd, scope, &places, &mut reads));
+                    found.extend(deleted(&cmd, scope, &places, &mut reads).filter(lost));
+                }
+                Turn::Finder(finder, some) => {
+                    found.extend(find(&finder, scope, &places, some).filter(lost));
+                }
+            }
+        }
     });
     (found, reads.unread)
+}
+
+/// The worst hit of what `cmd` moves away ([`mover`]).
+fn taken_away(
+    cmd: &SimpleCommand,
+    scope: &Scope,
+    places: &Places,
+    reads: &mut Reads,
+) -> Option<(Hit, How)> {
+    let (how, sources) = mover(cmd)?;
+    moved(&sources, scope, places, reads).map(|hit| (hit, how))
+}
+
+/// The worst hit of what `cmd` deletes ([`deleter`]).
+fn deleted(
+    cmd: &SimpleCommand,
+    scope: &Scope,
+    places: &Places,
+    reads: &mut Reads,
+) -> Option<(Hit, How)> {
+    let (how, args) = deleter(cmd)?;
+    let operands = || rm_operands(args).1;
+    match how {
+        How::Rm => rm(args, scope, places)
+            .or_else(|| keypair(&operands(), scope, places, reads))
+            .map(|hit| (hit, how)),
+        How::Unlink => keypair(&operands(), scope, places, reads).map(|hit| (hit, how)),
+        How::Find => find(cmd, scope, places, false),
+        How::Rsync => rsync(args, scope, places).map(|hit| (hit, how)),
+        How::Move | How::Remove => None,
+    }
 }
 
 /// What the line has put into git by then.
@@ -997,9 +1034,9 @@ impl Places {
     }
 
     /// The hit of the finder `cmd` that hands a folder of the home it finds by name to a program that
-    /// takes a folder with all in it, one whose own delete is refused: `find ~ -maxdepth 1 -name 'D*'
-    /// -exec rm -rf {} +` finds ~/Documents.
-    fn found_in_a_home(&self, cmd: &SimpleCommand, scope: &Scope) -> Option<Hit> {
+    /// takes a folder with all in it, one whose own delete, or with [`Act::Move`] move, is refused: `find ~
+    /// -maxdepth 1 -name 'D*' -exec rm -rf {} +` finds ~/Documents.
+    fn found_in_a_home(&self, cmd: &SimpleCommand, scope: &Scope, act: Act) -> Option<Hit> {
         let folders = self.homes.iter().filter_map(|home| {
             let entries = crate::localfs::read_dir(home).ok()?.flatten();
             let entries = entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
@@ -1013,7 +1050,7 @@ impl Places {
                 quoted: true,
                 ..Word::default()
             };
-            if let Some(hit) = self.target(&folder, scope, Act::Delete) {
+            if let Some(hit) = self.target(&folder, scope, act) {
                 return Some(hit);
             }
         }
@@ -3133,8 +3170,7 @@ fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places, some: bool) -> Opti
                     .flatten()
             };
             let by_home = || {
-                let hit = (act == Act::Delete).then(|| places.found_in_a_home(cmd, scope));
-                let hit = hit.flatten();
+                let hit = places.found_in_a_home(cmd, scope, act);
                 hit.filter(|hit| !(by_age && hit.kind.is_one_folder()))
             };
             by_name

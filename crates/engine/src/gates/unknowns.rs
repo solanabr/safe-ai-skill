@@ -7,6 +7,7 @@
 use std::rc::Rc;
 
 use crate::context::shell::{Parsed, SimpleCommand, Step, Word};
+use crate::gates::printed::{self, Asked, Printed};
 use crate::gates::readfrom::{self, Taken};
 use crate::gates::{secretpath, targets};
 
@@ -32,10 +33,42 @@ const FILLED_BY_SHELL: &[&str] = &[
     "_",
 ];
 
-/// The variables a line sets, each with whether its value names nothing guarded by itself.
+/// What a value says of the place a path with it leads to.
+#[derive(Debug, Clone, PartialEq)]
+enum Says {
+    /// It names nothing guarded by itself.
+    Nothing,
+    /// A command prints it: one name below a folder that is spelled out, by what these files hold
+    /// ([`crate::gates::printed`]), and anything elsewhere.
+    Name(Vec<Printed>),
+    Anything,
+}
+
+impl Says {
+    fn nothing(quiet: bool) -> Says {
+        match quiet {
+            true => Says::Nothing,
+            false => Says::Anything,
+        }
+    }
+
+    /// What a text of this and `other` says, or a variable that may hold either.
+    fn and(self, other: Says) -> Says {
+        match (self, other) {
+            (Says::Anything, _) | (_, Says::Anything) => Says::Anything,
+            (Says::Nothing, says) | (says, Says::Nothing) => says,
+            (Says::Name(mut files), Says::Name(more)) => {
+                files.extend(more);
+                Says::Name(files)
+            }
+        }
+    }
+}
+
+/// The variables a line sets, each with what its value says.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LineNames {
-    names: Vec<(String, bool)>,
+    names: Vec<(String, Says)>,
     /// The line may set names it does not show (`source vars.sh`).
     unseen: bool,
     /// It may give positional parameters a value: it defines a function, or runs `set`.
@@ -46,6 +79,8 @@ pub(crate) struct LineNames {
     taken: Option<Rc<Vec<(usize, Taken)>>>,
     /// The variables that something else than those gives a value.
     given: Vec<String>,
+    /// The line, for what its commands print. `None` where that may be anything.
+    asked: Option<Rc<Asked>>,
 }
 
 /// Whether `text` is one expansion of the arguments: `$1`, `$@`, `${@:2}`.
@@ -71,12 +106,15 @@ impl LineNames {
         retooled: None,
         taken: None,
         given: Vec::new(),
+        asked: None,
     };
 
     pub(crate) fn of(parsed: &Parsed) -> LineNames {
         let tools = Rc::new(targets::Retooled::of(parsed));
+        let substitutes = parsed.source.contains("$(") || parsed.source.contains(['`', '|']);
         let none = LineNames {
             unseen: parsed.sets_unseen,
+            asked: substitutes.then(|| Rc::new(Asked::of(parsed))),
             taken: Some(Rc::new(readfrom::taken(parsed, &tools))),
             retooled: Some(tools),
             ..LineNames::NEW
@@ -87,6 +125,16 @@ impl LineNames {
             true => none.read(parsed, false),
             false => line,
         }
+    }
+
+    /// These for a guard to which what a command prints may be anything, also below a folder that is
+    /// spelled out.
+    pub(crate) fn without_printed(mut self) -> LineNames {
+        self.asked = None;
+        for (_, says) in &mut self.names {
+            *says = Says::nothing(*says == Says::Nothing);
+        }
+        self
     }
 
     /// Whether each call of a function of the line gives it only words that name nothing guarded, and
@@ -131,7 +179,7 @@ impl LineNames {
                         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
                         if words.iter().any(|word| takes_last_word(word)) {
                             let quiet = before.is_some_and(|word| line.quiet(word)) && !loops;
-                            line.set("_", quiet);
+                            line.set("_", Says::nothing(quiet));
                         }
                         before = words.last().copied();
                         match taken
@@ -163,7 +211,7 @@ impl LineNames {
                 let refers = *program != "export" && args.iter().any(refers);
                 for word in args {
                     match word.split_once('=').filter(|_| refers) {
-                        Some((name, _)) => self.set(name, false),
+                        Some((name, _)) => self.set(name, Says::Anything),
                         None => self.assign(word),
                     }
                 }
@@ -171,8 +219,9 @@ impl LineNames {
             // Each word in turn: `for d in app site`.
             "for" | "select" | "foreach" => {
                 if let Some((name, list)) = args.split_first() {
-                    let quiet = list.iter().all(|word| self.quiet(word));
-                    self.set(name, quiet && !list.is_empty());
+                    let says = list.iter().map(|word| self.says(word));
+                    let says = says.fold(Says::nothing(!list.is_empty()), Says::and);
+                    self.set(name, says);
                 }
             }
             "read" | "mapfile" | "readarray" | "getopts" | "printf" | "eval" => {
@@ -183,7 +232,8 @@ impl LineNames {
                         .unwrap_or_default()
                         .to_string()
                 };
-                args.iter().for_each(|word| self.set(&name(word), false));
+                args.iter()
+                    .for_each(|word| self.set(&name(word), Says::Anything));
             }
             "set" => self.arguments |= gives_arguments(args),
             _ => {}
@@ -196,23 +246,27 @@ impl LineNames {
             let end = part.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
             let (name, rest) = part.split_at(end.unwrap_or(part.len()));
             if let Some(value) = rest.strip_prefix(":=").or_else(|| rest.strip_prefix('=')) {
-                let quiet = self.quiet(value.split('}').next().unwrap_or_default());
-                self.set(name, quiet);
+                let says = self.says(value.split('}').next().unwrap_or_default());
+                self.set(name, says);
             }
         }
     }
 
     fn assign(&mut self, word: &str) {
         if let Some((name, value)) = word.split_once('=') {
-            let quiet = self.quiet(value);
-            self.set(name.trim_end_matches('+'), quiet);
+            let says = self.says(value);
+            self.set(name.trim_end_matches('+'), says);
         }
     }
 
     /// What a `read` sets, whose file or list the hook has seen.
     fn fill(&mut self, taken: &Taken) {
+        let says = match &taken.printed {
+            Some(files) if self.asked.is_some() => Says::Name(files.clone()),
+            _ => Says::nothing(taken.below),
+        };
         for name in &taken.names {
-            self.hold(name, taken.below);
+            self.hold(name, says.clone());
         }
     }
 
@@ -225,54 +279,100 @@ impl LineNames {
         (alone && !self.given.iter().any(|given| given == name)).then_some(only)
     }
 
-    fn set(&mut self, name: &str, quiet: bool) {
+    fn set(&mut self, name: &str, says: Says) {
         if !is_name(name) {
             return;
         }
         self.given.push(name.to_string());
-        self.hold(name, quiet);
+        self.hold(name, says);
     }
 
-    /// `name` set to a value that names nothing (`quiet`) or may name anything; once it may, it does.
-    fn hold(&mut self, name: &str, quiet: bool) {
+    /// `name` set to a value that says `says`; once it may name anything, it does.
+    fn hold(&mut self, name: &str, says: Says) {
         match self.names.iter_mut().find(|(known, _)| known == name) {
-            Some((_, was)) => *was &= quiet,
-            None => self.names.push((name.to_string(), quiet)),
+            Some((_, was)) => *was = std::mem::replace(was, Says::Nothing).and(says),
+            None => self.names.push((name.to_string(), says)),
         }
     }
 
     /// Whether the text `value` names nothing guarded: it holds no `~`, no path from the root and no
     /// dot name but `.` and `..`, and each expansion in it names nothing either.
     fn quiet(&self, value: &str) -> bool {
+        self.says(value) == Says::Nothing
+    }
+
+    /// What the text `value` says: [`LineNames::quiet`], or that a command prints a part of it.
+    fn says(&self, value: &str) -> Says {
         let mut spelled = String::new();
+        // The same with the values the hook's own environment gives, as the folder before a part.
+        let mut folder = String::new();
+        let mut says = Says::Nothing;
         let mut rest = value;
         while let Some(at) = rest.find(['$', '`']) {
             let (before, from) = rest.split_at(at);
             spelled.push_str(before);
+            folder.push_str(before);
             let Some(expansion) = secretpath::expansion_at(from) else {
-                return false;
+                return Says::Anything;
             };
-            if expansion != "$" && !self.names_nothing(expansion) {
-                return false;
+            if expansion != "$" {
+                let part = self.part(expansion);
+                match self.is_a_name_there(&part, &folder) {
+                    // What comes before it is a folder with nothing guarded in it.
+                    true => spelled.clear(),
+                    false => says = says.and(part),
+                }
+                if says == Says::Anything {
+                    return says;
+                }
             }
             spelled.push('_');
+            folder.push_str(&self.in_the_environment(expansion));
             rest = &from[expansion.len().max(1)..];
         }
         spelled.push_str(rest);
         let spelled = spelled.trim_matches(['"', '\'']);
         let dot_name = |part: &str| part.starts_with('.') && !matches!(part, "." | "..");
-        !spelled.starts_with('/')
+        let plain = !spelled.starts_with('/')
             && !spelled.contains('~')
             && !spelled
                 .split(['/', '{', ',', ' ', '(', '"', '\''])
-                .any(dot_name)
+                .any(dot_name);
+        says.and(Says::nothing(plain))
+    }
+
+    /// Whether `part`, which a word has after `folder`, is there one name that a command prints below a
+    /// folder the line spells out.
+    fn is_a_name_there(&self, part: &Says, folder: &str) -> bool {
+        let (Says::Name(files), Some(asked)) = (part, &self.asked) else {
+            return false;
+        };
+        asked.below_a_folder(folder) && asked.holds_names(files)
+    }
+
+    /// What the hook's environment has for the variable `expansion`, where the line gives it nothing; else
+    /// [`UNSET`].
+    fn in_the_environment(&self, expansion: &str) -> String {
+        let name = expansion.trim_start_matches('$').trim_start_matches('{');
+        let name = name.trim_end_matches('}');
+        let set = self.names.iter().any(|(known, _)| known == name) || self.unseen;
+        let value = std::env::var(name).ok().filter(|_| !set && is_name(name));
+        value
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| UNSET.to_string())
     }
 
     /// Whether the expansion `spelled` (`$F`, `${F:-x}`, `$(date)`), which the hook cannot fill in,
     /// names nothing by itself.
+    #[cfg(test)]
     pub(crate) fn names_nothing(&self, spelled: &str) -> bool {
+        self.part(spelled) == Says::Nothing
+    }
+
+    /// What the expansion `spelled` (`$F`, `${F:-x}`, `$(date)`), which the hook cannot fill in, says.
+    fn part(&self, spelled: &str) -> Says {
         if spelled.starts_with("$((") {
-            return true;
+            return Says::Nothing;
         }
         let code = spelled
             .strip_prefix("$(")
@@ -287,7 +387,13 @@ impl LineNames {
                 Some(line) => line.known_source(code),
                 None => targets::known_source(code),
             };
-            return source.is_some();
+            return match (source, &self.retooled, &self.asked) {
+                (Some(_), ..) => Says::Nothing,
+                (None, Some(line), Some(_)) => {
+                    printed::printed(code, line).map_or(Says::Anything, Says::Name)
+                }
+                _ => Says::Anything,
+            };
         }
         let inner = spelled.trim_start_matches('$');
         let inner = inner
@@ -296,26 +402,32 @@ impl LineNames {
             .unwrap_or(inner);
         // A length (`${#F}`); a name held in another (`${!F}`) may be any.
         if inner.starts_with('#') && inner.len() > 1 {
-            return true;
+            return Says::Nothing;
         }
         let end = inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
         let (name, operator) = inner.split_at(end.unwrap_or(inner.len()));
         if name.is_empty() {
-            return matches!(inner, "?" | "$" | "#" | "!" | "-") || {
-                matches!(inner, "@" | "*") && !self.arguments
-            };
+            return Says::nothing(
+                matches!(inner, "?" | "$" | "#" | "!" | "-") || {
+                    matches!(inner, "@" | "*") && !self.arguments
+                },
+            );
         }
-        let set = match name.chars().all(|c| c.is_ascii_digit()) {
-            true => !self.arguments,
+        let says = match name.chars().all(|c| c.is_ascii_digit()) {
+            true => Says::nothing(!self.arguments),
             false => match self.names.iter().find(|(known, _)| known == name) {
-                Some((_, quiet)) => *quiet,
-                None => !self.unseen && !FILLED_BY_SHELL.contains(&name),
+                Some((_, says)) => says.clone(),
+                None => Says::nothing(!self.unseen && !FILLED_BY_SHELL.contains(&name)),
             },
         };
-        // `${F:-value}` may be that value, `${F/x/y}` holds what it puts there.
-        set && (operator.is_empty()
-            || operator.starts_with('[')
-            || self.quiet(operator.trim_start_matches([':', '-', '=', '+', '?', '#', '%'])))
+        // `${F:-value}` may be that value, `${F/x/y}` holds what it puts there; `${F%.*}` only cuts.
+        match operator.is_empty() || operator.starts_with(['[', '%', '#']) {
+            true => says,
+            false => {
+                let value = operator.trim_start_matches([':', '-', '=', '+', '?']);
+                says.and(Says::nothing(self.quiet(value)))
+            }
+        }
     }
 
     /// Whether the folder the line is in after the `cd` or `pushd` `cmd`, which sees `scope`, is one that
@@ -351,10 +463,13 @@ impl LineNames {
     ) -> Option<Vec<String>> {
         let mut found = false;
         let mut out = vec![String::new()];
+        // What the word spells before the part, with the values the hook's own environment gives.
+        let mut folder = String::new();
         let mut rest = text;
         while let Some(at) = rest.find(['$', '`']) {
             let (before, from) = rest.split_at(at);
             out.iter_mut().for_each(|done| done.push_str(before));
+            folder.push_str(before);
             let expansion = secretpath::expansion_at(from)?;
             rest = &from[expansion.len().max(1)..];
             if expansion == "$" {
@@ -363,12 +478,24 @@ impl LineNames {
             }
             let values = known(expansion).filter(|values| !values.is_empty());
             let values = match values {
-                Some(values) => values,
-                None if self.names_nothing(expansion) => {
+                Some(values) => {
+                    folder.push_str(&values[0]);
+                    values
+                }
+                None => {
+                    let part = self.part(expansion);
+                    let in_each = || {
+                        let mut before = out.iter().filter(|done| !done.contains(UNSET));
+                        self.is_a_name_there(&part, &folder)
+                            && before.all(|done| self.is_a_name_there(&part, done))
+                    };
+                    if part != Says::Nothing && !in_each() {
+                        return None;
+                    }
                     found = true;
+                    folder.push_str(&self.in_the_environment(expansion));
                     vec![UNSET.to_string()]
                 }
-                None => return None,
             };
             let next = out
                 .iter()
@@ -456,6 +583,16 @@ mod tests {
             ("cat x", "${D:-app}/x", Some("_/x")),
             ("for d in app site; do cat ~/$d; done", "~/$d", Some("~/_")),
             ("D=$(basename \"$X\"); cat ~/$D", "~/$D", Some("~/_")),
+            // What a command prints, below what is spelled out.
+            (
+                "cat \"$X/out/$(node -p 1)/y\"",
+                "$X/out/$(node -p 1)/y",
+                Some("_/out/_/y"),
+            ),
+            ("V=v$(node -p 1); cat x", "$X/out/${V%.*}", Some("_/out/_")),
+            ("V=$(node -p 1); cat x", "$X/.config/$V", None),
+            ("V=$(node -p 1); cat x", "$V/out", None),
+            ("V=$(node -p 1); V=~/x; cat x", "$X/out/$V", None),
             // Nothing unknown, or a part that may be anything.
             ("cat \"$HOME/x\"", "$HOME/x", None),
             ("cat x", "$(cat d.txt)/x", None),

@@ -10,8 +10,11 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::context::shell::{self, Parsed, Redirection, SimpleCommand, Step, Word};
+use crate::gates::printed::{self, Printed};
 use crate::gates::{envread, secretpath, targets};
 use targets::{KnownSource, Retooled, Scope};
+
+pub(crate) mod loops;
 
 /// The most bytes read of a file whose lines are names, and the most names.
 const MAX_BYTES: u64 = 256 << 10;
@@ -85,6 +88,9 @@ pub(crate) struct Taken {
     pub(crate) below: bool,
     /// The lines of its file, for a single variable that holds one of them, as few as [`MAX_LINES`].
     pub(crate) lines: Option<Vec<String>>,
+    /// Where other commands print what it takes, the files whose lines are among it
+    /// ([`crate::gates::printed`]).
+    pub(crate) printed: Option<Vec<Printed>>,
 }
 
 /// What each `read`, `mapfile` and `readarray` of the line `parsed` takes, by the command's index. Nothing
@@ -109,13 +115,14 @@ pub(crate) fn taken(parsed: &Parsed, tools: &Retooled) -> Vec<(usize, Taken)> {
         let Some(form) = Form::of(cmd) else {
             continue;
         };
-        let source = input_of(parsed, at, &form.fd).and_then(|input| input.source(parsed, tools));
-        match source {
+        let input = input_of(parsed, at, &form.fd);
+        match input.as_ref().and_then(|input| input.source(parsed, tools)) {
             Some(source) => open.push((at, form, source)),
             None => out.push((
                 at,
                 Taken {
                     names: form.names,
+                    printed: input.and_then(|input| input.printed(parsed, tools)),
                     ..Taken::default()
                 },
             )),
@@ -124,7 +131,7 @@ pub(crate) fn taken(parsed: &Parsed, tools: &Retooled) -> Vec<(usize, Taken)> {
     if open.is_empty() {
         return out;
     }
-    let seen = Seen::of(parsed, tools, &cwd, &open);
+    let seen = Seen::of(parsed, tools, &cwd, &open, &[]);
     for (at, form, source) in open {
         out.push((at, seen.take(parsed, tools, form, &source)));
     }
@@ -210,13 +217,17 @@ impl Form {
 enum Input<'p> {
     /// This file, opened before the command `usize` runs; a process substitution as it is spelled.
     File(&'p Word, usize),
+    /// This here-string.
+    Text(&'p Word),
+    /// The here-document that this word ends.
+    Document(&'p Word),
     /// What the commands from the first to the second write.
     Pipe([usize; 2]),
 }
 
 /// What `commands[at]` reads on the descriptor `fd`: its own redirection, else that of the loop or group
-/// around it, or the pipe into that, whichever is nearest. `None` where the line gives it another input
-/// (a here-document), or none.
+/// around it, or the pipe into that, whichever is nearest. `None` where the line gives it another input,
+/// or none.
 fn input_of<'p>(parsed: &'p Parsed, at: usize, fd: &str) -> Option<Input<'p>> {
     let mut fd = fd.to_string();
     let own = parsed
@@ -229,6 +240,8 @@ fn input_of<'p>(parsed: &'p Parsed, at: usize, fd: &str) -> Option<Input<'p>> {
     if let Some(last) = own.iter().rfind(|r| on(r, &fd)) {
         match (last.op.as_str(), &last.target) {
             ("<" | "<>", Some(file)) => return Some(Input::File(file, at)),
+            ("<<<", Some(text)) => return Some(Input::Text(text)),
+            ("<<" | "<<-", Some(end)) => return Some(Input::Document(end)),
             ("<&", Some(from)) => fd = from.text.clone(),
             _ => return None,
         }
@@ -248,9 +261,13 @@ fn input_of<'p>(parsed: &'p Parsed, at: usize, fd: &str) -> Option<Input<'p>> {
     let pipe = parsed.piped_from(at).filter(|_| fd == "0");
     match (around, pipe) {
         (Some(group), pipe) if pipe.is_none_or(|[_, pipe]| pipe <= group.commands[0]) => {
-            let file = matches!(group.input.op.as_str(), "<" | "<>");
-            let file = group.input.target.as_ref().filter(|_| file)?;
-            Some(Input::File(file, group.commands[0]))
+            let target = group.input.target.as_ref()?;
+            match group.input.op.as_str() {
+                "<" | "<>" => Some(Input::File(target, group.commands[0])),
+                "<<<" => Some(Input::Text(target)),
+                "<<" | "<<-" => Some(Input::Document(target)),
+                _ => None,
+            }
         }
         (_, Some(pipe)) => Some(Input::Pipe(pipe)),
         _ => None,
@@ -267,6 +284,18 @@ struct Source {
 }
 
 impl Input<'_> {
+    /// The files whose lines the commands print that write it ([`printed::printed`]).
+    fn printed(&self, parsed: &Parsed, tools: &Retooled) -> Option<Vec<Printed>> {
+        match self {
+            Input::File(file, _) => {
+                let code = file.text.strip_prefix("<(")?.strip_suffix(')')?;
+                printed::printed(code, tools)
+            }
+            Input::Text(_) | Input::Document(_) => None,
+            Input::Pipe([from, pipe]) => printed::of_commands(parsed, *from..*pipe, tools),
+        }
+    }
+
     /// `None` where the names may be anything.
     fn source(&self, parsed: &Parsed, tools: &Retooled) -> Option<Source> {
         match self {
@@ -283,6 +312,7 @@ impl Input<'_> {
                     lists: Vec::new(),
                 }),
             },
+            Input::Text(_) | Input::Document(_) => None,
             Input::Pipe([from, pipe]) => {
                 let mut source = Source::default();
                 source.add(parsed, *from..*pipe, None, tools)?;
@@ -339,7 +369,7 @@ impl Source {
 
 /// The files whose lines the command `cmd` prints as they are ([`PASS_LINES`]), none for one that prints
 /// those of its input; `None` for any other command.
-fn passes(cmd: &SimpleCommand) -> Option<Vec<&Word>> {
+pub(super) fn passes(cmd: &SimpleCommand) -> Option<Vec<&Word>> {
     let program = cmd.program();
     let (name, plain, valued) = PASS_LINES.iter().find(|(name, ..)| *name == program)?;
     let mut files: Vec<&Word> = Vec::new();
@@ -374,7 +404,8 @@ fn passes(cmd: &SimpleCommand) -> Option<Vec<&Word>> {
 }
 
 /// What the hook sees of the line for the files its `read`s open.
-struct Seen {
+#[derive(Debug)]
+pub(super) struct Seen {
     /// For each command that opens one: where its words lead there, and the folder the line is in.
     at: Vec<(usize, Place)>,
     /// The names of the files that commands which may write them name, as the line has them there.
@@ -386,15 +417,21 @@ struct Seen {
     /// The names that commands which make, copy or move a link name; one of a list's may be one then.
     linked: Vec<String>,
     /// Code the line runs makes a link.
-    links: bool,
+    pub(super) links: bool,
+    /// The names of the links its `ln`s make.
+    pub(super) link_names: Vec<String>,
+    /// The folders the line is in, as far as the hook can place them.
+    pub(super) dirs: Vec<PathBuf>,
+    /// The files asked for, as spelled, each with the paths it is where the line runs a command.
+    pub(super) named: Vec<(String, Vec<PathBuf>)>,
     /// The characters a line is split at beside blanks; `None` when the line does not show them.
     splits: Option<Vec<char>>,
-    homes: Vec<PathBuf>,
-    root: Option<PathBuf>,
-    kept: Vec<PathBuf>,
+    pub(super) homes: Vec<PathBuf>,
+    pub(super) root: Option<PathBuf>,
+    pub(super) kept: Vec<PathBuf>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Place {
     /// The folder, `None` where the hook cannot place it.
     dir: Option<PathBuf>,
@@ -405,7 +442,18 @@ struct Place {
 }
 
 impl Seen {
-    fn of(parsed: &Parsed, tools: &Retooled, cwd: &Path, open: &[(usize, Form, Source)]) -> Seen {
+    /// What the line does, with its files `asked` placed ([`Seen::named`]).
+    pub(super) fn placing(parsed: &Parsed, tools: &Retooled, cwd: &Path, asked: &[Word]) -> Seen {
+        Seen::of(parsed, tools, cwd, &[], asked)
+    }
+
+    fn of(
+        parsed: &Parsed,
+        tools: &Retooled,
+        cwd: &Path,
+        open: &[(usize, Form, Source)],
+        asked: &[Word],
+    ) -> Seen {
         let env = |name: &str| std::env::var(name).ok();
         let homes = targets::session_homes();
         let root = envread::session_root(cwd);
@@ -415,6 +463,12 @@ impl Seen {
         let mut touched: Vec<String> = Vec::new();
         let mut lost = false;
         let (mut trees, mut linked): (Vec<PathBuf>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut link_names: Vec<String> = Vec::new();
+        let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
+        let mut named: Vec<(String, Vec<PathBuf>)> = Vec::new();
+        named.extend(asked.iter().map(|file| (file.text.clone(), Vec::new())));
+        // The files that only a text of names on the line is written into.
+        let mut plain: Vec<String> = Vec::new();
         let files = open.iter().flat_map(|(.., source)| &source.files);
         let files: Vec<&(Word, usize)> = files.collect();
         let lists = open.iter().flat_map(|(.., source)| &source.lists);
@@ -443,8 +497,29 @@ impl Seen {
                     at.push((number, place));
                 }
             }
+            if let Some(dir) = scope.dir.as_ref().filter(|_| !scope.unplaced_dir()) {
+                if !dirs.contains(dir) {
+                    dirs.push(dir.clone());
+                }
+            }
+            for (file, (_, paths)) in asked.iter().zip(&mut named) {
+                for path in scope.paths(file) {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
             let program = cmd.program();
             let args = cmd.words.get(1..).unwrap_or_default();
+            if matches!(program.as_str(), "ln" | "gln") {
+                let operands: Vec<&Word> =
+                    args.iter().filter(|w| !w.text.starts_with('-')).collect();
+                // `ln -s FROM LINK`: the first of two is where it leads.
+                let links = operands.get(usize::from(operands.len() == 2)..);
+                let links = links.into_iter().flatten();
+                link_names
+                    .extend(links.map(|w| file_name(w.text.trim_end_matches('/')).to_string()));
+            }
             if matches!(program.as_str(), "cd" | "pushd") {
                 lost |= args.iter().any(|w| may_be_any(&w.text, tools));
             }
@@ -466,6 +541,10 @@ impl Seen {
                 }
             }
             let written = streams.into_iter().flat_map(|s| s.written());
+            if matches!(program.as_str(), "echo" | "printf") && args.iter().all(spells_names) {
+                plain.extend(written.map(|file| file_name(&file.text).to_string()));
+                return;
+            }
             let looks = LOOKS.contains(&program.as_str())
                 || MAKES_NONE.contains(&program.as_str())
                 || passes(cmd).is_some();
@@ -480,9 +559,10 @@ impl Seen {
                 );
             }
         });
-        let groups = parsed.group_writes.iter().map(|(_, file)| file);
-        let outputs = parsed.output_files.iter().chain(groups);
-        touched.extend(outputs.map(|file| file_name(file).to_string()));
+        let groups = parsed.group_writes.iter().map(|(_, file)| file_name(file));
+        let outputs = parsed.output_files.iter().map(|file| file_name(file));
+        let outputs = outputs.filter(|file| !plain.iter().any(|plain| plain == file));
+        touched.extend(outputs.chain(groups).map(str::to_string));
         let kept = [
             "CLAUDE_CONFIG_DIR",
             "CLAUDE_PLUGIN_ROOT",
@@ -495,6 +575,9 @@ impl Seen {
             trees,
             lost,
             linked,
+            link_names,
+            dirs,
+            named,
             links: ["symlink", "ln_s"]
                 .iter()
                 .any(|code| parsed.source.contains(code)),
@@ -537,18 +620,8 @@ impl Seen {
             dir.clone_from(&place.dir);
             let paths = place.files.iter().find(|(text, _)| *text == file.text);
             let paths = paths.map_or(&[][..], |(_, paths)| &paths[..]);
-            let names = paths
-                .iter()
-                .filter_map(|p| p.file_name())
-                .map(|n| n.to_string_lossy());
-            let written = std::iter::once(file_name(&file.text).into())
-                .chain(names)
-                .any(|name| self.touched.iter().any(|touched| *touched == name));
             // One that only a substitution names may be any.
-            let copied = paths
-                .iter()
-                .any(|path| self.trees.iter().any(|tree| path.starts_with(tree)));
-            if written || copied || (paths.is_empty() && file.text.contains(['`', '('])) {
+            if self.writes_to(file, paths) || (paths.is_empty() && file.text.contains(['`', '('])) {
                 return any(form.names);
             }
             let mut there = false;
@@ -593,7 +666,23 @@ impl Seen {
             names: form.names,
             below,
             lines: few.then_some(lines),
+            printed: None,
         }
+    }
+
+    /// Whether the line may write the file it spells `file`, which may be any of `paths`.
+    pub(super) fn writes_to(&self, file: &Word, paths: &[PathBuf]) -> bool {
+        let names = paths
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy());
+        let written = std::iter::once(file_name(&file.text).into())
+            .chain(names)
+            .any(|name| self.touched.iter().any(|touched| *touched == name));
+        let copied = paths
+            .iter()
+            .any(|path| self.trees.iter().any(|tree| path.starts_with(tree)));
+        written || copied
     }
 
     /// Whether `name`, out of a file, is no plain name below `dir`, the folder the line is in, and no
@@ -705,6 +794,27 @@ fn ends_a_dot_name(parsed: &Parsed, name: &str) -> bool {
         .map(|word| word.text.as_str())
         .chain(files.map(String::as_str))
         .any(after_a_dot)
+}
+
+/// Whether `word`, which `echo` or `printf` writes into a file, holds plain names only.
+fn spells_names(word: &Word) -> bool {
+    let plain = |name: &str| {
+        !name.starts_with('.')
+            && !name.contains("..")
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-+%".contains(c))
+    };
+    !word.dynamic && word.text.replace("\\n", "\n").split_whitespace().all(plain)
+}
+
+/// What the file at `path` holds: nothing where it is not there. `None` where the hook cannot read it.
+pub(super) fn text_at(path: &Path) -> Option<Option<String>> {
+    match text_of(&in_any_case(path)) {
+        Text::There(text) => Some(Some(text)),
+        Text::Absent => Some(None),
+        Text::Unread => None,
+    }
 }
 
 /// What a file holds.

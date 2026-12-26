@@ -31,6 +31,7 @@ pub mod mcpexec;
 pub mod ownfiles;
 pub mod pathplant;
 pub mod permreq;
+pub(crate) mod printed;
 pub mod publish;
 pub mod read;
 pub(crate) mod readfrom;

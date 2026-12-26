@@ -126,6 +126,11 @@ const FILTERS: &[&str] = &[
     "gtail", "head", "mawk", "rg", "sed", "shuf", "sort", "tac", "tail", "tee", "tr", "uniq",
 ];
 
+/// Whether `cmd` passes on what it reads ([`FILTERS`]).
+pub(crate) fn passes_on(cmd: &SimpleCommand) -> bool {
+    FILTERS.contains(&cmd.program().as_str())
+}
+
 /// The word the parser keeps for what `xargs` adds.
 fn is_handed(word: &Word) -> bool {
     word.dynamic && word.text == "$XARGS"
@@ -140,8 +145,7 @@ fn taker(parsed: &shell::Parsed, at: usize) -> Option<(&SimpleCommand, bool)> {
         let out = parsed.streams_of(at).is_some_and(|s| s.pipes_out);
         let takes = parsed.streams_of(at + 1).is_some_and(|s| s.pipes_in);
         let next = parsed.commands.get(at + 1).filter(|_| out && takes)?;
-        let filters = FILTERS.contains(&next.program().as_str());
-        if !filters || next.words.iter().any(is_handed) {
+        if !passes_on(next) || next.words.iter().any(is_handed) {
             return Some((next, filtered));
         }
         (at, filtered) = (at + 1, true);
@@ -164,21 +168,33 @@ pub(crate) fn running(cmd: &SimpleCommand, run: &[Word]) -> SimpleCommand {
     let program = run.iter().take(1);
     let program = program.chain(run.iter().skip(1).filter(option));
     let program: Vec<Word> = program.cloned().collect();
-    let action = |starts: &str, ends: &[&str]| -> Vec<Word> {
-        let ends = ends.iter().map(|text| Word::spelled(text));
-        let mut words = vec![Word::spelled(starts)];
-        words.extend(program.iter().cloned().chain(ends));
-        words
-    };
+    match FDS.contains(&cmd.program().as_str()) {
+        true => with_action(cmd, "-X", &program, &[]),
+        false => with_action(cmd, "-exec", &program, &["{}", "+"]),
+    }
+}
+
+/// The finder `cmd` with the command `run`, `{}` where a name goes, run once on each name it prints.
+pub(crate) fn acting(cmd: &SimpleCommand, run: &[Word]) -> SimpleCommand {
+    match FDS.contains(&cmd.program().as_str()) {
+        true => with_action(cmd, "-x", run, &[]),
+        false => with_action(cmd, "-exec", run, &[";"]),
+    }
+}
+
+/// The finder `cmd` with the action `starts` that runs `run`, up to `ends`, in place of what it prints.
+fn with_action(cmd: &SimpleCommand, starts: &str, run: &[Word], ends: &[&str]) -> SimpleCommand {
+    let mut action = vec![Word::spelled(starts)];
+    action.extend(run.iter().cloned());
+    action.extend(ends.iter().map(|text| Word::spelled(text)));
     let mut words = cmd.words.clone();
     if FDS.contains(&cmd.program().as_str()) {
-        words.extend(action("-X", &[]));
+        words.extend(action);
         return SimpleCommand {
             words,
             ..cmd.clone()
         };
     }
-    let action = action("-exec", &["{}", "+"]);
     let prints = |w: &Word| matches!(w.text.as_str(), "-print" | "-print0");
     if words.iter().any(prints) {
         let each = words.into_iter().flat_map(|w| match prints(&w) {

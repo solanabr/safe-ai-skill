@@ -1627,7 +1627,7 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
     let account = own_number().or_else(|| own_names(hook_env).into_iter().next());
     name_own_account(&mut parsed, command, account);
     let parsed = parsed;
-    places.names = LineNames::of(&parsed);
+    places.names = LineNames::of(&parsed).without_printed();
     let mut out = Vec::new();
     // After a `cd` through a `..` the hook cannot place, where the line runs may be anywhere a link
     // the line makes there leads, as for the own-files rule.

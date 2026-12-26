@@ -678,7 +678,7 @@ impl Lexer<'_> {
                 .iter()
                 .filter(|r| r.op.starts_with('<'));
             let substituted = pending.input.iter().map(|word| Redirection {
-                fd: None,
+                fd: pending.input_fd.clone(),
                 op: "<".to_string(),
                 target: Some(word.clone()),
             });
@@ -1012,6 +1012,7 @@ impl Lexer<'_> {
             self.redirection(cmd, heredocs);
             if cmd.words.len() > words {
                 cmd.input = cmd.words.pop();
+                cmd.input_fd = fd;
             }
             return;
         }
