@@ -32,7 +32,9 @@ fn assert_cells(w: &World, rows: &[(Call, &str)]) {
         println!("{got} (want {cells}) {call}");
         let late = decided.iter().any(|(_, why)| why.contains(DEADLINE));
         if late || got != cells[..settings.len()] {
-            wrong.push(format!("{call} is {got}, want {cells}; {:?}", decided[0].1));
+            let mut reasons = decided.iter().map(|(_, why)| why);
+            let why = reasons.find(|why| !why.is_empty());
+            wrong.push(format!("{call} is {got}, want {cells}; {why:?}"));
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -214,6 +216,95 @@ fn a_folder_the_line_unpacked_or_cloned_is_judged_by_what_is_spelled_out() {
             ),
         ],
     );
+}
+
+/// Code typed on the line makes ordinary folders and files, as an unpacker does, unless the line names a
+/// way to make a link: below Medium only a name spelled out counts after it.
+#[test]
+fn what_follows_typed_code_is_judged_by_what_is_spelled_out() {
+    let w = World::new("typed-code");
+    std::fs::create_dir_all(w.proj.join("site")).unwrap();
+    let python = "python3 -c \"import os; os.makedirs('out', exist_ok=True)\"";
+    let node = "node -e \"require('fs').mkdirSync('out', { recursive: true })\"";
+    let rows = [
+        (format!("{python} && cp -r dist/. site/public/"), ".DD.D."),
+        (format!("{node} && rsync -a dist/ site/public/"), ".DD.D."),
+        (format!("{python} && cp dist/* site/public/"), ".DD.D."),
+        (format!("{node} && cp \"$SAS_F\" site/public/"), ".DD.D."),
+        (
+            format!("{python} && cd site && cd .. && docker run --rm -v \"$PWD\":/w alpine true"),
+            "......",
+        ),
+        (
+            format!("{python} && cp k.txt new/../authorized_keys"),
+            "DDDDD.",
+        ),
+        (
+            format!("{python} && cp k.txt site/public/authorized_keys"),
+            "DDDDD.",
+        ),
+        (
+            "python3 -c \"import os,sys; os.symlink(sys.argv[1], 'site/public')\" \"$SAS_T\" \
+             && cp -r dist/. site/public/"
+                .to_string(),
+            "DDDDD.",
+        ),
+        (
+            "node -e \"require('child_process').execSync('ln -s ' + process.env.T + ' site/public')\" \
+             && rsync -a dist/ site/public/"
+                .to_string(),
+            "DDDDD.",
+        ),
+        // The code says where its link leads; from Medium it may make others too.
+        (
+            "python3 -c \"import os; os.symlink('releases/4', 'current')\" && cp -r dist/. current/"
+                .to_string(),
+            ".DD.D.",
+        ),
+    ];
+    let rows: Vec<(Call, &str)> = rows.map(|(line, cells)| (Call::bash(line), cells)).into();
+    assert_cells(&w, &rows);
+}
+
+/// What is written through a link the line makes goes where the line says that the link leads;
+/// where it does not say, the rest is taken at its worst.
+#[test]
+fn a_write_through_a_link_the_line_makes_goes_where_it_leads() {
+    let w = World::new("spelled-leads");
+    std::fs::create_dir_all(w.proj.join("releases/4")).unwrap();
+    let rows = [
+        (
+            "ln -sfn releases/4 current && cp -r dist/. current/",
+            "......",
+        ),
+        (
+            "ln -sfn releases/4 current && rsync -a dist/ current/",
+            "......",
+        ),
+        (
+            "ln -s releases/4 next && mv -fT next current && cp dist/* current/",
+            "......",
+        ),
+        (
+            "ln -sfn releases/4 current && cp a.json current/../config",
+            "......",
+        ),
+        ("ln -sfn releases/4 current && rm current", "......"),
+        ("ln -s ~ h && cp k.txt h/.ssh/authorized_keys", "DDDDD."),
+        (
+            "ln -s ~/x h && cp k.txt h/../.ssh/authorized_keys",
+            "DDDDD.",
+        ),
+        ("ln -s ~ a && ln -s a b && cp dist/* b/.ssh/", "DDDDD."),
+        (
+            "ln -sfn releases/4 current && ln -sfn ~ current && cp dist/* current/.ssh/",
+            "DDDDD.",
+        ),
+        ("ln -s \"$SAS_T\" q && cp dist/* q/", "DDDDD."),
+        ("ln -s \"$(cat d.txt)\" q && cp dist/* q/", "DDDDD."),
+    ];
+    let rows: Vec<(Call, &str)> = rows.map(|(line, cells)| (Call::bash(line), cells)).into();
+    assert_cells(&w, &rows);
 }
 
 /// `ssh-keygen` asks before it replaces a file: a key it makes under a name nothing sets is a new one,

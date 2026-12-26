@@ -6,8 +6,14 @@
 //! git ls-files | xargs cat` hands `cat` no env file. A pattern stands for the plainest name it spells
 //! (`.env*` for `.env`), so the verdict is that of `cat .env`, whatever else is in the folder. Nothing
 //! on disk is looked at.
+//!
+//! The archives a line hands to an unpacker are followed the same way ([`archives`], [`picked`]): `ls
+//! *.tar | xargs -n1 tar xf`, `find . -name '*.tar' -exec tar xf {} \;`. What a finder picks among them
+//! is looked for on disk, among the entries nearest its start ([`MAX_ENTRIES`]).
 
-use std::path::Path;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 use super::finds::{expands, is_name, line_with, only_shows, quoted};
 use super::{subcommand, substitutions, METADATA, NAME_FILTERS, PATH_PRINTERS};
@@ -19,6 +25,150 @@ use crate::gates::targets;
 /// Parts of a name that say it is a template, which holds no values.
 const TEMPLATES: &[&str] = &["example", "sample", "template", "dist"];
 
+/// Most entries of folders looked at for the archives a finder picks.
+const MAX_ENTRIES: usize = 4096;
+
+/// How the names of archives end, for a finder that asks for none.
+const ARCHIVES: &[&str] = &[
+    ".tar", ".tgz", ".tbz", ".txz", ".gz", ".bz2", ".xz", ".zst", ".zip", ".cpio", ".pax", ".7z",
+];
+
+/// The names looked for, on a line or from the folder `dir` on.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    kind: Kind,
+    dir: &'a Path,
+    /// Set where a finder's folders hold more than the hook looks at ([`MAX_ENTRIES`]).
+    cut: &'a Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Env files, each as a shell word ([`env_path`]).
+    Env,
+    /// Archives, each as a path or a pattern of one, as spelled.
+    Archive,
+}
+
+impl Look<'_> {
+    /// Whether `text` may name one at all.
+    fn hinted(self, text: &str) -> bool {
+        self.kind == Kind::Archive || text.contains(".env")
+    }
+
+    /// The one that `word`, which a lister is given, names.
+    fn path(self, word: &str) -> Option<String> {
+        match self.kind {
+            Kind::Env => env_path(word),
+            Kind::Archive => {
+                let word = word.trim_matches(['"', '\'']);
+                let known = !word.contains(['$', '`']) && !word.contains(char::is_whitespace);
+                (known && !word.is_empty()).then(|| word.to_string())
+            }
+        }
+    }
+
+    /// The one that a `grep` of a list for `asked` leaves in it.
+    fn asked(self, asked: &str) -> Option<String> {
+        match self.kind {
+            Kind::Env => env_path(asked),
+            Kind::Archive => self.path(&format!("*{asked}*")),
+        }
+    }
+}
+
+/// The archives that the command at `at` is handed as `word`, by a substitution, a variable or the pipe
+/// into it, each as a path from `dir` or a pattern of one; and whether those are all a finder picks.
+pub(in crate::gates) fn archives(
+    parsed: &Parsed,
+    at: usize,
+    word: &Word,
+    dir: &Path,
+) -> (Vec<String>, bool) {
+    let cut = Cell::new(false);
+    let look = Look {
+        kind: Kind::Archive,
+        dir,
+        cut: &cut,
+    };
+    let mut names = match word.text == "$XARGS" {
+        true => piped(parsed, at, look),
+        false => held_in(&word.text, look),
+    };
+    if names.is_empty() {
+        let set = variables(parsed, look).into_iter();
+        let set = set.filter(|(name, _)| expands(&word.text, name));
+        names.extend(set.flat_map(|(_, files)| files));
+    }
+    (names, !cut.get())
+}
+
+/// The files below the starts of the finder `cmd` that `picks` match, those nearest a start first; and
+/// whether all that is there was looked at ([`MAX_ENTRIES`]).
+pub(in crate::gates) fn picked(
+    cmd: &SimpleCommand,
+    picks: &[Pick],
+    dir: &Path,
+) -> (Vec<PathBuf>, bool) {
+    let starts = Finder::read(cmd).map(|finder| finder.start_words());
+    let options = glob::MatchOptions {
+        case_sensitive: false,
+        ..glob::MatchOptions::new()
+    };
+    let patterns: Vec<(bool, glob::Pattern)> = picks
+        .iter()
+        .filter_map(|pick| {
+            let (path, pattern) = match pick {
+                Pick::Name(name) => (false, name),
+                Pick::Path(path) => (true, path),
+            };
+            glob::Pattern::new(pattern).ok().map(|p| (path, p))
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut left = MAX_ENTRIES;
+    for start in starts.unwrap_or_default() {
+        let Some(root) = targets::absolute(&start.text, Some(dir)) else {
+            continue;
+        };
+        let mut folders = VecDeque::from([root.clone()]);
+        while let Some(folder) = folders.pop_front() {
+            // One entry more than may be looked at says that there are more. The guards of a line share
+            // the listing.
+            let Some(listed) = crate::localfs::listed_through(&folder, left + 1) else {
+                continue;
+            };
+            for (at, name) in listed.names.iter().enumerate() {
+                if left == 0 {
+                    return (out, false);
+                }
+                left -= 1;
+                let path = folder.join(name);
+                if listed.kind(at).is_some_and(|kind| kind.is_dir()) {
+                    folders.push_back(path);
+                    continue;
+                }
+                let name = name.to_string_lossy().into_owned();
+                let shown = path.strip_prefix(&root).unwrap_or(&path);
+                let shown = format!("{}/{}", start.text.trim_end_matches('/'), shown.display());
+                let matches = match patterns.is_empty() {
+                    true => ARCHIVES
+                        .iter()
+                        .any(|end| name.to_lowercase().ends_with(end)),
+                    false => patterns.iter().any(|(path, pattern)| {
+                        let text = if *path { &shown } else { &name };
+                        pattern.matches_with(text, options)
+                    }),
+                };
+                if matches {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    (out, true)
+}
+
 /// The commands of the line `parsed`, which starts in `cwd`, that take the names of env files another
 /// one prints, each with those names in place of what hands them on.
 pub(super) fn lines(parsed: &Parsed, cwd: &Path) -> Vec<String> {
@@ -26,8 +176,14 @@ pub(super) fn lines(parsed: &Parsed, cwd: &Path) -> Vec<String> {
     if !parsed.commands.iter().any(spells) {
         return Vec::new();
     }
-    let held = |text: &str| held_in(text, cwd);
-    let set = variables(parsed, cwd);
+    let cut = Cell::new(false);
+    let look = Look {
+        kind: Kind::Env,
+        dir: cwd,
+        cut: &cut,
+    };
+    let held = |text: &str| held_in(text, look);
+    let set = variables(parsed, look);
     let taken = |word: &Word| -> Option<Vec<String>> {
         let mut names = held(&word.text);
         for (name, files) in &set {
@@ -44,7 +200,7 @@ pub(super) fn lines(parsed: &Parsed, cwd: &Path) -> Vec<String> {
             continue;
         }
         if program == "parallel" {
-            let names = piped(parsed, at, cwd);
+            let names = piped(parsed, at, look);
             let runs = cmd.words.iter().skip(1).map(|w| quoted(&w.text, w.dynamic));
             let runs: Vec<String> = runs.chain(names.iter().cloned()).collect();
             out.extend((!names.is_empty()).then(|| runs.join(" ")));
@@ -54,7 +210,7 @@ pub(super) fn lines(parsed: &Parsed, cwd: &Path) -> Vec<String> {
         let words: Vec<Word> = cmd.words.iter().filter(|w| !handed(w)).cloned().collect();
         let line = line_with(&words, &taken);
         if line.is_none() && cmd.words.iter().any(|w| handed(&w)) {
-            let names = piped(parsed, at, cwd);
+            let names = piped(parsed, at, look);
             let runs = words.iter().map(|w| quoted(&w.text, w.dynamic));
             let runs: Vec<String> = runs.chain(names.iter().cloned()).collect();
             out.extend((!names.is_empty()).then(|| runs.join(" ")));
@@ -87,8 +243,8 @@ fn sets(program: &str) -> bool {
     )
 }
 
-/// The variables of the line that hold the names of env files, each with those.
-fn variables(parsed: &Parsed, cwd: &Path) -> Vec<(String, Vec<String>)> {
+/// The variables of the line that hold names looked for, each with those.
+fn variables(parsed: &Parsed, look: Look) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     let mut add = |name: &str, files: Vec<String>| {
         if !files.is_empty() && is_name(name) {
@@ -101,7 +257,7 @@ fn variables(parsed: &Parsed, cwd: &Path) -> Vec<(String, Vec<String>)> {
             continue;
         }
         let args = cmd.words.get(1..).unwrap_or_default();
-        let mut files: Vec<String> = args.iter().flat_map(|w| held_in(&w.text, cwd)).collect();
+        let mut files: Vec<String> = args.iter().flat_map(|w| held_in(&w.text, look)).collect();
         if matches!(program.as_str(), "for" | "select" | "foreach") {
             if let Some(name) = args.first() {
                 add(&name.text, files);
@@ -114,9 +270,9 @@ fn variables(parsed: &Parsed, cwd: &Path) -> Vec<(String, Vec<String>)> {
         let groups = groups.filter(|group| (group.commands[0]..group.commands[1]).contains(&at));
         let given = redirected.chain(groups.map(|group| &group.input));
         for target in given.filter_map(|r| r.target.as_ref()) {
-            files.extend(held_in(&target.text, cwd));
+            files.extend(held_in(&target.text, look));
         }
-        files.extend(piped(parsed, at, cwd));
+        files.extend(piped(parsed, at, look));
         let names = args
             .iter()
             .filter(|w| !w.dynamic && !w.text.starts_with('-'));
@@ -129,34 +285,34 @@ fn variables(parsed: &Parsed, cwd: &Path) -> Vec<(String, Vec<String>)> {
     });
     for word in assigned {
         if let Some((name, value)) = word.text.split_once('=') {
-            add(name.trim_end_matches('+'), held_in(value, cwd));
+            add(name.trim_end_matches('+'), held_in(value, look));
         }
     }
     out
 }
 
-/// The env files that the pipe into the command at `at` names.
-fn piped(parsed: &Parsed, at: usize, cwd: &Path) -> Vec<String> {
+/// The files looked for that the pipe into the command at `at` names.
+fn piped(parsed: &Parsed, at: usize, look: Look) -> Vec<String> {
     let into = |at: usize| parsed.streams_of(at).is_some_and(|s| s.pipes_in);
     let mut from = at;
     while into(from) && from > 0 {
         from -= 1;
     }
     match parsed.commands.get(from..at) {
-        Some(stages) if !stages.is_empty() => printed(stages, cwd),
+        Some(stages) if !stages.is_empty() => printed(stages, look),
         _ => Vec::new(),
     }
 }
 
-/// The env files that the substitutions in `text` name.
-fn held_in(text: &str, cwd: &Path) -> Vec<String> {
-    let held = text.contains(".env") && (text.contains('(') || text.contains('`'));
+/// The files looked for that the substitutions in `text` name.
+fn held_in(text: &str, look: Look) -> Vec<String> {
+    let held = look.hinted(text) && (text.contains('(') || text.contains('`'));
     if !held {
         return Vec::new();
     }
     let scripts = substitutions(text).into_iter();
     scripts
-        .flat_map(|script| printed(&shell::parse(&script).commands, cwd))
+        .flat_map(|script| printed(&shell::parse(&script).commands, look))
         .collect()
 }
 
@@ -212,10 +368,10 @@ fn looked_for(cmd: &SimpleCommand) -> Vec<&str> {
     out
 }
 
-/// The env files that `stages`, a pipeline or the script of a substitution, prints the names of: what a
+/// The files looked for that `stages`, a pipeline or the script of a substitution, prints the names of: what a
 /// lister is given or a finder's tests pick, and what a `grep` of a list looks for. None where its last
 /// command prints something else (`wc -l`), or where a filter asks for a template.
-fn printed(stages: &[SimpleCommand], cwd: &Path) -> Vec<String> {
+fn printed(stages: &[SimpleCommand], look: Look) -> Vec<String> {
     let filter = |program: &str| NAME_FILTERS.contains(&program);
     let prints = |program: &str| {
         PATH_PRINTERS.contains(&program) && !matches!(program, "stat" | "du") || program == "bfs"
@@ -234,15 +390,15 @@ fn printed(stages: &[SimpleCommand], cwd: &Path) -> Vec<String> {
         let args = cmd.words.get(1..).unwrap_or_default();
         let operands = || args.iter().filter(|w| !w.text.starts_with('-'));
         if Finder::read(cmd).is_some() {
-            out.extend(found(cmd, cwd));
+            out.extend(found(cmd, look));
         } else if prints_names(cmd) {
-            out.extend(looked_for(cmd).into_iter().filter_map(env_path));
+            out.extend(looked_for(cmd).into_iter().filter_map(|w| look.path(w)));
         } else if matches!(program.as_str(), "echo" | "printf") {
             // A sentence that names one is no list.
             let formats = usize::from(program == "printf" && operands().count() > 1);
             let words: Vec<Option<String>> = operands()
                 .skip(formats)
-                .map(|w| env_path(&w.text))
+                .map(|w| look.path(&w.text))
                 .collect();
             out.extend(
                 words
@@ -251,7 +407,11 @@ fn printed(stages: &[SimpleCommand], cwd: &Path) -> Vec<String> {
                     .unwrap_or_default(),
             );
         } else if prints(&program) {
-            out.extend(operands().filter_map(|w| env_path(&w.text)));
+            out.extend(operands().filter_map(|w| look.path(&w.text)));
+            // `ls` of the folder itself.
+            if look.kind == Kind::Archive && operands().next().is_none() {
+                out.push("*".to_string());
+            }
         } else if at > 0 && matches!(program.as_str(), "grep" | "egrep" | "fgrep" | "rg") {
             let short = |w: &Word| w.text.starts_with('-') && !w.text.starts_with("--");
             let inverted = args
@@ -261,10 +421,12 @@ fn printed(stages: &[SimpleCommand], cwd: &Path) -> Vec<String> {
                 continue;
             };
             let asked = asked.text.replace(['\\', '^', '$'], "");
-            if TEMPLATES.iter().any(|t| asked.contains(t)) {
+            if look.kind == Kind::Env && TEMPLATES.iter().any(|t| asked.contains(t)) {
                 return Vec::new();
             }
-            out.extend(env_path(&asked));
+            if look.kind == Kind::Env || out.is_empty() {
+                out.extend(look.asked(&asked));
+            }
         }
     }
     out.sort();
@@ -272,11 +434,20 @@ fn printed(stages: &[SimpleCommand], cwd: &Path) -> Vec<String> {
     out
 }
 
-/// The env files the finder `cmd` prints by its name and path tests.
-fn found(cmd: &SimpleCommand, cwd: &Path) -> Vec<String> {
+/// The files looked for that the finder `cmd` prints by its name and path tests.
+fn found(cmd: &SimpleCommand, look: Look) -> Vec<String> {
     let env = |name: &str| std::env::var(name).ok();
-    let scope = targets::Scope::new(&env, None, None, cwd, false);
+    let scope = targets::Scope::new(&env, None, None, look.dir, false);
     let handed = finddelete::handed(cmd, &scope);
+    if look.kind == Kind::Archive {
+        let prints = handed.iter().filter(|h| h.run.is_none());
+        let files = prints.flat_map(|h| {
+            let (files, all) = picked(cmd, &h.picks, look.dir);
+            look.cut.set(look.cut.get() || !all);
+            files
+        });
+        return files.map(|f| f.to_string_lossy().into_owned()).collect();
+    }
     let picks = handed
         .iter()
         .filter(|h| h.run.is_none())

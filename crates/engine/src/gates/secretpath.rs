@@ -1381,13 +1381,21 @@ impl Made {
         let homes = targets::session_homes();
         let home = homes.first().map(std::path::PathBuf::as_path);
         let start = targets::Scope::new(&env, home, None, cwd, false);
+        Made::with_links(parsed, targets::line_links(parsed, &start))
+    }
+
+    /// [`Made::of`], where the caller has found the `links` that `parsed` makes.
+    pub(crate) fn with_links(
+        parsed: &crate::context::shell::Parsed,
+        links: crate::gates::targets::LineLinks,
+    ) -> Made {
+        use crate::gates::targets;
         let words = parsed.commands.iter().flat_map(|cmd| &cmd.words);
         let mut texts = words.map(|word| &word.text).chain(&parsed.stdin_code);
         let own = |text: &String| {
             let name = crate::context::shell::base_name(text);
             matches!(name.as_str(), "ln" | "gln") || text.contains("symlink")
         };
-        let links = targets::line_links(parsed, &start);
         // Asked only where a link's target is spelled out: reading a long line for it takes a while.
         let spelled = links.leads.iter().any(|leads| !leads.is_empty());
         Made {

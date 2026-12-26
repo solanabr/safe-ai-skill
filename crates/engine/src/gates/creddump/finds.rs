@@ -315,6 +315,9 @@ pub(super) fn deletes_stores(command: &str, cwd: &Path) -> Option<(String, Match
 /// of `cwds`. Only where it starts at or above one, or goes through the links inside its starts:
 /// `None` says it prints none there, whatever its start.
 pub(super) fn prints_stores(cmd: &SimpleCommand, cwds: &[PathBuf]) -> Option<(String, Matched)> {
+    if let Some(hit) = through_placed(cmd, cwds, true) {
+        return Some(hit);
+    }
     let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
     if !starts_above(cmd, cwds) && !super::lister_follows(&cmd.program(), &words) {
         return None;
@@ -325,6 +328,82 @@ pub(super) fn prints_stores(cmd: &SimpleCommand, cwds: &[PathBuf]) -> Option<(St
         places.ask(|targets, reading| finddelete::could_print(cmd, cwd, home, targets, reading))
     })?;
     places.what(&reach)
+}
+
+/// What the finder `cmd`, run in each of `cwds`, reaches through a link that the line places before it (`tar
+/// -xf a.tar && find -L . -type f -exec cat {} +`): one inside its starts where it follows those, or a
+/// start it goes into (`out/`). For what it runs, or with `prints` what it prints. The links on disk are
+/// the find reader's ([`reads_stores`], [`prints_stores`]).
+pub(super) fn through_placed(
+    cmd: &SimpleCommand,
+    cwds: &[PathBuf],
+    prints: bool,
+) -> Option<(String, Matched)> {
+    if super::line_facts(|line| line.copied.is_empty()) {
+        return None;
+    }
+    let finder = Finder::read(cmd)?;
+    let env = |name: &str| std::env::var(name).ok();
+    let scope = targets::Scope::new(&env, None, None, cwds.first()?, false);
+    let handed: Vec<Handed> = finddelete::handed(cmd, &scope)
+        .into_iter()
+        .filter(|handed| match &handed.run {
+            Some(run) => !prints && !only_shows(run),
+            None => prints,
+        })
+        .collect();
+    if handed.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    let follows = super::lister_follows(&cmd.program(), &words);
+    for word in finder.start_words() {
+        for text in super::expand_vars(&word.text) {
+            let mut places = Vec::new();
+            if finder.follows_starts() || text.ends_with('/') {
+                places.extend(resolve_all(&text, cwds));
+            }
+            if follows {
+                let dirs = resolve_all(&text, cwds).into_iter();
+                places.extend(dirs.flat_map(|dir| {
+                    super::line_facts(|line| line.copied.placed_below(&dir, line.at))
+                }));
+            }
+            let reached = places.iter().filter(|place| picks_below(&handed, place));
+            if let Some(matched) = reached.filter_map(|place| super::link_hit(place)).next() {
+                return Some((format!("find {text}"), matched));
+            }
+        }
+    }
+    None
+}
+
+/// Most entries of a folder asked whether a finder's name tests pick one ([`picks_below`]).
+const MAX_ASKED: usize = 256;
+
+/// Whether what `handed` hands on may be a file at `place` or right in it, by its name tests; without one
+/// it may be any.
+fn picks_below(handed: &[Handed], place: &Path) -> bool {
+    let picks = |name: &str| {
+        handed.iter().any(|handed| {
+            let mut names = handed.picks.iter().map(|pick| match pick {
+                Pick::Name(name) => name.as_str(),
+                Pick::Path(path) => path.rsplit('/').next().unwrap_or(path),
+            });
+            let matches = |test: &str| glob::Pattern::new(test).is_ok_and(|p| p.matches(name));
+            handed.picks.is_empty() || names.any(matches)
+        })
+    };
+    let own = place
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let Some(listed) = crate::localfs::listed_through(place, MAX_ASKED + 1) else {
+        return own.is_none_or(|name| picks(&name));
+    };
+    listed.names.len() > MAX_ASKED || {
+        let mut names = listed.names.iter();
+        names.any(|name| picks(&name.to_string_lossy()))
+    }
 }
 
 /// Whether the finder `cmd` starts at or above a guarded place, from one of `cwds`.

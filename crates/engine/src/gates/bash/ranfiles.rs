@@ -2251,6 +2251,22 @@ fn code_findings(
                 shown(&refused)
             ));
         }
+        // `subprocess.run(["rm", "-rf", home + "/Documents", sys.argv[1]])`: the part that is known, with no
+        // relative path, as the folder it runs in may be given too.
+        for (at, line) in &started.partly {
+            let Some(reason) = known_refusal(line, dir, true) else {
+                continue;
+            };
+            let whose = match index {
+                0 => String::new(),
+                _ => format!(" of `{}`, which it imports,", part.shown),
+            };
+            return Some(format!(
+                "line {}{whose} runs `{}`, which is refused typed in Bash ({reason})",
+                at.saturating_sub(before),
+                shown(&crate::gates::codeuse::shown_parts(line))
+            ));
+        }
     }
     None
 }
@@ -2462,6 +2478,12 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
             here = folder_entered(&line);
         }
         if !judged {
+            if let Some(reason) = known_refusal(&line, dir, moved) {
+                return Some(format!(
+                    "line {at} runs `{}`, which is refused typed in Bash ({reason})",
+                    shown(&line)
+                ));
+            }
             continue;
         }
         // Code typed in double quotes has the home put in by the shell.
@@ -2516,7 +2538,7 @@ fn reads_a_keypair(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
             return Some(key.reason);
         }
     }
-    let plain = without_values(line);
+    let plain = without_values(line, "x");
     let read = secret_refusal(&plain, dir, typed);
     // The end of a loop alone (`done < ~/x/id.json`) hands what it reads to the loop.
     read.or_else(|| {
@@ -2535,9 +2557,32 @@ fn as_read(code: &str) -> Cow<'_, str> {
     }
 }
 
-/// Shell `line` without its substitutions, and `x` for each variable but the home's: what is left of it
-/// is spelled out ([`spelled_out`]).
-fn without_values(line: &str) -> String {
+/// Why the part of a shell `line` that is spelled out is refused typed for a folder it deletes, moves away
+/// or locks, where the script makes another part of the line at run time (`rm -rf ~/Documents "$OUT"`,
+/// `[ -n "$1" ] && rm -rf ~/Documents`): each such part counts as a name of its own. Not one that
+/// changes folder or sets the home itself, nor one with a relative path in a script that has `moved`.
+fn known_refusal(line: &str, dir: &Path, moved: bool) -> Option<String> {
+    if spelled_out(line) || has_word(line, &["cd", "pushd", "popd"]) || line.contains("HOME=") {
+        return None;
+    }
+    let with = |value: &str| {
+        let mut line = line.to_string();
+        for inner in creddump::cut_substitutions(&line, true).1 {
+            line = line.replace(&format!("$({inner})"), value);
+            line = line.replace(&format!("`{inner}`"), value);
+        }
+        let left = creddump::cut_substitutions(&line, true).1;
+        left.is_empty().then(|| without_values(&line, value))
+    };
+    if moved && has_relative(&with("/x")?) {
+        return None;
+    }
+    crate::gates::wipe::home_refusal(&with("x")?, dir)
+}
+
+/// Shell `line` without its substitutions, and `value` for each variable but the home's: what is left of
+/// it is spelled out ([`spelled_out`]).
+fn without_values(line: &str, value: &str) -> String {
     let line = creddump::cut_substitutions(line, true).0;
     let mut out = String::with_capacity(line.len());
     let mut rest = line.as_str();
@@ -2554,7 +2599,7 @@ fn without_values(line: &str) -> String {
         let name = after.get(..len).unwrap_or_default();
         match name.trim_matches(['{', '}']) {
             "HOME" => out.push_str(&rest[at..at + 1 + len]),
-            _ => out.push('x'),
+            _ => out.push_str(value),
         }
         rest = after.get(len..).unwrap_or_default();
     }

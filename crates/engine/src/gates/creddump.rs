@@ -69,7 +69,7 @@ mod beside;
 mod edits;
 mod finds;
 mod held;
-mod listed;
+pub(super) mod listed;
 mod output;
 mod project;
 pub(crate) mod records;
@@ -6376,6 +6376,9 @@ fn path_check(
             if let Some((hit, matched)) = word_hit(value, false, &cwds, Exempt::Solana) {
                 return Ok(Some((format!("assignment {hit}"), matched)));
             }
+        }
+        if let Some(hit) = finds::through_placed(cmd, &cwds, false) {
+            return Ok(Some(hit));
         }
         let tree = || tree_hit(cmd, &program, &cwds, dots);
         let hit = match writes.every {

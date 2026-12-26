@@ -292,9 +292,11 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         true => targets::line_links(&parsed, &start),
         false => LineLinks::default(),
     };
-    let own = match links.makes && tier < Tier::Medium {
-        true => own_links(&parsed, &start),
-        false => None,
+    let own = (links.makes && tier < Tier::Medium).then(|| own_links(&parsed, &start));
+    let own = own.map(|own| (secretpath::Made::with_links(&parsed, own.clone()), own));
+    let made = match links.makes {
+        true => secretpath::Made::with_links(&parsed, links.clone()),
+        false => secretpath::Made::default(),
     };
     let read = archive_links(&parsed, cwd);
     let line = Line {
@@ -302,6 +304,7 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         worst: &worst,
         names: &LineNames::of(&parsed),
         links: &links,
+        made: &made,
         own: own.as_ref(),
         read: &read,
     };
@@ -354,10 +357,60 @@ struct Line<'l> {
     names: &'l LineNames,
     /// What the line does to links.
     links: &'l LineLinks,
-    /// Below Medium, the links it makes itself ([`own_links`]); `None` where all of `links` do.
-    own: Option<&'l LineLinks>,
+    /// Where those of them lead that the line spells out.
+    made: &'l secretpath::Made,
+    /// Below Medium, the same of the links it makes itself ([`own_links`]); `None` where all count.
+    own: Option<&'l (secretpath::Made, LineLinks)>,
     /// The links the archives it unpacks hold ([`archive_links`]).
     read: &'l LineLinks,
+}
+
+impl Line<'_> {
+    /// Where `text`, for a command that runs in `dir`, is through the links the line makes: each place
+    /// that the line spells out ([`secretpath::Made::led`]); and else what follows the link, or the
+    /// `..` that steps back from it, which may be anywhere, with whether any name counts there. After
+    /// what an archive, a clone or typed code may make, only a name spelled out does. `itself`: the
+    /// command deletes or moves what `text` names, a link there and not what it leads to.
+    fn behind(
+        &self,
+        text: &targets::Text,
+        dir: Option<&Path>,
+        itself: bool,
+    ) -> (Vec<PathBuf>, Option<(PathBuf, bool)>) {
+        let Some(made) = text.made_parts(dir, self.links).into_iter().next() else {
+            return (Vec::new(), None);
+        };
+        if itself && made.rest.trim_matches('/').is_empty() {
+            return (Vec::new(), None);
+        }
+        let led = |made: &secretpath::Made| {
+            let led = made.led(text, dir).filter(|led| !led.is_empty())?;
+            Some(led.iter().flat_map(|led| led.paths(None)).collect())
+        };
+        if let Some(places) = led(self.made) {
+            return (places, None);
+        }
+        // None where a `..` steps back from the link: that is [`Scope::unplaced`]'s.
+        let path = targets::absolute(&text.text, dir);
+        let rest = path
+            .as_deref()
+            .and_then(|p| p.strip_prefix(&made.part).ok());
+        let rest = rest.map(|rest| {
+            let parts = rest.components();
+            let rest = parts.skip_while(|c| matches!(c, Component::ParentDir | Component::CurDir));
+            rest.collect()
+        });
+        match self.own {
+            None => (Vec::new(), rest.map(|rest| (rest, true))),
+            Some((made, own)) => match led(made) {
+                Some(places) => (places, rest.map(|rest| (rest, false))),
+                None => {
+                    let any = text.made_part(dir, own).is_some();
+                    (Vec::new(), rest.map(|rest| (rest, any)))
+                }
+            },
+        }
+    }
 }
 
 /// The most bytes read of a file a line sources (`nvm.sh` has 150 KB).
@@ -437,18 +490,13 @@ const UNPACKERS: &[&str] = &[
     "tar", "gtar", "bsdtar", "unzip", "7z", "7za", "7zz", "7zr", "cpio", "git",
 ];
 
-/// The links the line `parsed` makes other than by unpacking an archive or by git; `None` when it
-/// does neither.
-pub(crate) fn own_links(parsed: &shell::Parsed, start: &Scope) -> Option<LineLinks> {
-    let unpacks = |cmd: &SimpleCommand| UNPACKERS.contains(&cmd.program().as_str());
-    if !parsed.commands.iter().any(unpacks) {
-        return None;
-    }
-    let mut rest = parsed.clone();
-    for cmd in rest.commands.iter_mut().filter(|cmd| unpacks(cmd)) {
-        cmd.words = vec![Word::spelled("true")];
-    }
-    Some(targets::line_links(&rest, start))
+/// The links the line `parsed` makes itself. An unpacker, git, and code typed on a line that names no
+/// way to make one only may make some: they count for none here.
+pub(crate) fn own_links(parsed: &shell::Parsed, start: &Scope) -> LineLinks {
+    // Before any command is reached, `now` has all that the line does.
+    targets::LinksByThen::new(parsed, start, false)
+        .now()
+        .clone()
 }
 
 /// The links that the archives on disk hold which the line `parsed`, run in `cwd`, unpacks: where each
@@ -821,6 +869,21 @@ impl Target {
         };
         let unknown = unknown_places(word, kind, scope, homes, line.worst, line.names);
         places.extend(behind_an_unknown_link(word, scope));
+        // Through a link the line makes: where it says that the link leads, else after the link the
+        // rest may be anywhere ([`Line::behind`]).
+        let mut tails: Vec<(PathBuf, bool)> = Vec::new();
+        for text in &texts {
+            let dir = scope.dir.as_deref();
+            let (led, tail) = line.behind(text, dir, itself);
+            // A `..` after a link that leads to a known place steps back from that place.
+            let known = !led.is_empty() && tail.is_none();
+            let own = line.own.is_none_or(|(_, own)| own.makes);
+            let unplaced = scope.unplaced_of(text);
+            let unplaced = unplaced.filter(|(_, over_cap)| !known || *over_cap);
+            tails.extend(unplaced.map(|(tail, over_cap)| (tail, own || over_cap)));
+            places.extend(led);
+            tails.extend(tail);
+        }
         let places = places.into_iter().chain(unknown);
         let mut out: Vec<PathBuf> = match &names {
             None => places.collect(),
@@ -844,27 +907,6 @@ impl Target {
         };
         let read: Vec<PathBuf> = out.iter().flat_map(read).collect();
         out.extend(read);
-        // After a `..` that steps back from a name that is not there yet, on a line that may make a
-        // link, or after a part the line makes or re-points a link at, the rest may be anywhere.
-        // After what an archive or a clone may make, only a name spelled out counts
-        // ([`Line::own`]).
-        let dir = scope.dir.as_deref();
-        let after_made = texts.iter().filter_map(|t| {
-            let part = t.made_part(dir, line.links)?;
-            let path = targets::absolute(&t.text, dir)?;
-            let rest = path.strip_prefix(&part).ok()?;
-            let rest: PathBuf = rest
-                .components()
-                .skip_while(|c| matches!(c, Component::ParentDir | Component::CurDir))
-                .collect();
-            let any = line.own.is_none_or(|own| t.made_part(dir, own).is_some());
-            Some((rest, any))
-        });
-        let tails: Vec<(PathBuf, bool)> = texts
-            .iter()
-            .filter_map(|t| Some((scope.unplaced(t)?, true)))
-            .chain(after_made)
-            .collect();
         for (tail, any) in tails {
             let rests: Vec<PathBuf> = match &names {
                 None => vec![tail],
@@ -889,10 +931,10 @@ impl Target {
             | Target::Contents(word)
             | Target::Made(word, _) => word.text.clone(),
             Target::Into(word, sources) => {
-                let name = sources
-                    .first()
-                    .and_then(|s| Path::new(s.text.trim_end_matches('/')).file_name());
-                match name {
+                // A folder's contents (`dist/.`, `rsync dist/`) are not under its name there.
+                let contents = |s: &&Word| s.text.ends_with('/') || s.text.ends_with("/.");
+                let first = sources.first().filter(|s| !contents(s));
+                match first.and_then(|s| Path::new(&s.text).file_name()) {
                     Some(n) => format!(
                         "{}/{}",
                         word.text.trim_end_matches('/'),
@@ -2404,6 +2446,22 @@ mod tests {
         assert!(writes("rsync -a a/ host:l/").is_empty());
     }
 
+    /// After a `..` that steps back from a folder that is not there, typed code that names no link
+    /// makes only a name spelled out count below Medium.
+    #[test]
+    fn a_step_back_after_typed_code_counts_by_what_is_spelled_out() {
+        let proj = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let decided = |line: &str, tier: Tier| {
+            let line = format!("python3 -c 'print(1)' && {line}");
+            decide_bash(&line, &proj, &Policy::default(), tier).is_some()
+        };
+        let contents = "cp -r dist/. not-there-yet/..";
+        assert!(!decided(contents, Tier::Relaxed));
+        assert!(decided(contents, Tier::Medium));
+        let spelled = "cp k.txt not-there-yet/../authorized_keys";
+        assert!(decided(spelled, Tier::Relaxed));
+    }
+
     /// A delete or a move of a link takes the link, not the file in `~/.ssh` it leads to; through a
     /// linked folder, and with a slash after the link, it takes what is there.
     #[cfg(unix)]
@@ -2439,6 +2497,7 @@ mod tests {
                 worst: &homes,
                 names: &LineNames::of(&parsed),
                 links: &links,
+                made: &secretpath::Made::with_links(&parsed, links.clone()),
                 own: None,
                 read: &LineLinks::default(),
             };

@@ -6,9 +6,10 @@
 //! Archives: a plain or gzip tar (ustar names with their prefix, GNU long names, pax `path` and
 //! `linkpath`), and a zip, read from its end record and central directory (a link is an entry whose
 //! mode says so, made on a system the unpacker takes links from; its target is its content, stored or
-//! deflated). Another compression (xz, bzip2, zstd, lz4, compress) is not decoded: it reads as holding
-//! no link, a documented limit (issue #100). An archive read in part, at a cap or up to bytes the hook
-//! cannot read, gives the links found before that and says so ([`Entries::Links`]).
+//! deflated). A patch in git's format, read as text, adds links the same way ([`patch_links`]).
+//! Another compression (xz, bzip2, zstd, lz4, compress) is not decoded: it reads as holding no link, a
+//! documented limit (issue #100). An archive read in part, at a cap or up to bytes the hook cannot
+//! read, gives the links found before that and says so ([`Entries::Links`]).
 //!
 //! Renames: bsdtar's `-s /old/new/flags` and GNU tar's `--transform` (`--xform`), whose old part is
 //! a basic regular expression. The hook reads literals, `.`, bracket expressions, `*` and the `^`
@@ -102,6 +103,16 @@ pub(crate) enum Unpacker {
     Unzip,
     Tar,
     Ditto,
+    /// `git apply`, `git am` or `patch`, which make the links a patch in git's format adds.
+    Patch(PatchNames),
+}
+
+/// How an applied patch's paths are read: without their first `strip` parts, or their last one alone
+/// where the `patch` is given no `-p`; `reversed` with `-R`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PatchNames {
+    pub(crate) strip: Option<usize>,
+    pub(crate) reversed: bool,
 }
 
 impl Unpacker {
@@ -113,6 +124,7 @@ impl Unpacker {
             Unpacker::Unzip => matches!(host, 2 | 3 | 5 | 16 | 30),
             Unpacker::Tar => host == 3,
             Unpacker::Ditto => true,
+            Unpacker::Patch(_) => false,
         }
     }
 }
@@ -176,6 +188,16 @@ pub(crate) fn link_entries(archive: &Path, by: Unpacker, budget: &mut Budget) ->
 /// those are all, and the bytes it took. `None` when it cannot be read.
 fn links_of(archive: &Path, by: Unpacker, most: usize) -> Option<(Vec<LinkEntry>, bool, usize)> {
     let mut file = std::fs::File::open(archive).ok()?;
+    if let Unpacker::Patch(names) = by {
+        let mut text = Vec::new();
+        let size = file
+            .by_ref()
+            .take(most as u64)
+            .read_to_end(&mut text)
+            .ok()?;
+        let links = patch_links(&String::from_utf8_lossy(&text), names);
+        return Some((links, size < most, size));
+    }
     let mut magic = Vec::new();
     file.by_ref().take(8).read_to_end(&mut magic).ok()?;
     if by != Unpacker::Tar || magic.starts_with(b"PK") {
@@ -207,6 +229,175 @@ fn links_of(archive: &Path, by: Unpacker, most: usize) -> Option<(Vec<LinkEntry>
         }
         read => Some(read),
     }
+}
+
+/// The mode git gives a symbolic link in a patch.
+const LINK_MODE: &str = "120000";
+
+/// The links that the patch `text`, in git's format, adds or changes, each with what it points to: the
+/// one line of the link's content.
+pub(crate) fn patch_links(text: &str, names: PatchNames) -> Vec<LinkEntry> {
+    let mut out = Vec::new();
+    if !text.contains(LINK_MODE) {
+        return out;
+    }
+    let (file, line, headers) = match names.reversed {
+        false => ("+++ ", '+', ["new file mode ", "new mode "]),
+        true => ("--- ", '-', ["deleted file mode ", "old mode "]),
+    };
+    let (mut link, mut path, mut content) = (false, None, false);
+    for text in text.lines() {
+        let mode = |header: &&str| text.strip_prefix(*header) == Some(LINK_MODE);
+        if text.starts_with("diff --git ") {
+            (link, path, content) = (false, None, false);
+        } else if content {
+            if let (true, Some(to), Some(name)) = (link, text.strip_prefix(line), &path) {
+                out.push((String::clone(name), to.to_string()));
+                link = false;
+            }
+        } else if headers.iter().any(mode)
+            || text.starts_with("index ") && text.ends_with(LINK_MODE)
+        {
+            link = true;
+        } else if let Some(name) = text.strip_prefix(file) {
+            path = patched_name(name, names.strip);
+        } else if text.starts_with("@@") {
+            content = true;
+        }
+    }
+    out
+}
+
+/// The path `name` of a patch as it is applied; `None` for `/dev/null` and one with too few parts.
+fn patched_name(name: &str, strip: Option<usize>) -> Option<String> {
+    let name = name.split('\t').next()?.trim_matches('"');
+    if name == "/dev/null" {
+        return None;
+    }
+    match strip {
+        Some(0) => Some(name.to_string()),
+        Some(strip) => name.splitn(strip + 1, '/').nth(strip).map(str::to_string),
+        None => name.rsplit('/').next().map(str::to_string),
+    }
+}
+
+/// What a `git apply`, `git am` or `patch` applies ([`patch_line`]).
+pub(crate) struct Patch {
+    /// The patches it names; none where it reads one from its input.
+    pub(crate) files: Vec<shell::Word>,
+    pub(crate) into: shell::Word,
+    pub(crate) names: PatchNames,
+}
+
+/// The patches `cmd` applies to the files on disk; `None` for one that only checks or shows them, and
+/// for any other command.
+pub(crate) fn patch_line(cmd: &SimpleCommand) -> Option<Patch> {
+    let mut words = cmd.words.iter().skip(1);
+    let program = cmd.program();
+    let git = program == "git";
+    // The folder it starts in, and options that take the next word.
+    let mut base: Option<shell::Word> = None;
+    let valued: &[&str] = match (git, program.as_str()) {
+        (true, _) => {
+            loop {
+                match words.next()?.text.as_str() {
+                    "-C" => base = words.next().cloned(),
+                    "-c" | "--git-dir" | "--work-tree" | "--namespace" => drop(words.next()),
+                    "apply" | "am" => break,
+                    word if word.starts_with('-') => {}
+                    _ => return None,
+                }
+            }
+            &["--exclude", "--include", "--whitespace", "--patch-format"]
+        }
+        (_, "patch" | "gpatch") => &[
+            "-B",
+            "-D",
+            "-F",
+            "-g",
+            "-o",
+            "-r",
+            "-V",
+            "-Y",
+            "-z",
+            "--output",
+            "--reject-file",
+            "--suffix",
+        ],
+        _ => return None,
+    };
+    let mut names = PatchNames {
+        strip: git.then_some(1),
+        reversed: false,
+    };
+    let (mut files, mut named, mut folder) = (Vec::new(), None, None);
+    let mut options = true;
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if !options || !text.starts_with('-') || text == "-" {
+            files.push(word.clone());
+            continue;
+        }
+        let attached = |option: &str| {
+            let rest = text.strip_prefix(option).filter(|rest| !rest.is_empty());
+            rest.map(|rest| shell::Word::spelled(rest.trim_start_matches('=')))
+        };
+        match text {
+            "--" => options = false,
+            "--check"
+            | "--stat"
+            | "--numstat"
+            | "--summary"
+            | "--cached"
+            | "--dry-run"
+            | "--abort"
+            | "--skip"
+            | "--quit"
+            | "--show-current-patch" => return None,
+            "-R" | "--reverse" => names.reversed = true,
+            "-p" | "--strip" => names.strip = words.next().and_then(|w| w.text.parse().ok()),
+            "--directory" => folder = words.next().cloned(),
+            "-d" if !git => folder = words.next().cloned(),
+            "-i" | "--input" if !git => named = words.next().cloned(),
+            _ if valued.contains(&text) => drop(words.next()),
+            _ => {
+                if let Some(strip) = attached("--strip=").or_else(|| attached("-p")) {
+                    names.strip = strip.text.parse().ok();
+                } else if let Some(at) = attached("--directory=") {
+                    folder = Some(at);
+                } else if let Some(at) = attached("-d").filter(|_| !git) {
+                    folder = Some(at);
+                } else if let Some(file) = attached("--input=").or_else(|| attached("-i")) {
+                    named = named.or((!git).then_some(file));
+                }
+            }
+        }
+    }
+    if !git {
+        // `patch [original [patchfile]]`
+        files = named
+            .or_else(|| files.get(1).cloned())
+            .into_iter()
+            .collect();
+    }
+    let below = |base: &Option<shell::Word>, word: shell::Word| match base {
+        Some(base) if !word.text.starts_with(['/', '~', '$']) => {
+            shell::Word::spelled(&format!("{}/{}", base.text, word.text))
+        }
+        _ => word,
+    };
+    // `patch -d` goes into the folder first, `git apply --directory` only puts it before the names.
+    let base = if git { base } else { folder.clone() };
+    let into = match git {
+        true => below(&base, folder.unwrap_or_else(|| shell::Word::spelled("."))),
+        false => folder.unwrap_or_else(|| shell::Word::spelled(".")),
+    };
+    files.retain(|word| word.text != "-");
+    Some(Patch {
+        files: files.into_iter().map(|word| below(&base, word)).collect(),
+        into,
+        names,
+    })
 }
 
 /// The deflate stream of the gzip member `raw` (RFC 1952): past its header and optional fields.
@@ -1394,6 +1585,80 @@ pub(crate) fn unzip_file(path: &Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_in_gits_format_gives_the_links_it_adds() {
+        let add =
+            "diff --git a/d/l b/d/l\nnew file mode 120000\nindex 0..1\n--- /dev/null\n+++ b/d/l\n\
+                   @@ -0,0 +1 @@\n+../to\n\\ No newline at end of file\n";
+        let change =
+            "diff --git a/l b/l\nindex 1..2 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-old\n+new\n";
+        let plain =
+            "diff --git a/f b/f\nnew file mode 100644\n--- /dev/null\n+++ b/f\n@@ -0,0 +1,2 @@\n\
+                     +new file mode 120000\n+x\n";
+        let names = |strip, reversed| PatchNames { strip, reversed };
+        let links = |text: &str, names| {
+            let links = patch_links(text, names).into_iter();
+            links
+                .map(|(name, to)| format!("{name}>{to}"))
+                .collect::<Vec<_>>()
+        };
+        let forward = names(Some(1), false);
+        assert_eq!(links(add, forward), ["d/l>../to"]);
+        assert_eq!(links(add, names(Some(2), false)), ["l>../to"]);
+        assert_eq!(links(add, names(Some(0), false)), ["b/d/l>../to"]);
+        assert_eq!(links(add, names(None, false)), ["l>../to"]);
+        assert_eq!(links(change, forward), ["l>new"]);
+        assert_eq!(links(change, names(Some(1), true)), ["l>old"]);
+        assert_eq!(
+            links(&format!("{plain}{add}{change}"), forward),
+            ["d/l>../to", "l>new"]
+        );
+        // What a file holds is no header, and undoing an addition makes no link.
+        assert!(links(plain, forward).is_empty());
+        assert!(links(add, names(Some(1), true)).is_empty());
+    }
+
+    #[test]
+    fn what_applies_a_patch_is_told_from_what_only_shows_it() {
+        let read = |line: &str| {
+            let parsed = shell::parse(line);
+            let patch = patch_line(&parsed.commands[0])?;
+            let files: Vec<&str> = patch.files.iter().map(|w| w.text.as_str()).collect();
+            let names = patch.names;
+            let strip = names
+                .strip
+                .map_or("-".to_string(), |strip| strip.to_string());
+            Some(format!(
+                "{} in {} p{strip} {}",
+                files.join(","),
+                patch.into.text,
+                names.reversed
+            ))
+        };
+        for (line, want) in [
+            (
+                "git apply a.patch b.patch",
+                Some("a.patch,b.patch in . p1 false"),
+            ),
+            (
+                "git -C d apply -p2 -R a.patch",
+                Some("d/a.patch in d/. p2 true"),
+            ),
+            ("git apply --directory=d --index -", Some(" in d p1 false")),
+            ("git am --3way a.patch", Some("a.patch in . p1 false")),
+            ("patch -p1", Some(" in . p1 false")),
+            ("patch f a.patch", Some("a.patch in . p- false")),
+            ("patch -d d -i a.patch", Some("d/a.patch in d p- false")),
+            ("git apply --check a.patch", None),
+            ("git am --abort", None),
+            ("git stash apply", None),
+            ("git log -p", None),
+            ("patch --dry-run -p1", None),
+        ] {
+            assert_eq!(read(line).as_deref(), want, "{line}");
+        }
+    }
 
     /// A ustar header for `name`, of `kind`, pointing to `link`, before `size` bytes.
     fn tar_header(name: &str, kind: u8, link: &str, size: usize) -> Vec<u8> {

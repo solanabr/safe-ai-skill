@@ -1,8 +1,8 @@
 //! The lines of the scripts a line runs that would be refused typed for what cannot be had back: the
 //! home folder and its folders, deleted, moved away or locked, safe-ai-skill's own files and Claude
 //! Code's transcripts, the default wallet and keypairs. A finding asks at Relaxed and Medium and is
-//! denied at High and in a headless run, named by the file and its line. A line the code makes at run
-//! time is not judged, nor is anything only asked about typed.
+//! denied at High and in a headless run, named by the file and its line. A line of which the code makes
+//! a part at run time is judged by the rest, and nothing only asked about typed is a finding.
 
 mod common;
 
@@ -139,6 +139,55 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "bash g.sh",
         "line 2 runs `rm -rf ~/.claude/plugins/data/safe-ai-skill-stbr`",
     ),
+    // Another part of the line is made at run time.
+    (
+        "t.sh",
+        "#!/bin/bash\nrm -rf ~/Documents \"$OUT\" $(ls old)\n",
+        "bash t.sh",
+        "line 2 runs `rm -rf ~/Documents \"$OUT\" $(ls old)`",
+    ),
+    (
+        "u.sh",
+        "#!/bin/bash\n[ -n \"$1\" ] && rm -rf \"$HOME/Documents\"\n",
+        "bash u.sh x",
+        "line 2 runs `[ -n \"$1\" ] && rm -rf \"$HOME/Documents\"`",
+    ),
+    (
+        "v.sh",
+        "#!/bin/bash\ncd \"$1\"\nmv ~/Documents \"$BACKUP\"\n",
+        "bash v.sh x",
+        "line 3 runs `mv ~/Documents \"$BACKUP\"`",
+    ),
+    (
+        "x.py",
+        "import os, subprocess, sys\nsubprocess.run([\"rm\", \"-rf\", os.path.expanduser(\"~/Documents\"), sys.argv[1]])\n",
+        "python3 x.py x",
+        "line 2 runs `rm -rf ~/Documents …`",
+    ),
+    (
+        "x.js",
+        "const fs = require(\"fs\"), os = require(\"os\");\nfs.renameSync(os.homedir() + \"/Documents\", process.argv[2]);\n",
+        "node x.js x",
+        "line 2 runs `mv ~/Documents …`",
+    ),
+    (
+        "y.js",
+        "const { execSync } = require(\"child_process\");\nexecSync(`rm -rf ~/Documents ${process.argv[2]}`);\n",
+        "node y.js x",
+        "line 2 runs `rm -rf ~/Documents …`",
+    ),
+    (
+        "x.pl",
+        "system(\"rm -rf ~/Documents $ARGV[0]\");\n",
+        "perl x.pl x",
+        "line 1 runs `rm -rf ~/Documents …`",
+    ),
+    (
+        "x.rb",
+        "system(\"rm -rf ~/Documents #{ARGV[0]}\")\n",
+        "ruby x.rb x",
+        "line 1 runs `rm -rf ~/Documents …`",
+    ),
 ];
 
 #[test]
@@ -211,6 +260,27 @@ const NOT_FOUND: &[(&str, &str, &str)] = &[
         "s.sh",
         "#!/bin/bash\nassert_eq \"yes\" \"$(python3 -c 'import json, sys\nprint(\"yes\" if \"Read(**/*-keypair.json)\" in json.load(open(sys.argv[1]))[\"permissions\"][\"deny\"] else \"no\")' \"$FW\")\" \\\n  \"the rule stays\"\n",
         "bash s.sh",
+    ),
+    // The part made at run time is what counts, or where it goes.
+    (
+        "w.sh",
+        "#!/bin/bash\nrm -rf \"$HOME/$DIR\" ~/.cache/$APP \"${XDG_CACHE_HOME:-$HOME/.cache}/app-$V\"\nrm -rf ~/$(basename \"$1\")\ncd $(mktemp -d) && rm -rf *\ntar czf \"$OUT\" ~/Documents && rm -rf ~/Documents/old-$D\nrm -rf \"$HOME/.config/nvim\" && ln -s \"$DOTFILES/nvim\" \"$HOME/.config/nvim\"\nHOME=\"$T\" sh -c 'rm -rf ~/Documents'\ncd \"$1\" && rm -rf ../../old\nmv ~/Documents/a.txt \"$OUT\"; cp -R ~/Documents \"$OUT\"\nrm -f \"$HOME/Desktop/$NAME.app\" \"$HOME/Downloads/$NAME.dmg\"\n",
+        "bash w.sh x",
+    ),
+    (
+        "z.py",
+        "import os, shutil, subprocess, sys\nhome = os.path.expanduser(\"~\")\nshutil.rmtree(os.path.join(home, sys.argv[1]))\nshutil.rmtree(os.path.join(home, \".cache\", sys.argv[1]))\nshutil.rmtree(os.path.join(os.path.expanduser(\"~\"), *sys.argv[1:]))\nsubprocess.run([\"rm\", \"-rf\"] + sys.argv[1:])\nsubprocess.run([\"rm\", \"-rf\", *sys.argv[1:]])\nsubprocess.run([\"cp\", \"-R\", os.path.expanduser(\"~/Documents\"), sys.argv[1]])\nsubprocess.run([\"tar\", \"czf\", sys.argv[1], os.path.expanduser(\"~/Documents\")])\nos.rename(sys.argv[1], os.path.expanduser(\"~/Documents/a.txt\"))\nshutil.move(os.path.expanduser(\"~/Documents/a.txt\"), sys.argv[1])\nsubprocess.run(f\"cd {sys.argv[1]} && rm -rf *\", shell=True)\nsubprocess.run([\"rsync\", \"-a\", \"--delete\", os.path.expanduser(\"~/Documents/\"), sys.argv[1]])\n",
+        "python3 z.py x",
+    ),
+    (
+        "z.js",
+        "const { execSync, spawnSync } = require(\"child_process\");\nconst fs = require(\"fs\"), os = require(\"os\"), path = require(\"path\");\nfs.rmSync(path.join(os.homedir(), process.argv[2]), { recursive: true });\nfs.rmSync(path.join(os.homedir(), \".cache\", process.argv[2]), { recursive: true });\nfs.rmSync(path.join(os.homedir(), ...process.argv.slice(2)), { recursive: true });\nexecSync(`rm -rf ${process.argv[2]}/*`);\nexecSync(`rm -rf \"${path.join(os.homedir(), process.argv[2])}\"`);\nexecSync(`rm -rf ${os.homedir()}/${process.argv[2]}`);\nspawnSync(\"rm\", [\"-rf\", ...process.argv.slice(2)]);\nfs.cpSync(os.homedir() + \"/Documents\", process.argv[2], { recursive: true });\nfs.renameSync(process.argv[2], os.homedir() + \"/Documents/a.txt\");\n",
+        "node z.js x",
+    ),
+    (
+        "z.pl",
+        "system(\"rm -rf $ENV{HOME}/$ARGV[0]\");\nsystem(\"rm\", \"-rf\", \"$ENV{HOME}/.cache/$ARGV[0]\");\n",
+        "perl z.pl x",
     ),
 ];
 

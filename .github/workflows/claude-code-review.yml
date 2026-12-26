@@ -58,7 +58,7 @@ jobs:
             through solana-ai-kit, and it guards keypairs, seed phrases and mainnet actions, so a gate
             that lets a call through by mistake ships to every session that runs it.
 
-            First read README.md, SECURITY.md (Known holes, Design guarantees), docs/tiers.md and the
+            First read README.md, SECURITY.md (Known limits, Design guarantees), docs/tiers.md and the
             top of CHANGELOG.md. If the PR body says "Closes #N", read issue #N (gh issue view N) and
             its comments (later comments often correct the issue body), then check the diff meets each
             acceptance item. Say which items are unmet. A PR that says "Part of #N" only has to meet

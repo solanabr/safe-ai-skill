@@ -721,6 +721,9 @@ pub(super) struct Started {
     /// from 1 (a string run as code, or a call of a function of the code's own: where that stands):
     /// what a script file's lines are judged by (`super::code_findings`).
     pub(super) numbered: Vec<(usize, Rebuilt)>,
+    /// The launched line of each start whose line is not known, for the part of it that is, with
+    /// the line of the code it stands on.
+    pub(super) partly: Vec<(usize, String)>,
 }
 
 /// Most texts [`started`] keeps; past it the one read first is read again when asked for.
@@ -749,19 +752,24 @@ pub(super) fn started(code: &str, tongue: Tongue) -> Rc<Started> {
         Some(kind) => {
             let read = read_starts(code, kind);
             let starts = program_starts(&read, kind);
-            let (lines, launched, numbered) = lines_of(&read, kind, &starts);
+            let (lines, launched, numbered, partly) = lines_of(&read, kind, &starts);
             Started {
                 read,
                 starts,
                 lines,
                 launched,
                 numbered,
+                partly,
             }
         }
         None => {
             let starts = super::perl_ruby::starts(code, tongue);
             let ends = line_starts(code);
             Started {
+                partly: starts
+                    .iter()
+                    .filter_map(|s| Some((line_of(&ends, s.span.start), s.partly()?)))
+                    .collect(),
                 numbered: starts
                     .iter()
                     .filter_map(|s| Some((line_of(&ends, s.span.start), s.known.clone()?)))
@@ -809,17 +817,30 @@ fn line_of(starts: &[usize], at: usize) -> usize {
     starts.partition_point(|&start| start <= at) + 1
 }
 
-/// The known lines, the launched ones ([`Started::launched`]) and the known
-/// ones with their lines ([`Started::numbered`]) of `code`, whose program starts are `starts`.
+/// Each with the line of the code it stands on, from 1.
+type Numbered<T> = Vec<(usize, T)>;
+
+/// The known lines, the launched ones ([`Started::launched`]), the known ones with their lines
+/// ([`Started::numbered`]) and the others with theirs ([`Started::partly`]) of `code`, whose program
+/// starts are `starts`.
 fn lines_of(
     code: &str,
     kind: Kind,
     starts: &[Start],
-) -> (Vec<Rebuilt>, Vec<String>, Vec<(usize, Rebuilt)>) {
+) -> (
+    Vec<Rebuilt>,
+    Vec<String>,
+    Numbered<Rebuilt>,
+    Numbered<String>,
+) {
     let ends = line_starts(code);
     let mut numbered: Vec<(usize, Rebuilt)> = starts
         .iter()
         .filter_map(|start| Some((line_of(&ends, start.span.start), start.known.clone()?)))
+        .collect();
+    let mut partly: Vec<(usize, String)> = starts
+        .iter()
+        .filter_map(|start| Some((line_of(&ends, start.span.start), start.partly()?)))
         .collect();
     let mut lines: Vec<Rebuilt> = starts
         .iter()
@@ -863,6 +884,7 @@ fn lines_of(
                 .rev()
                 .find(|(begin, _)| *begin <= start.span.start)
                 .map_or(1, |(_, line)| *line);
+            partly.extend(start.partly().map(|launched| (line, launched)));
             numbered.extend(start.known.clone().map(|known| (line, known)));
             if !start.file {
                 lines.extend(start.known);
@@ -870,7 +892,7 @@ fn lines_of(
             launched.extend(start.launched);
         }
     }
-    (lines, launched, numbered)
+    (lines, launched, numbered, partly)
 }
 
 /// A program start of code: where it stands, its line as typed where every part of it is known
@@ -888,6 +910,11 @@ pub(super) struct Start {
 }
 
 impl Start {
+    /// Its launched line where that is not known as a whole.
+    fn partly(&self) -> Option<String> {
+        self.launched.clone().filter(|_| self.known.is_none())
+    }
+
     /// The start at `span` of the line `parts` make, where it is read.
     pub(super) fn of(span: Range<usize>, parts: Option<LineParts>) -> Start {
         Start {

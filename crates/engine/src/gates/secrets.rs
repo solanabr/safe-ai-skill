@@ -2637,12 +2637,61 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
             }
             return;
         }
-        if let Some(unpacking) = unpacking(cmd) {
-            let places = named(&unpacking.into);
+        let unpacks = unpackings(cmd, scope, cwd);
+        let any = !unpacks.is_empty();
+        for (unpacking, picked) in unpacks {
+            let mut places = named(&unpacking.into);
             let placing = unpacking.placing.as_ref();
-            let piped = unpacking.archives.is_empty();
+            let piped = unpacking.archives.is_empty() && picked.is_none();
             let source = at.and_then(|at| feeds.get(at).copied().flatten());
-            let named_archives: Vec<PathBuf> = unpacking.archives.iter().flat_map(&named).collect();
+            let patch = matches!(unpacking.by, unpack::Unpacker::Patch(_));
+            // Whether a finder's folders hold more than the hook looks at.
+            let cut = std::cell::Cell::new(picked.as_ref().is_some_and(|picked| !picked.all));
+            let handed = |word: &Word| {
+                let mut found = named(word);
+                if word.text.contains(['$', '`']) {
+                    let from = dir.unwrap_or(cwd);
+                    let at = at.unwrap_or_default();
+                    let (texts, all) = creddump::listed::archives(parsed, at, word, from);
+                    cut.set(cut.get() || !all);
+                    let paths = texts
+                        .iter()
+                        .filter_map(|t| targets::absolute(t, Some(from)));
+                    // A listing of a folder names what is in it; a pattern that nothing matches, and that
+                    // the line writes nothing for, names no archive.
+                    let made = |pattern: &Path| {
+                        let pattern = glob::Pattern::new(&pattern.to_string_lossy());
+                        pattern.is_ok_and(|p| written.iter().any(|file| p.matches_path(file)))
+                    };
+                    let paths = paths.map(|path| match crate::localfs::is_dir(&path) {
+                        true => path.join("*"),
+                        false => path,
+                    });
+                    found.extend(paths.filter(|path| {
+                        let text = path.to_string_lossy();
+                        !targets::is_pattern(&text)
+                            || made(path)
+                            || !targets::matched(&text, None).is_empty()
+                    }));
+                }
+                found
+            };
+            let named_archives: Vec<PathBuf> = match &picked {
+                Some(picked) => picked.files.clone(),
+                None => unpacking.archives.iter().flat_map(handed).collect(),
+            };
+            if let Some(picked) = &picked {
+                if picked.beside {
+                    let folders = picked.files.iter().filter_map(|file| file.parent());
+                    let text = &unpacking.into.text;
+                    let into = folders.filter_map(|folder| targets::absolute(text, Some(folder)));
+                    places = into.collect();
+                }
+            }
+            if later && cut.get() {
+                let places = places.iter().cloned();
+                unseen.extend(places.map(|p| (p, Unseen::TooLarge)));
+            }
             // What a pipe hands it, or the archive that the line packed before.
             let given = match piped {
                 true => source.and_then(|source| sent.get(&source)),
@@ -2676,10 +2725,10 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
                         }
                     }
                 }
-                return;
+                continue;
             }
             if !later {
-                return;
+                continue;
             }
             let mut archives = named_archives;
             if piped {
@@ -2689,9 +2738,19 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
                     archives.extend(piped_in.into_iter().flatten().cloned());
                 }
                 // Another program's output, which the hook does not see (`curl … | tar -x`).
-                if archives.is_empty() && source.is_some() {
+                if archives.is_empty() && source.is_some() && !patch {
                     let places = places.iter().cloned();
                     unseen.extend(places.map(|p| (p, Unseen::Fetched)));
+                }
+            }
+            if let unpack::Unpacker::Patch(names) = unpacking.by {
+                // One the line itself spells (`git apply <<'EOF'`), or writes before.
+                let typed =
+                    |file: &PathBuf| written.contains(file) || !crate::localfs::is_file(file);
+                if archives.is_empty() || archives.iter().any(typed) {
+                    let links = unpack::patch_links(&parsed.source, names);
+                    let read = unpack::Entries::Links { links, all: true };
+                    out.extend(restored_entries(read, false, &places, placing).links);
                 }
             }
             for archive in as_unpacked(archives, &copies) {
@@ -2704,8 +2763,11 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
                 let restored = restored_entries(read, fetched, &places, placing);
                 out.extend(restored.links);
                 unread.extend(restored.unread);
-                unseen.extend(restored.unseen);
+                // A patch the hook cannot see is text, which holds a link only by intent.
+                unseen.extend(restored.unseen.into_iter().filter(|_| !patch));
             }
+        }
+        if any {
             return;
         }
         let copy = copy_args(cmd);
@@ -2883,7 +2945,46 @@ fn packing(cmd: &SimpleCommand) -> Option<(Packed, Option<unpack::Unpack>)> {
     Some((packed, unpack::Unpack::of_tar(&words[1..])))
 }
 
-/// What `cmd` unpacks: a tar, a pax, a cpio, an unzip, a `ditto -x -k` or `python3 -m tarfile -e`.
+/// The files a finder hands an unpacker it runs ([`unpackings`]).
+struct Picked {
+    files: Vec<PathBuf>,
+    /// Whether the hook looked at all there is below its starts.
+    all: bool,
+    /// Each is unpacked beside itself (`-execdir`).
+    beside: bool,
+}
+
+/// What `cmd`, which sees `scope`, unpacks ([`unpacking`]), itself or by the programs a finder runs on
+/// what it picks (`find . -name '*.tar' -exec tar xf {} \;`).
+fn unpackings(
+    cmd: &SimpleCommand,
+    scope: &crate::gates::targets::Scope,
+    cwd: &Path,
+) -> Vec<(Unpacking, Option<Picked>)> {
+    if let Some(unpacking) = unpacking(cmd) {
+        return vec![(unpacking, None)];
+    }
+    let beside = |w: &Word| matches!(w.text.as_str(), "-execdir" | "-okdir");
+    let mut out = Vec::new();
+    for handed in crate::gates::finddelete::handed(cmd, scope) {
+        let Some(words) = handed.run else { continue };
+        let ran = SimpleCommand {
+            words,
+            ..cmd.clone()
+        };
+        if let Some(unpacking) = unpacking(&ran) {
+            let dir = scope.dir.as_deref().unwrap_or(cwd);
+            let (files, all) = creddump::listed::picked(cmd, &handed.picks, dir);
+            let beside = cmd.words.iter().any(beside);
+            let picked = Picked { files, all, beside };
+            out.push((unpacking, Some(picked)));
+        }
+    }
+    out
+}
+
+/// What `cmd` unpacks: a tar, a pax, a cpio, an unzip, a `ditto -x -k`, `python3 -m tarfile -e`, or a
+/// patch it applies.
 fn unpacking(cmd: &SimpleCommand) -> Option<Unpacking> {
     use unpack::Unpacker;
     let args = cmd.words.get(1..).unwrap_or_default();
@@ -2934,6 +3035,12 @@ fn unpacking(cmd: &SimpleCommand) -> Option<Unpacking> {
             into: into.clone(),
             placing: plain,
             by: Unpacker::Ditto,
+        }),
+        "git" | "patch" | "gpatch" => unpack::patch_line(cmd).map(|patch| Unpacking {
+            archives: patch.files,
+            into: patch.into,
+            placing: plain,
+            by: Unpacker::Patch(patch.names),
         }),
         python if python.starts_with("python") => {
             unpack::tarfile_line(args).map(|(archive, into)| Unpacking {

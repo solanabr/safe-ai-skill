@@ -15,6 +15,7 @@
 //!   and [`UP`] from a folder below it. **[`SERVERS`]** keep running during [`WHILE_IT_RUNS`].
 //! - **[`VERSIONS`] and [`WITH_IT`]** are combined: a name that a command prints, and folders, files and
 //!   tags of that name.
+//! - **[`SEARCHES`]** look for [`CODE_TERMS`]: code whose name ends as an env file's does.
 //! - **[`PENDING`]** holds lines that are not silent yet, each with the decision that changes it. They
 //!   are printed, not asserted; move a line to [`ROWS`] when its change lands.
 //!
@@ -1292,6 +1293,33 @@ const WITH_IT: &[&str] = &[
     "gh release create \"v$V\" out/app.tgz --generate-notes",
 ];
 
+/// Searches in the project's code; `<>` is one of [`CODE_TERMS`].
+const SEARCHES: &[&str] = &[
+    "rg '<>'",
+    "rg -n '<>' app/src",
+    "rg -c -- '<>' docs/guide.md",
+    "rg -l '<>' | xargs wc -l",
+    "grep -rn '<>' .",
+    "grep -rnE '<>' app programs",
+    "grep -c '<>' app/src/index.ts",
+    "git grep -n '<>'",
+    "git grep -n '<>' -- app",
+    "sed -n '/<>/p' app/src/index.ts",
+    "awk '/<>/' app/src/index.ts",
+];
+
+/// Patterns that name code, not an env file.
+const CODE_TERMS: &[&str] = &[
+    "AnchorProvider\\.env",
+    "AnchorProvider.env()",
+    "process\\.env",
+    "process.env",
+    "import\\.meta\\.env",
+    "config\\.env\\(",
+    "\\.env\\b",
+    "\\.env",
+];
+
 /// Lines that are not silent yet, each with the decision that changes it.
 const PENDING: &[(&str, &str)] = &[];
 
@@ -1834,6 +1862,19 @@ fn a_name_that_a_command_prints_is_an_ordinary_name() {
         })
         .collect();
     World::new("version", true, true).assert_silent(&lines);
+}
+
+#[test]
+fn a_search_for_code_that_reads_the_environment_is_silent() {
+    let lines: Vec<String> = CODE_TERMS
+        .iter()
+        .flat_map(|term| {
+            SEARCHES
+                .iter()
+                .map(move |search| search.replace("<>", term))
+        })
+        .collect();
+    World::new("search", true, true).assert_silent(&lines);
 }
 
 /// Prints what the lines of [`PENDING`] get.

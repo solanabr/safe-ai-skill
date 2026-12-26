@@ -191,6 +191,12 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "target `prune`",
         "line 38 runs `rm -rf $HOME/Documents`",
     ),
+    (
+        "make clean BUILD=~/Documents",
+        "Makefile",
+        "target `clean`",
+        "line 20 runs `rm -rf ~/Documents ",
+    ),
 ];
 
 /// The everyday ones, and what is no script of the file.

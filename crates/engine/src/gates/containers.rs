@@ -227,10 +227,10 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         true => targets::line_links(&parsed, &start),
         false => LineLinks::default(),
     };
-    // What an archive or a clone makes is most often ordinary folders and files: below Medium it
-    // counts as those, and at every tier for a `cd ..` out of one.
+    // What an archive, a clone or typed code makes is most often ordinary folders and files: below
+    // Medium it counts as those, and at every tier for a `cd ..` out of one.
     let own = match links_may {
-        true => sshdir::own_links(&parsed, &start).unwrap_or_else(|| all.clone()),
+        true => sshdir::own_links(&parsed, &start),
         false => LineLinks::default(),
     };
     let links = match tier < Tier::Medium {
@@ -1319,7 +1319,8 @@ struct Here<'a> {
     links: &'a LineLinks,
     /// A command of the line may make a link ([`targets::may_make_links`]).
     links_may: bool,
-    /// The links it makes other than by unpacking an archive or by git ([`sshdir::own_links`]).
+    /// The links it makes itself, not those that what it unpacks, clones or runs may make
+    /// ([`sshdir::own_links`]).
     own: &'a LineLinks,
     /// The folder may be a link the line makes, for a `cd ..` out of it
     /// ([`targets::may_link_around_containers`]).
