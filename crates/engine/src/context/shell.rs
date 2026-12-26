@@ -62,6 +62,7 @@ pub(crate) use output::holds_codes;
 use output::{settled, SILENT};
 pub(crate) use skip::{code_end, expanded};
 pub(crate) use variables::claude_temps;
+pub(crate) use variables::list_words;
 #[cfg(test)]
 pub(crate) use variables::with_claude_temp;
 pub use variables::{

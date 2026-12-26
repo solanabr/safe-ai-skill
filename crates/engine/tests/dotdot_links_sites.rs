@@ -384,6 +384,56 @@ fn a_container_host_path_through_a_link_and_dotdot_is_the_place_it_mounts() {
     assert_ne!(w.bash(&unplaced), "", "{unplaced}");
 }
 
+/// A mount of a credential store reached through a link, or from a folder a `cd` goes to, gets what
+/// the same mount spelled out gets, a refusal at every tier but Off. One that only may be a store, and
+/// one a compose file spells, still ask below High.
+#[test]
+fn a_store_mounted_through_a_link_or_a_cd_is_judged_as_spelled_out() {
+    let w = World::new("sites-store-mounts");
+    let t = w.temp.display();
+    std::os::unix::fs::symlink(w.home.join(".ssh"), w.temp.join("sshl")).unwrap();
+    std::os::unix::fs::symlink(&w.home, w.temp.join("hl")).unwrap();
+    std::fs::write(
+        w.proj.join("store.yml"),
+        "services:\n  s:\n    image: busybox\n    volumes:\n      - ~/.ssh:/k\n",
+    )
+    .unwrap();
+    let spelled = "docker run --rm -v ~/.ssh:/k alpine true";
+    let mut wrong = Vec::new();
+    for tier in ssh_tiers() {
+        let want = w.bash_at(tier, spelled);
+        assert_eq!(want.is_empty(), tier == Tier::Off, "{tier:?}: {spelled}");
+        for through in [
+            format!("docker run --rm -v {t}/sshl:/k alpine true"),
+            "docker run --rm -v \"$TMPDIR\"/hl/.ssh:/k alpine true".to_string(),
+            format!("docker run --rm -v {t}/link/../.ssh:/k alpine true"),
+            format!("docker run --rm --mount type=bind,src={t}/sshl,dst=/k alpine true"),
+            format!("cd {t}/link/.. && docker run --rm -v ./.ssh:/k alpine true"),
+            format!("cd {t}/hl && docker run --rm -v \"$PWD\"/.ssh:/k alpine true"),
+            "cd && docker run --rm -v ./.ssh:/k alpine true".to_string(),
+        ] {
+            let got = w.bash_at(tier, &through);
+            println!("{tier:?} {got:5} (spelled out: {want:5}) {through}");
+            if got != want {
+                wrong.push(format!("{tier:?}: {through}: {got:?}, want {want:?}"));
+            }
+        }
+        if matches!(tier, Tier::Relaxed | Tier::Medium) {
+            for asked in [
+                "docker run --rm -v \"$SAS_SITES_NOT_SET\"/.ssh:/k alpine true",
+                "docker compose -f store.yml up -d",
+            ] {
+                let got = w.bash_at(tier, asked);
+                println!("{tier:?} {got:5} {asked}");
+                if got != "ask" {
+                    wrong.push(format!("{tier:?}: {asked}: {got:?}, want \"ask\""));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// git folds a pathspec's `..` as text: `git add klink/../x.pem` stages the project's `x.pem`, a
 /// private key, not the certificate beside the link's target, and `klink/../*.pem` is `*.pem`.
 #[test]
@@ -1043,6 +1093,60 @@ fn a_container_run_makes_links_from_where_it_runs() {
         println!("{got:5} {command}");
         if got.is_empty() {
             wrong.push(format!("silent: {command}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// After a `cd` that may have gone anywhere, the folder itself counts at its worst however a mount
+/// spells it, `"$PWD"` too. A `cd ..` out of a folder that a clone, an archive or a build makes goes
+/// back where the line came from; out of a link the line makes, also beside what it leads to.
+#[test]
+fn the_folder_a_cd_leaves_the_line_in_is_the_one_a_mount_takes() {
+    let w = World::new("sites-left-folder");
+    let h = w.home.display();
+    let mount = "docker run --rm -v \"$PWD\":/w alpine true";
+    let mut wrong = Vec::new();
+    let tiers = [Tier::Relaxed, Tier::Medium];
+    for line in [
+        "git clone https://example.org/tool.git && cd tool && cd ..",
+        "tar -xzf rel.tgz && cd rel && make && cd ..",
+        "npm run build && cd build && cd ..",
+        "mkdir -p out && cd out && cd ..",
+        "ln -sfn real current && cd current && npm run build && cd ..",
+        "cd \"$SAS_SITES_NOT_SET\"",
+        "cd \"$(dirname \"$0\")/..\"",
+    ] {
+        for tier in tiers {
+            for mount in [mount, "docker run --rm -v \"$(pwd)\":/w alpine true"] {
+                let line = format!("{line} && {mount}");
+                let got = w.bash_at(tier, &line);
+                println!("{tier:?} {got:5} {line}");
+                if !got.is_empty() {
+                    wrong.push(format!("{tier:?}: {got}: {line}"));
+                }
+            }
+        }
+    }
+    for line in [
+        "cd \"$(cat d.txt)\"".to_string(),
+        "D=$(cat d.txt); cd \"$D\"".to_string(),
+        format!("ln -s {h}/x new && cd new && cd .."),
+        format!("ln -s {h}/x new && cd -P new/.."),
+    ] {
+        for tier in tiers {
+            for mount in [
+                mount,
+                "docker run --rm -v \"$(pwd)\":/w alpine true",
+                "docker run --rm -v .:/w alpine true",
+            ] {
+                let line = format!("{line} && {mount}");
+                let got = w.bash_at(tier, &line);
+                println!("{tier:?} {got:5} {line}");
+                if got.is_empty() {
+                    wrong.push(format!("{tier:?}: silent: {line}"));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));

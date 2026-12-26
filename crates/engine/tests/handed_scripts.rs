@@ -209,7 +209,6 @@ fn a_command_kept_in_a_variable_is_judged_where_it_runs() {
             "C='solana program deploy x.so'; C=\"$C --url devnet\"; eval \"$C\"",
             "C='solana transfer TO 5 -um'; echo \"$C\"",
             "V=solana; bash -c \"cd $HOME/$V && ls\"",
-            "BIN=target/release/gh; $BIN repo delete o/r --yes",
             "D=programs/anchor; bash -c \"cd $D && cargo test\"",
             "for c in 'anchor build' 'npm test'; do echo \"$c\"; eval \"$c\" || exit 1; done",
             "run() { \"$@\"; }; C='solana balance'; eval \"$C\"; run npm test",
@@ -217,7 +216,16 @@ fn a_command_kept_in_a_variable_is_judged_where_it_runs() {
             "D=programs/solana; $EDITOR README.md; echo $D",
             "C=(anchor build --program-name x); \"${C[@]}\"",
             "F=(--features solana); cargo test \"${F[@]}\"; $CARGO build",
+            "BIN=target/release/gh; $BIN --version",
         ],
+    );
+    // A program the line keeps by its path runs as that program: a binary named `gh` that deletes a
+    // repository with `--yes` is the gh guard's case, whatever folder it was built in, and is
+    // refused.
+    expect(
+        "kept-path",
+        "deny",
+        &["BIN=target/release/gh; $BIN repo delete o/r --yes"],
     );
 }
 

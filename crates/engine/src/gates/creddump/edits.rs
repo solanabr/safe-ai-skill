@@ -11,6 +11,9 @@
 //! A program that the code starts is known too when its words are strings of the code
 //! (`subprocess.run(["git", "diff"])`): the caller reads its line for paths.
 //!
+//! A file that the line names and hands to a script (`open(sys.argv[1])`) is known by its place there
+//! ([`Opened::given`]): the line's own words are judged with the line.
+//!
 //! The code is read as tokens. Whatever is not understood (a class, another module, a function that is
 //! handed on) says nothing, and the caller looks for paths anywhere in the code.
 
@@ -254,6 +257,8 @@ const SIGNS: &[&str] = &[
 
 /// Most code that is read, most strings with values in them, and most files a name can stand for.
 const MAX_CODE: usize = 256 * 1024;
+/// Marks a file name that is a word of the line ([`Opened::given`]): no name has it.
+const GIVEN: char = '\0';
 const MAX_FILLED: usize = 1024;
 const MAX_FILES: usize = 64;
 /// How many names, one set to the other, are followed.
@@ -266,7 +271,7 @@ enum Token<'a> {
     Name(&'a str),
     /// A string, with its text unless something is put into it or written as an escape.
     Text(Option<&'a str>),
-    Number,
+    Number(&'a str),
     Sign(&'a str),
     /// The end of a statement.
     End,
@@ -277,6 +282,9 @@ enum Token<'a> {
 pub(super) struct Opened {
     pub(super) files: Vec<String>,
     pub(super) runs: Vec<String>,
+    /// The files it opens that the line hands it: the place of each after the script's name, from 1, and
+    /// whether each word after that one is meant too (`sys.argv[1]`, `for p in sys.argv[1:]:`).
+    pub(super) given: Vec<(usize, bool)>,
 }
 
 /// The files that Python `code` opens and the programs it starts, if that can be told.
@@ -299,10 +307,19 @@ pub(super) fn opened(code: &str) -> Option<Opened> {
         work: std::cell::Cell::new(0),
         runs: std::cell::RefCell::default(),
     };
-    let files = code.opened()?;
+    let (given, files): (Vec<String>, Vec<String>) = code
+        .opened()?
+        .into_iter()
+        .partition(|file| file.starts_with(GIVEN));
+    let place = |file: &String| {
+        let place = file.trim_start_matches(GIVEN);
+        let from = place.strip_suffix('+');
+        Some((from.unwrap_or(place).parse().ok()?, from.is_some()))
+    };
     Some(Opened {
         files,
         runs: code.runs.into_inner(),
+        given: given.iter().map(place).collect::<Option<_>>()?,
     })
 }
 
@@ -331,10 +348,11 @@ fn tokens<'a>(code: &'a str, filled: &mut Vec<&'a str>, put_in: bool) -> Option<
             '#' if !put_in => rest.find('\n').unwrap_or(rest.len()),
             '"' | '\'' => string(rest, "", &mut found, filled)?,
             '0'..='9' => {
-                found.push(Token::Number);
                 let end =
                     rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')));
-                end.unwrap_or(rest.len())
+                let end = end.unwrap_or(rest.len());
+                found.push(Token::Number(rest.get(..end)?));
+                end
             }
             _ if !name.is_empty() && after.starts_with(['"', '\'']) => {
                 name.len() + string(after, name, &mut found, filled)?
@@ -563,7 +581,7 @@ impl<'a> Code<'a> {
     fn call(&self, part: usize, at: usize) -> Option<Vec<String>> {
         let name = match self.before(part, at, 1) {
             Token::Name(name) => *name,
-            Token::Sign(")" | "]" | "}") | Token::Text(_) | Token::Number => return None,
+            Token::Sign(")" | "]" | "}") | Token::Text(_) | Token::Number(_) => return None,
             _ => return Some(Vec::new()),
         };
         let nothing = Some(Vec::new());
@@ -611,7 +629,9 @@ impl<'a> Code<'a> {
         let plain = |setting: &Span| {
             let value = setting.from + 2;
             let known = match self.token(part, value) {
-                Token::Name("True" | "False" | "None") | Token::Number | Token::Text(Some(_)) => 1,
+                Token::Name("True" | "False" | "None")
+                | Token::Number(_)
+                | Token::Text(Some(_)) => 1,
                 Token::Name("subprocess") => 3,
                 _ => return false,
             };
@@ -722,6 +742,10 @@ impl<'a> Code<'a> {
                 Token::Sign(sign @ ("+" | "/")) if level == 0 => {
                     let left = self.files(Span { to: at, ..of }, depth + 1)?;
                     let right = self.files(Span { from: at + 1, ..of }, depth + 1)?;
+                    // What stands beside a word of the line makes another path.
+                    if left.iter().chain(&right).any(|file| file.contains(GIVEN)) {
+                        return None;
+                    }
                     // `Path('docs') / 'a.md'`; a part from the root starts over.
                     let join = |a: &String, b: &String| match *sign {
                         "/" if b.starts_with('/') => b.clone(),
@@ -750,11 +774,61 @@ impl<'a> Code<'a> {
                 _ => None,
             };
         }
+        if let Some((place, end)) = self.word_of_the_line(part, from) {
+            let one =
+                end == to && self.is_sign(part, end - 1, "]") && !self.is_sign(part, end - 2, ":");
+            return one.then(|| vec![format!("{GIVEN}{place}")]);
+        }
         match self.token(part, from) {
             Token::Text(Some(text)) if to == from + 1 => Some(vec![text.to_string()]),
             Token::Name(name) if to == from + 1 => self.values(name, depth + 1),
             _ => None,
         }
+    }
+
+    /// The place on the line that `sys.argv[1]` or `sys.argv[1:]` at `at` takes a word from, or all from,
+    /// and where that ends. None for other code, for the script's own name (`sys.argv[0]`), and where the
+    /// code may change what the line gave it.
+    fn word_of_the_line(&self, part: usize, at: usize) -> Option<(usize, usize)> {
+        let starts = [Token::Name("sys"), Token::Sign("."), Token::Name("argv")];
+        let taken = (at..)
+            .zip(&starts)
+            .all(|(at, token)| self.token(part, at) == token)
+            && self.is_sign(part, at + 3, "[");
+        let Token::Number(place) = self.token(part, at + 4) else {
+            return None;
+        };
+        let end = at + 5 + usize::from(self.is_sign(part, at + 5, ":"));
+        let place = place.parse().ok().filter(|place| *place > 0)?;
+        (taken && self.is_sign(part, end, "]") && self.line_is_kept()).then_some((place, end + 1))
+    }
+
+    /// Whether the code only takes words out of `sys.argv` and counts them (`len(sys.argv)`): it sets none
+    /// of them, and hands the list to nothing.
+    fn line_is_kept(&self) -> bool {
+        let kept = |(part, at): (usize, usize)| {
+            if *self.token(part, at) != Token::Name("argv") {
+                return true;
+            }
+            let of_sys = *self.before(part, at, 1) == Token::Sign(".")
+                && *self.before(part, at, 2) == Token::Name("sys");
+            let Some(sys) = at.checked_sub(2).filter(|_| of_sys) else {
+                return false;
+            };
+            let counted = *self.before(part, sys, 2) == Token::Name("len")
+                && self.is_sign(part, sys - 1, "(")
+                && self.is_sign(part, at + 1, ")");
+            let Some(end) = self
+                .closing(part, at + 1)
+                .filter(|_| self.is_sign(part, at + 1, "["))
+            else {
+                return counted;
+            };
+            let set = matches!(self.token(part, end + 1), Token::Sign(sign)
+                if sign.ends_with('=') && !["==", "!=", "<=", ">="].contains(sign));
+            !(set || self.sets(part, sys) || self.sets(part, at))
+        };
+        self.may_read_all() && self.places().all(kept)
     }
 
     /// The file names that the variable `name` can hold. None when the code sets it in a way that is not
@@ -813,6 +887,12 @@ impl<'a> Code<'a> {
             signs.count()
         };
         let (index, targets) = (commas(at), commas(over) + 1);
+        // `for p in sys.argv[1:]:`
+        if let Some((place, end)) = self.word_of_the_line(part, over + 1) {
+            let all =
+                targets == 1 && self.is_sign(part, end - 2, ":") && self.is_sign(part, end, ":");
+            return all.then(|| vec![format!("{GIVEN}{place}+")]);
+        }
         // The list, where it is spelled: here, or where the one name it has is set.
         let (list, ends) = match self.token(part, over + 1) {
             Token::Name(list) if self.is_sign(part, over + 2, ":") => {
@@ -1098,6 +1178,52 @@ mod tests {
         ] {
             let read = opened(code).map(|read| read.files);
             assert_eq!(read, Some(files.map_to()), "{code}");
+        }
+    }
+
+    /// A file the line hands the script is known by its place there, while the code only takes words out of
+    /// `sys.argv`.
+    #[test]
+    fn a_file_the_line_names_is_known_by_its_place() {
+        for (code, files, given) in [
+            ("open(sys.argv[1])", vec![], vec![(1, false)]),
+            (
+                "from pathlib import Path\np = Path(sys.argv[2])\np.write_text(p.read_text())\nopen('a')",
+                vec!["a"],
+                vec![(2, false)],
+            ),
+            (
+                "if len(sys.argv) < 2 or sys.argv[1] == '-h':\n    sys.exit('usage')\nfor p in sys.argv[1:]:\n    open(p)",
+                vec![],
+                vec![(1, true)],
+            ),
+            ("def f(p): open(p)\nf(sys.argv[1])\nf('a')", vec!["a"], vec![(1, false)]),
+        ] {
+            let read = opened(&format!("import sys\n{code}")).unwrap();
+            assert_eq!((read.files, read.given), (files.map_to(), given), "{code}");
+        }
+        for code in [
+            "open(sys.argv[0])",
+            "open(sys.argv[-1])",
+            "open(sys.argv[1:])",
+            "open(sys.argv[1] + '/x')",
+            "open('a/' + sys.argv[1])",
+            "from pathlib import Path\n(Path('a') / sys.argv[1]).read_text()\nopen(Path(sys.argv[1]) / 'x')",
+            "for p, q in sys.argv[1:]: open(p)",
+            "for p in sys.argv: open(p)",
+            // The code changes what the line gave it.
+            "sys.argv[1] = 'a'\nopen(sys.argv[1])",
+            "sys.argv[1] += 'a'\nopen(sys.argv[1])",
+            "sys.argv[1:] = ['a']\nopen(sys.argv[1])",
+            "sys.argv[1], x = 'a', 'b'\nopen(sys.argv[1])",
+            "sys.argv = ['x', 'a']\nopen(sys.argv[1])",
+            "for sys.argv[1] in ['a']: open(sys.argv[1])",
+            "with open('a') as sys.argv[1]: open(sys.argv[1])",
+            "sys.argv.insert(1, 'a')\nopen(sys.argv[1])",
+            "v = sys.argv\nv[1] = 'a'\nopen(sys.argv[1])",
+            "del sys.argv[1]\nopen(sys.argv[1])",
+        ] {
+            assert_eq!(opened(&format!("import sys\n{code}")), None, "{code}");
         }
     }
 

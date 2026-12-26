@@ -864,15 +864,25 @@ fn pipeline_leaves_redaction(stages: &[String]) -> bool {
     if rest.contains('>') {
         return true;
     }
+    // Once a stage keeps only the names, a stage that only reshapes text shows no value either.
+    let mut names_only = false;
     for (at, stage) in stages.iter().enumerate().skip(1) {
         let so_far = stages.get(..=at).unwrap_or_default().join("|");
         let picked = picked_key(&so_far, &|_| false);
         if picked.is_some_and(|(name, _)| !printed::is_secret_variable(&name)) {
             return false;
         }
-        if !is_safe_filter(stage) {
+        let Some((program, args)) = filter_words(stage) else {
+            return true;
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if names_only && reshapes_text(&program, &args) {
+            continue;
+        }
+        if !is_safe_filter(&program, &args) {
             return true;
         }
+        names_only |= keeps_names(&program, &args);
     }
     false
 }
@@ -901,10 +911,10 @@ fn is_env_dump(words: &[String]) -> bool {
     }
 }
 
-/// Whether a filter shows no value of the `NAME=value` lines it reads that the redaction of the
-/// output would miss: it passes them on as they are, a start of each, or with the value masked, or
-/// keeps only the names or a count.
-fn is_safe_filter(stage: &str) -> bool {
+/// The program of a filter stage (its base name) and its arguments, unquoted, with the redirects
+/// that only quiet it taken out. `None` for a program by a path outside `/usr/` and `/bin/`, and for
+/// a stage with another redirect.
+fn filter_words(stage: &str) -> Option<(String, Vec<String>)> {
     let quiet = [
         "2>&1",
         "2>/dev/null",
@@ -922,17 +932,22 @@ fn is_safe_filter(stage: &str) -> bool {
         .next_if(|w| matches!(*w, "command" | "builtin"))
         .is_some()
     {}
-    let Some(program) = words.next().map(|w| w.trim_start_matches('\\')) else {
-        return false;
-    };
-    let args: Vec<&str> = words.collect();
+    let program = words.next().map(|w| w.trim_start_matches('\\'))?;
+    let args: Vec<String> = words.map(str::to_string).collect();
     let installed =
         !program.contains('/') || program.starts_with("/usr/") || program.starts_with("/bin/");
-    if !installed || args.iter().any(|w| matches!(*w, ">" | "<" | "&")) {
-        return false;
+    if !installed || args.iter().any(|w| matches!(w.as_str(), ">" | "<" | "&")) {
+        return None;
     }
-    match base(program).as_str() {
-        "cut" => cuts_a_start(&args),
+    Some((base(program), args))
+}
+
+/// Whether a filter ([`filter_words`]) shows no value of the `NAME=value` lines it reads that the
+/// redaction of the output would miss: it passes them on as they are, a start of each, or with the
+/// value masked, or keeps only the names or a count.
+fn is_safe_filter(program: &str, args: &[&str]) -> bool {
+    match program {
+        "cut" => cuts_a_start(args),
         "sed" | "gsed" => {
             let (options, scripts): (Vec<&str>, Vec<&str>) =
                 args.iter().partition(|w| w.starts_with('-'));
@@ -955,26 +970,116 @@ fn is_safe_filter(stage: &str) -> bool {
     }
 }
 
-/// Whether `cut` keeps the start of each line: `-f1`, `-c1-80`.
+/// Whether `cut` keeps the start of each line: `-f1`, `-c1-80`, and GNU's long forms
+/// (`--fields=1`, `--characters 1-80`). Each list given counts, since `cut` adds them up.
 fn cuts_a_start(args: &[&str]) -> bool {
-    let value = |flag: &str| {
-        let at = args.iter().position(|w| w.starts_with(flag))?;
-        match args.get(at)?.strip_prefix(flag)? {
-            "" => args.get(at + 1).copied(),
-            attached => Some(attached),
-        }
-    };
-    let from_one = |range: &str| {
+    let from_one = |range: &&str| {
         let end = range.strip_prefix('1').unwrap_or(range);
         end.is_empty()
             || end
                 .strip_prefix('-')
                 .is_some_and(|end| end.chars().all(|c| c.is_ascii_digit()))
     };
-    let selected = value("-f")
-        .map(|field| field == "1")
-        .or_else(|| value("-c").or_else(|| value("-b")).map(from_one));
-    selected == Some(true) && !args.contains(&"--complement")
+    let fields = option_values(args, "-f", "--fields");
+    let mut ranges = option_values(args, "-c", "--characters");
+    ranges.extend(option_values(args, "-b", "--bytes"));
+    let selected = match (fields.is_empty(), ranges.is_empty()) {
+        (false, true) => fields.iter().all(|field| *field == "1"),
+        (true, false) => ranges.iter().all(from_one),
+        _ => false,
+    };
+    selected && !args.contains(&"--complement")
+}
+
+/// Whether a filter that [`is_safe_filter`] passed keeps the name of each `NAME=value` line and
+/// takes its value off or masks it: `cut -d= -f1`, `awk -F= '{print $1}'`, `sed 's/=.*//'`.
+///
+/// Known limit: a line without `=` passes these whole, as it does `env | cut -d= -f1` on its own,
+/// so the later lines of a value that spans lines come out; a stage after it may join them onto
+/// one line (`| tr '\n' ' '`). `cut -s` would drop them, but the plain forms do not use it.
+fn keeps_names(program: &str, args: &[&str]) -> bool {
+    // Each time the option is given, it says `want`: a later one wins, and `cut` adds up the field
+    // lists it is given.
+    let only = |short: &str, long: &str, want: &str| {
+        let values = option_values(args, short, long);
+        !values.is_empty() && values.iter().all(|value| *value == want)
+    };
+    match program {
+        "cut" => only("-d", "--delimiter", "=") && only("-f", "--fields", "1"),
+        "sed" | "gsed" => {
+            let (options, scripts): (Vec<&str>, Vec<&str>) =
+                args.iter().partition(|w| w.starts_with('-'));
+            !options.iter().any(|o| o.contains('n')) && scripts.iter().all(|s| masks_value(s))
+        }
+        // Nor does the program set the separator itself (`BEGIN{FS=":"}`).
+        "awk" | "gawk" | "mawk" => {
+            only("-F", "--field-separator", "=")
+                && args.iter().any(|w| w.contains("{print"))
+                && !args.iter().any(|w| w.contains("FS"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a filter only reshapes the text it reads, reading no file and running no program: `tr`,
+/// `paste` of its input, an `xargs` that only echoes.
+fn reshapes_text(program: &str, args: &[&str]) -> bool {
+    let number = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_digit());
+    let mut words = args.iter().copied();
+    match program {
+        "tr" => true,
+        "paste" => {
+            while let Some(word) = words.next() {
+                if matches!(word, "-d" | "-sd" | "--delimiters") {
+                    words.next();
+                } else if !word.starts_with('-') {
+                    return false;
+                }
+            }
+            true
+        }
+        "xargs" => {
+            while let Some(word) = words.next() {
+                match word {
+                    "-0" | "-r" | "-t" | "--null" | "--no-run-if-empty" => {}
+                    "-n" | "-L" if words.next().is_some_and(number) => {}
+                    _ if ["-n", "-L"]
+                        .iter()
+                        .any(|o| word.strip_prefix(o).is_some_and(number)) => {}
+                    "echo" => return words.all(|w| w == "-n"),
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The values given to the option `short` (`-d=`, `-d '='`) or `long` (`--delimiter==`,
+/// `--delimiter =`) among `args`, unquoted, each time it is given.
+fn option_values<'a>(args: &[&'a str], short: &str, long: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        at += 1;
+        let attached = match word.strip_prefix(long) {
+            Some(rest) => rest.strip_prefix('=').unwrap_or(rest),
+            None if word.starts_with("--") => continue,
+            None => match word.strip_prefix(short) {
+                Some(rest) => rest,
+                None => continue,
+            },
+        };
+        match attached {
+            "" => {
+                values.extend(args.get(at).copied());
+                at += 1;
+            }
+            value => values.push(unquoted(value)),
+        }
+    }
+    values
 }
 
 /// Whether a `sed` command can only take the value out of a `NAME=value` line: what it matches

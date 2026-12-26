@@ -4420,12 +4420,22 @@ pub(crate) fn script_paths(
     cwd: &Path,
 ) -> Result<Vec<String>, TooComplex> {
     let opened = python.then(|| edits::opened(text)).flatten();
+    // What the line may run later: also the files it names for the script to open (`sys.argv[1]`). Its own
+    // words are judged with the line.
+    let given = opened.as_ref().map_or(Some(Vec::new()), |read| {
+        given_files(&read.given, lines, script)
+    });
+    let opened = opened.filter(|_| given.is_some());
+    let written = opened.clone().map(|mut read| {
+        read.files.extend(given.unwrap_or_default());
+        read
+    });
     // Of other code, the files it spells as a string of their own (`'x.sh'`), not in a text.
     let spelled = |name: &String| {
         let quoted = |quote: &str| text.contains(&format!("{quote}{name}{quote}"));
         ["'", "\"", "`"].into_iter().any(quoted)
     };
-    let uses = lines.iter().map(|line| match &opened {
+    let uses = lines.iter().map(|line| match &written {
         Some(read) if runs_what_it_writes(read, &shell::parse(line), line, None) => Some(true),
         Some(read) => output::script_is_used(line, script, &read.files),
         None => {
@@ -4437,7 +4447,12 @@ pub(crate) fn script_paths(
         }
     });
     let uses: Vec<Option<bool>> = uses.collect();
-    let used = uses.contains(&Some(true));
+    // Under another name (`alias cat=bash`) a program that shows a file may run it.
+    let renames = |line: &&str| {
+        let parsed = shell::parse(line);
+        parsed.commands.iter().any(|cmd| cmd.program() == "alias")
+    };
+    let used = uses.contains(&Some(true)) || lines.iter().any(renames);
     // Where the line is not seen to run it, what becomes of its texts is not known.
     if !used && uses.first() != Some(&Some(false)) {
         return code_paths(inline, cwd);
@@ -4447,6 +4462,79 @@ pub(crate) fn script_paths(
         Some(read) => Code::Opens(read.clone()),
         None => Code::Shown,
     })
+}
+
+/// Commands that run no file they are given, for [`given_files`]: they show, compare or set.
+const RUN_NOTHING: &[&str] = &[
+    "", ":", "[", "[[", "break", "case", "cat", "cd", "chmod", "continue", "declare", "diff",
+    "echo", "false", "for", "function", "grep", "head", "local", "ls", "mkdir", "printf", "pwd",
+    "readonly", "rg", "sort", "tail", "test", "touch", "true", "typeset", "wc",
+];
+
+/// The words of `lines` at the `places` ([`edits::Opened::given`]) after the word `script`, which a Python
+/// runs: files the script opens. Where one of them is not spelled out it may be any file, so all of the
+/// words are given, and only where nothing else on the lines runs a file ([`RUN_NOTHING`]). None where that
+/// can't be told.
+fn given_files(places: &[(usize, bool)], lines: &[&str], script: &str) -> Option<Vec<String>> {
+    if places.is_empty() {
+        return Some(Vec::new());
+    }
+    let is_script = |word: &Word| {
+        word.text == script
+            || (word.text.contains('/') && shell::base_name(&word.text) == shell::base_name(script))
+    };
+    let spelled = |word: &Word| {
+        !(word.dynamic || word.splits || word.text.contains(['$', '`', '*', '?', '{']))
+    };
+    let (mut files, mut seen, mut sure, mut alone) = (Vec::new(), false, true, true);
+    for line in lines {
+        let parsed = shell::parse(line);
+        for cmd in &parsed.commands {
+            let program = cmd.program();
+            // The head of a function (`c() {`) stands as a command of its own.
+            let program = program.trim_end_matches("()");
+            // `cat edit.py`, `git diff edit.py` run no script.
+            let runs = |_: &usize| program != "git" && !RUN_NOTHING.contains(&program);
+            let Some(at) = cmd.words.iter().position(is_script).filter(runs) else {
+                let shows = program == "git"
+                    && cmd.words.get(1).is_some_and(|verb| {
+                        matches!(
+                            verb.text.as_str(),
+                            "add" | "diff" | "log" | "show" | "status"
+                        )
+                    });
+                let own = parsed
+                    .functions
+                    .iter()
+                    .any(|function| function.name() == program);
+                alone &= shows || own || RUN_NOTHING.contains(&program);
+                // It may be another run of the script (`python3 $f x.sh`).
+                sure &= !cmd.words.iter().any(|word| word.dynamic)
+                    || shell::interpreter_at(&cmd.words).is_none();
+                continue;
+            };
+            seen = true;
+            let words = cmd.words.get(at + 1..).unwrap_or_default();
+            let direct = at == 0 || program.starts_with("python") || program.starts_with("pypy");
+            // The words before a place count too: one that is not spelled out may be none or many.
+            let known = |(from, on): &(usize, bool)| {
+                let until = if *on { words.len() } else { *from };
+                words.iter().take(until).all(spelled)
+            };
+            if direct && places.iter().all(known) {
+                let meant = |place: usize| {
+                    let one = |(from, on): &(usize, bool)| place == *from || (*on && place > *from);
+                    places.iter().any(one)
+                };
+                let meant = (1..).zip(words).filter(|(place, _)| meant(*place));
+                files.extend(meant.map(|(_, word)| word.text.clone()));
+            } else {
+                sure = false;
+                files.extend(words.iter().map(|word| word.text.clone()));
+            }
+        }
+    }
+    (seen && (sure || alone)).then_some(files)
 }
 
 /// Whether the `line`, but for its `code`, or a program the code itself starts can run a file the code
@@ -4553,7 +4641,8 @@ fn edited_files(
     if !python(program) || renamed || !as_typed {
         return None;
     }
-    let read = edits::opened(text)?;
+    // Of typed code, the words the line gives it are not told apart.
+    let read = edits::opened(text).filter(|read| read.given.is_empty())?;
     let own = |cmd: &&SimpleCommand| cmd.words.iter().any(|word| word.text == text);
     let others = parsed
         .commands

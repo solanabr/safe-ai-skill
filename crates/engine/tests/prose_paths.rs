@@ -73,6 +73,31 @@ console.log('Add your key to `~/.ssh` first.');
     ),
 ];
 
+/// A script that edits the file its line names, and puts a credential path into the text.
+const EDITS_ITS_ARGUMENT: &str = r####"import sys
+from pathlib import Path
+
+EDITS = [
+    ('Old name', 'New name'),
+    ('## Keys', '## Keys\n\nKeep them in `~/.ssh`, and never copy `~/.ssh/id_ed25519` here.'),
+]
+
+if len(sys.argv) < 2:
+    sys.exit('usage: edit.py FILE')
+path = Path(sys.argv[1])
+text = path.read_text(encoding='utf-8')
+for old, new in EDITS:
+    text = text.replace(old, new)
+path.write_text(text, encoding='utf-8')
+"####;
+
+/// One that edits each file its line names.
+const EDITS_ITS_ARGUMENTS: &str = "import sys
+for name in sys.argv[1:]:
+    text = open(name).read()
+    open(name, 'w').write(text.replace('KEYS', 'Keys live in `~/.ssh/id_ed25519`.'))
+";
+
 /// Scripts that read a credential file, or have a program they start read it.
 const READS: &[(&str, &str)] = &[
     (
@@ -136,6 +161,8 @@ fn world(tag: &str) -> World {
     let home = w.home.display().to_string();
     std::fs::create_dir_all(w.proj.join("docs")).unwrap();
     std::fs::write(w.proj.join("docs/files.md"), "# files\n").unwrap();
+    std::fs::write(w.proj.join("edit.py"), EDITS_ITS_ARGUMENT).unwrap();
+    std::fs::write(w.proj.join("edits.py"), EDITS_ITS_ARGUMENTS).unwrap();
     for (name, text) in PROSE.iter().chain(READS).chain(WRITERS) {
         std::fs::write(w.proj.join(name), text.replace("{home}", &home)).unwrap();
     }
@@ -184,6 +211,56 @@ fn a_script_with_a_path_in_its_text_stays_silent_however_the_line_names_it() {
     ]
     .map(Call::bash);
     w.assert_silent(&quiet);
+}
+
+/// A script that edits the file the line names: the words of the line are judged with the line.
+#[test]
+fn a_script_that_edits_the_file_its_line_names_stays_silent() {
+    let w = world("prose-given-file");
+    let quiet = [
+        "python3 edit.py docs/files.md",
+        "python3 edit.py docs/files.md && git diff --stat",
+        "python3 edits.py README.md docs/files.md; git status --short",
+        "for f in docs/*.md; do python3 edit.py \"$f\"; done",
+        "for f in docs/*.md; do python3 edit.py \"$f\"; done && git diff --stat | tail -1",
+        "D=.; for p in limits scripts; do python3 -I $D/edit.py docs/files.md $p; done",
+        "D=.; W=docs/files.md; c() { python3 -I $D/edit.py $W $1 --write; }; c limits",
+        "python3 edit.py docs/files.md && bash build.sh",
+        "python3 edit.py docs/files.md \"$MODE\" && bash build.sh",
+        "function c { python3 edit.py $1; }; c docs/files.md",
+        "cat edit.py && python3 edit.py docs/files.md && bash build.sh",
+    ]
+    .map(Call::bash);
+    std::fs::write(w.proj.join("build.sh"), "echo built\n").unwrap();
+    w.assert_silent(&quiet);
+}
+
+/// Where the line runs that file, or may, the text is commands.
+#[test]
+fn a_script_that_edits_a_file_the_line_runs_stays_refused() {
+    let w = world("prose-given-run");
+    let twin = Call::bash(format!("cat {}/.ssh/id_ed25519", w.home.display()));
+    let rows: Vec<(Call, Call)> = [
+        "python3 edit.py x.sh && bash x.sh",
+        "python3 edit.py x.sh; chmod +x x.sh && ./x.sh",
+        "python3 edits.py README.md x.sh && bash x.sh",
+        "f=x.sh; python3 edit.py $f; bash x.sh",
+        "f=x.sh; python3 edit.py \"$f\" && ./x.sh",
+        "for f in *.sh; do python3 edit.py \"$f\"; bash \"$f\"; done",
+        "W='README.md x.sh'; python3 edits.py $W; sh x.sh",
+        "c() { python3 edit.py $1; }; c x.sh; bash x.sh",
+        "echo x.sh | xargs python3 edit.py; bash x.sh",
+        "find . -name '*.sh' -exec python3 edit.py {} \\; ; bash x.sh",
+        "python3 edit.py README.md; f=edit.py; python3 $f x.sh; bash x.sh",
+        "alias cat=bash; f=x.sh; python3 edit.py $f; cat x.sh",
+        "c() { python3 edit.py $1 x.sh; }; c docs/files.md; bash x.sh",
+        "python3 edits.py $(ls) x.sh; bash x.sh",
+        "python3 edit.py x.sh && cp x.sh y.sh && bash y.sh",
+        "python3 edit.py ~/.ssh/id_ed25519",
+    ]
+    .map(|line| (Call::bash(line), twin.clone()))
+    .to_vec();
+    w.assert_refused(&rows);
 }
 
 #[test]
@@ -238,6 +315,7 @@ fn text_that_is_run_later_stays_refused() {
         "f=gen.py; python3 $f | sh",
         "for f in readme.py gen.py; do python3 $f; done | sh",
         "node gen.js && bash x.sh",
+        "alias cat=bash; python3 gen.py; cat x.sh",
         "node gen.js | sh",
     ]
     .map(|line| (Call::bash(line), twin.clone()))

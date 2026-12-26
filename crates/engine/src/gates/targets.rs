@@ -1722,7 +1722,7 @@ impl LineLinks {
 
     /// Where the link at `part` leads, when each command that makes one there spells it out; `None`
     /// where one does not, or may make one anywhere or in its folder.
-    fn leads_of(&self, part: &Path) -> Option<Vec<PathBuf>> {
+    pub(crate) fn leads_of(&self, part: &Path) -> Option<Vec<PathBuf>> {
         let filled = |w: &PathBuf| part.starts_with(w) && part != w;
         if self.anywhere || self.within.iter().any(filled) {
             return None;
@@ -3044,6 +3044,20 @@ fn may_make_links_but(parsed: &Parsed, later: impl Fn(&SimpleCommand) -> bool) -
         .commands
         .iter()
         .any(|cmd| !later(cmd) && may_make_link(parsed, cmd, &rebinds))
+}
+
+/// Whether a folder that the line `parsed` goes into may be a link one of its commands makes
+/// ([`may_make_links`]): before its first container run, and from there on. With `named`, only on a
+/// line that names a way to make one ([`names_a_link`]): a build tool or a clone makes ordinary
+/// folders far more often.
+pub(crate) fn may_link_around_containers(parsed: &Parsed, named: bool) -> (bool, bool) {
+    let counts = !named || names_a_link(&parsed.source);
+    let after = counts && may_make_links(parsed);
+    let before = match runs_in_order(parsed) {
+        true => counts && may_make_links_but(parsed, runs_a_container),
+        false => after,
+    };
+    (before, after)
 }
 
 /// Whether `cmd` runs a container (`docker run`, `docker container run`, `podman run`): what it

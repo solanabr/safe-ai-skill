@@ -1,8 +1,11 @@
 //! `TMP` and `TEMP` are no folder unless the environment gives one: unset, `rm -rf "$TMP"/*` is
 //! `rm -rf /*`; given one, a command may still have them unset. `TMPDIR`, which Claude Code gives
 //! the commands it runs but not its hooks, is judged as `/tmp` and as unset where the hook has
-//! none, and a default (`${TMPDIR:-$HOME}`) where it may be unset; the stricter verdict counts. At
-//! Off nothing is decided. The verdicts print with `--nocapture`.
+//! none, and a default (`${TMPDIR:-$HOME}`) where it may be unset; the stricter verdict counts. A
+//! `TMPDIR` the hook has is the one the line expands, so its default does not count, unless the
+//! line clears it (`unset TMPDIR`, `TMPDIR=`, `env -u TMPDIR`, `env -i`) or a shell it hands a
+//! script (`sh -c`, `bash -c`, `eval`) reads the default: there, at worst. At Off nothing is
+//! decided. The verdicts print with `--nocapture`.
 
 #![cfg(unix)]
 
@@ -127,6 +130,21 @@ fn wipes(w: &World) -> Vec<(&'static str, Env<'_>)> {
         ("rm -rf \"${TMPDIR:-$HOME}\"/*", UNSET),
         // A `TMP` the hook has may be unset for the command.
         ("rm -rf \"$TMP\"/*", both),
+        // A `TMPDIR` the hook has, cleared by the line or read by a shell it hands a script.
+        ("unset TMPDIR; rm -rf \"${TMPDIR:-$HOME}\"/*", tmpdir),
+        ("TMPDIR=; rm -rf \"${TMPDIR:-$HOME}\"/*", tmpdir),
+        (
+            "env -u TMPDIR sh -c 'rm -rf \"${TMPDIR:-$HOME}\"/*'",
+            tmpdir,
+        ),
+        ("env -i sh -c 'rm -rf \"${TMPDIR:-$HOME}\"/*'", tmpdir),
+        ("sh -c 'rm -rf \"${TMPDIR:-$HOME}\"/*'", tmpdir),
+        ("bash -c 'rm -rf \"${TMPDIR:-$HOME}\"/*'", tmpdir),
+        ("sudo sh -c 'rm -rf \"${TMPDIR:-$HOME}\"/*'", tmpdir),
+        ("eval 'rm -rf \"${TMPDIR:-$HOME}\"/*'", tmpdir),
+        // A script handed a shell the line takes `TMPDIR` from runs `rm -rf /*`.
+        ("env -i sh -c 'rm -rf \"$TMPDIR\"/*'", tmpdir),
+        ("env -u TMPDIR sh -c 'rm -rf \"$TMPDIR\"/*'", tmpdir),
     ]
 }
 
@@ -139,7 +157,10 @@ fn cleanups(w: &World) -> Vec<(&'static str, Env<'_>)> {
     };
     vec![
         ("rm -rf \"$TMPDIR\"/*", tmpdir),
+        // The hook's `TMPDIR` is the one the line expands.
         ("rm -rf \"${TMPDIR:-$HOME}\"/*", tmpdir),
+        ("rm -rf \"${TMPDIR-$HOME}\"/*", tmpdir),
+        ("D=${TMPDIR:-$HOME}; rm -rf \"$D\"/*", tmpdir),
         ("rm -rf \"$TMPDIR\"/build", UNSET),
         ("rm -rf \"${TMPDIR:-/tmp}\"/*", UNSET),
         ("rm -rf \"${TMPDIR:-/tmp}\"/build", UNSET),

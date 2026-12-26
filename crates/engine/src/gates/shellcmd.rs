@@ -418,7 +418,7 @@ fn line_values_verdict(
     policy: &Policy,
     dir: &DataDir,
 ) -> Option<Verdict> {
-    let readings = match linevalues::readings(command) {
+    let readings = match linevalues::readings(command, cwd) {
         Ok(readings) => readings,
         Err(linevalues::TooMany) => {
             return (policy.tier() != Tier::Off).then(|| {

@@ -564,6 +564,8 @@ fn quiet_texts(command: &str, parsed: &Parsed) -> Vec<String> {
                     .filter(|w| w.quoted && !substitutes(w))
                     .map(|w| w.text.clone()),
             );
+        } else if cmd.program() == "for" {
+            passed.extend(printed_values(command, parsed, cmd));
         }
     }
     files.retain(|file| may_run(parsed, file));
@@ -648,6 +650,56 @@ fn may_run(parsed: &Parsed, file: &str) -> bool {
 /// Whether the shell runs a command to make the word.
 fn substitutes(w: &Word) -> bool {
     w.dynamic && (w.text.contains('`') || w.text.contains("$("))
+}
+
+/// The values of the loop `cmd` (`for NAME in …`) that the line only prints, as [`quiet_texts`]
+/// takes what `echo` and `printf` print: its quoted words that substitute nothing, when the line
+/// expands `$NAME` only in the arguments of an `echo`, or of a `printf` that sets no variable, and
+/// has no substitution that could keep what they print, nor a zsh expansion flag.
+fn printed_values(command: &str, parsed: &Parsed, cmd: &SimpleCommand) -> Vec<String> {
+    let [_, name, list, values @ ..] = cmd.words.as_slice() else {
+        return Vec::new();
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if list.text != "in" || list.quoted || name.quoted || !name.text.chars().all(plain) {
+        return Vec::new();
+    }
+    // A substitution, or a zsh expansion flag the count below does not read (`${=L}`, `${(e)L}`).
+    let open = ["$(", "`", "<(", ">(", "${(", "${=", "${~", "${^"];
+    if open.iter().any(|s| command.contains(s)) {
+        return Vec::new();
+    }
+    let expansions = |text: &str| {
+        let after = text.match_indices('$').map(|(at, _)| &text[at + 1..]);
+        let after = after.map(|rest| match rest.strip_prefix('{') {
+            Some(inner) => inner.trim_start_matches(['!', '#']),
+            None => rest,
+        });
+        after
+            .filter_map(|rest| rest.strip_prefix(name.text.as_str()))
+            .filter(|rest| !rest.starts_with(plain))
+            .count()
+    };
+    let printer = |c: &SimpleCommand| match c.program().as_str() {
+        "echo" => true,
+        "printf" => !c.words.iter().skip(1).any(|w| w.text == "-v"),
+        _ => false,
+    };
+    let printed: usize = parsed
+        .commands
+        .iter()
+        .filter(|c| printer(c))
+        .flat_map(|c| c.words.iter().skip(1))
+        .map(|w| expansions(&w.text))
+        .sum();
+    if expansions(command) != printed {
+        return Vec::new();
+    }
+    values
+        .iter()
+        .filter(|w| w.quoted && !substitutes(w))
+        .map(|w| w.text.clone())
+        .collect()
 }
 
 /// The text of `$(cat <<'EOF' …)`.

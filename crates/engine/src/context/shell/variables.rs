@@ -190,6 +190,16 @@ fn merged(lists: &[&[Word]]) -> Vec<Word> {
     words
 }
 
+/// The texts of the words the list `name` holds at the end of the line, as [`merged`] joins the
+/// lists it may hold ([`spelled_lists`]): `L=(a b); L+=(c)` holds `a`, `b` and `c`; and whether it
+/// may hold one list only, so that each word has a place of its own. `None` when the line spells
+/// out none.
+pub(crate) fn list_words(parsed: &Parsed, name: &str) -> Option<(Vec<String>, bool)> {
+    let lists = spelled_lists(parsed, name)?;
+    let words = merged(&lists).into_iter().map(|word| word.text).collect();
+    Some((words, lists.len() == 1))
+}
+
 /// Count `more` words given to the line's lists; `false` once they come to more than
 /// [`MAX_LIST_WORDS`], which marks the parse too deep to read.
 fn lists_read(out: &mut Parsed, more: usize) -> bool {

@@ -34,12 +34,13 @@
 //! that name: it asks before it replaces a file, unless the line answers it.
 //!
 //! [`decide_bash`] judges where a Bash command writes, by position from the shell parser: a
-//! redirect or here-document onto the file, `tee`, the destination of `cp`, `mv`, `install`,
-//! `ln`, `rsync`, `ditto` and `scp` (a directory destination takes the source's name), `mv`'s
-//! source, `dd of=`, `truncate`, `rm`, `unlink`, `shred`, an in-place `sed -i`, `perl -i` or
-//! `ruby -i`, an editor, `curl -o`, `wget -O`/`-P`, `aria2c -o`/`-d`, `ssh-keygen -f` (the key
-//! and its `.pub`), and interpreter code that gives a file there to a call that writes. Variables
-//! the line assigns and `cd` targets are followed.
+//! redirect or here-document onto the file, `tee`, the destination of `cp`, `mv`, `install`, `ln`,
+//! `rsync`, `ditto` and `scp` (a directory destination takes the source's name), `mv`'s source,
+//! `dd of=`, `truncate`, `rm`, `unlink`, `shred`, an in-place `sed -i`, `perl -i` or `ruby -i`, an
+//! editor, `curl -o`, `wget -O`/`-P`, `aria2c -o`/`-d`, `ssh-keygen -f` (the key and its `.pub`),
+//! and interpreter code that gives a file there to a call that writes. Variables the line assigns
+//! and `cd` targets are followed. `rm`, `unlink` and what `mv` moves take a link itself, not the
+//! file in `~/.ssh` it leads to.
 //!
 //! Call lines: `main::file_write_decision` and `main::strictest_verdict_of` (the file tools and
 //! `apply_patch`), `permreq::classify` (the file tools), and the `shellcmd` list (Bash).
@@ -650,6 +651,11 @@ pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     if let Ok(real) = crate::localfs::canonicalize(path) {
         return (real != path).then_some(real);
     }
+    resolved_folder(path)
+}
+
+/// `path` with the symlinks of the folder it is in resolved, and its last part as it is.
+fn resolved_folder(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?;
     let parent = crate::localfs::canonicalize(path.parent()?).ok()?;
     let real = parent.join(name);
@@ -665,6 +671,9 @@ enum Target {
     Path(Word),
     /// The path of a key `ssh-keygen` makes, which asks before it replaces a file.
     Key(Word),
+    /// What `rm`, `unlink` and `srm` delete and `mv` moves: the path itself, a link there and not what
+    /// it leads to.
+    Itself(Word),
     /// Files written into the directory `word` names, named as `sources` are ([`names_of`]).
     Into(Word, Vec<Word>),
     /// Files the command does not name, written into the directory `word` names: an archive
@@ -682,12 +691,26 @@ impl Target {
         let homes = line.homes;
         // The word, and for a folder the names of the files written into it.
         let (word, names): (&Word, Option<Vec<String>>) = match self {
-            Target::Path(word) | Target::Key(word) => (word, None),
+            Target::Path(word) | Target::Key(word) | Target::Itself(word) => (word, None),
             Target::Into(word, sources) => (word, Some(names_of(sources, scope))),
             Target::Contents(word) => (word, Some(vec![WORST_NAME.to_string()])),
         };
         let texts = scope.texts(word);
-        let mut places = scope.paths(word);
+        // A link named with a slash after it (`l/`, `l/.`) is the folder it leads to.
+        let entered = |t: &targets::Text| t.text.ends_with('/') || t.text.ends_with("/.");
+        let itself = matches!(self, Target::Itself(_)) && !texts.iter().any(entered);
+        let mut places = match itself {
+            false => scope.paths(word),
+            true => scope
+                .dirs()
+                .iter()
+                .flat_map(|dir| texts.iter().map(move |t| (t, *dir)))
+                .flat_map(|(t, dir)| match t.pattern {
+                    true => targets::matched(&t.text, dir),
+                    false => t.paths(dir),
+                })
+                .collect(),
+        };
         // After a `cd` the hook cannot place, a relative path may be in any worst folder.
         if scope.dir.is_none() {
             let relative = texts.iter().filter(|t| !Path::new(&t.text).has_root());
@@ -707,7 +730,11 @@ impl Target {
                 .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
                 .collect(),
         };
-        let through: Vec<PathBuf> = out.iter().filter_map(|file| resolved(file)).collect();
+        let through = |file: &PathBuf| match itself {
+            true => resolved_folder(file),
+            false => resolved(file),
+        };
+        let through: Vec<PathBuf> = out.iter().filter_map(through).collect();
         out.extend(through);
         // After a `..` that steps back from a name that is not there yet, on a line that may make a
         // link, or after a part the line makes or re-points a link at, the rest may be anywhere.
@@ -748,7 +775,10 @@ impl Target {
 
     fn shown(&self) -> String {
         match self {
-            Target::Path(word) | Target::Key(word) | Target::Contents(word) => word.text.clone(),
+            Target::Path(word)
+            | Target::Key(word)
+            | Target::Itself(word)
+            | Target::Contents(word) => word.text.clone(),
             Target::Into(word, sources) => {
                 let name = sources
                     .first()
@@ -1021,7 +1051,13 @@ pub(crate) fn unknown_places(
             }
             true => {
                 let fits = |folder: &&String| names.iter().any(|n| may_be(n, folder));
-                folders.iter().filter(fits).cloned().collect()
+                let mut fit: Vec<String> = folders.iter().filter(fits).cloned().collect();
+                // It may also be empty, or go on with the folder the part before it names:
+                // `"$A/$B"/.ssh/authorized_keys`.
+                if found.is_any(i) {
+                    fit.push(String::new());
+                }
+                fit
             }
         };
         // Neither: a name of its own.
@@ -1324,11 +1360,14 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
     let (ops, flags) = operands(cmd, &program);
     let has_flag = |pred: &dyn Fn(&str) -> bool| flags.iter().any(|w| pred(&w.text));
     let path = |w: &Word| Target::Path(w.clone());
-    if matches!(
-        program.as_str(),
-        "truncate" | "rm" | "unlink" | "shred" | "srm"
-    ) {
-        return ops.iter().map(|w| (path(w), Change::Remove)).collect();
+    let itself = |w: &Word| Target::Itself(w.clone());
+    match program.as_str() {
+        // They change what a link leads to.
+        "truncate" | "shred" => return ops.iter().map(|w| (path(w), Change::Remove)).collect(),
+        "rm" | "unlink" | "srm" => {
+            return ops.iter().map(|w| (itself(w), Change::Remove)).collect()
+        }
+        _ => {}
     }
     let mut out: Vec<Target> = Vec::new();
     let mut moved: Vec<Target> = Vec::new();
@@ -1383,7 +1422,7 @@ fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
                 None => {}
             }
             if args.program == "mv" {
-                moved.extend(args.sources.iter().map(|w| Target::Path(w.clone())));
+                moved.extend(args.sources.iter().map(itself));
             }
         }
         "rsync" | "ditto" | "scp" => {
@@ -1902,6 +1941,80 @@ mod tests {
         assert!(!loses_hosts("# nothing\n", "Host new\n"));
         assert!(!mentions_program("sed -i '1i Include config.d/*' f"));
         assert!(mentions_program("sed -i '1i Include /tmp/x' f"));
+    }
+
+    /// A delete or a move of a link takes the link, not the file in `~/.ssh` it leads to; through a
+    /// linked folder, and with a slash after the link, it takes what is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_or_a_move_of_a_link_takes_the_link_alone() {
+        use std::os::unix::fs::symlink;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base =
+            std::env::temp_dir().join(format!("sshdir-links-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (home, proj, t) = (base.join("home"), base.join("proj"), base.join("t"));
+        for dir in [&home.join(".ssh"), &proj.join("d"), &t] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let key = home.join(".ssh/id_ed25519");
+        std::fs::write(&key, "x\n").unwrap();
+        std::fs::write(home.join("dotconfig"), "Host x\n").unwrap();
+        symlink(home.join("dotconfig"), home.join(".ssh/config")).unwrap();
+        symlink(&key, t.join("keyl")).unwrap();
+        symlink(home.join(".ssh"), t.join("sshl")).unwrap();
+        let homes = [home.clone()];
+        let refused = |line: &str| {
+            let line = line.replace("T/", &format!("{}/", t.display()));
+            let env = |_: &str| None;
+            let parsed = shell::parse(&line);
+            let start = Scope::new(&env, Some(&home), None, &proj, true);
+            let links = targets::line_links(&parsed, &start);
+            let known = Line {
+                homes: &homes,
+                worst: &homes,
+                names: &LineNames::of(&parsed),
+                links: &links,
+                own: None,
+            };
+            let mut found = false;
+            targets::walk(&parsed, start, &mut |cmd, _, scope| {
+                for (target, change) in written(cmd) {
+                    let files = target.all_files(scope, &known);
+                    let mut files = files.iter();
+                    found |= files.any(|f| judge("x", f, change, &homes, Tier::Relaxed).is_some());
+                }
+            });
+            found
+        };
+        for line in [
+            "rm T/keyl",
+            "rm -f T/key*",
+            "unlink T/keyl",
+            "cd T/ && rm keyl",
+            "mv T/keyl d/k",
+            "mv T/keyl T/old",
+            "rm -rf T/sshl",
+        ] {
+            assert!(!refused(line), "{line}");
+        }
+        for line in [
+            "rm T/sshl/id_ed25519",
+            "rm T/sshl/id_*",
+            "mv T/sshl/id_ed25519 d/x",
+            "rm ~/.ssh/id_ed25519",
+            "rm ~/.ssh/config",
+            "mv README.md T/keyl",
+            "cp README.md T/keyl",
+            "truncate -s 0 T/keyl",
+            "shred T/keyl",
+        ] {
+            assert!(refused(line), "{line}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

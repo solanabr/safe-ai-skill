@@ -38,7 +38,7 @@ use crate::gates::bash::MAX_PARSE_BYTES;
 use crate::gates::sshdir::{self, WordFor};
 use crate::gates::targets::LineLinks;
 use crate::gates::unknowns::{self, LineNames};
-use crate::gates::{credpaths, secretpath, targets};
+use crate::gates::{creddump, credpaths, secretpath, secrets, targets};
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
@@ -213,17 +213,21 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     let root = crate::gates::envread::session_root(cwd);
     let start = targets::Scope::new(&env, home, root.as_deref(), cwd, true);
     let links_may = targets::may_make_links(&parsed);
-    // Below Medium, what an archive or a clone makes is taken for the folders and files it most
-    // often is.
-    let own = match links_may && tier < Tier::Medium {
-        true => sshdir::own_links(&parsed, &start),
-        false => None,
+    let all = match links_may {
+        true => targets::line_links(&parsed, &start),
+        false => LineLinks::default(),
     };
-    let links = match (own, links_may) {
-        (Some(own), _) => own,
-        (None, true) => targets::line_links(&parsed, &start),
-        (None, false) => LineLinks::default(),
+    // What an archive or a clone makes is most often ordinary folders and files: below Medium it
+    // counts as those, and at every tier for a `cd ..` out of one.
+    let own = match links_may {
+        true => sshdir::own_links(&parsed, &start).unwrap_or_else(|| all.clone()),
+        false => LineLinks::default(),
     };
+    let links = match tier < Tier::Medium {
+        true => &own,
+        false => &all,
+    };
+    let (steps_may, steps_may_after) = targets::may_link_around_containers(&parsed, !own.makes);
     let names = LineNames::of(&parsed);
     // Where a relative host path may be after a `cd` the hook cannot place.
     let worst: Vec<PathBuf> = homes
@@ -233,12 +237,14 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         .collect();
     let mut dirs = vec![Here {
         dir: cwd.to_path_buf(),
-        links: &links,
+        links,
         links_may,
+        own: &own,
+        steps_may,
         worst: &worst,
         root: root.as_deref(),
         names: &names,
-        unplaced: false,
+        placed: Placed::Here,
         below: None,
     }];
     let mut found = Findings::default();
@@ -265,8 +271,9 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         };
         let before = found.list.len();
         let mut label = what;
-        for here in &dirs {
+        for here in &mut dirs {
             label = judge(cmd, here, &mut found);
+            here.steps_may = steps_may_after;
         }
         if found.list.len() > before {
             what = label;
@@ -279,6 +286,15 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     // already reaches: below Medium that is no ask.
     if tier < Tier::Medium && found.host_network == found.list.len() {
         return None;
+    }
+    // A store reached through a link or a `cd` gets what the same mount spelled out gets.
+    let mut stores = found.stores.iter().filter(|_| tier > Tier::Off);
+    if let Some(store) = stores.find(|store| denied_spelled_out(store, cwd, policy, tier)) {
+        return Some(Verdict::Deny(format!(
+            "safe-ai-skill container guard: this {what} mounts `{}`, a credential store, which is \
+             denied at every tier; drop that mount or ask the user to run it themselves.",
+            store.display()
+        )));
     }
     let named = found
         .list
@@ -324,6 +340,8 @@ struct Findings {
     hard: bool,
     /// How many of them are host networking.
     host_network: usize,
+    /// The credential stores the command line mounts for certain ([`store_at`]).
+    stores: Vec<PathBuf>,
 }
 
 impl Findings {
@@ -658,11 +676,17 @@ fn check_option(name: &str, value: Option<&str>, here: &Here, found: &mut Findin
         "-v" | "--volume" => {
             if let Some(mount) = volume_spec(v, here) {
                 found.push_mount("a bind mount of", mount);
+                found
+                    .stores
+                    .extend(host_side(v).and_then(|raw| store_at(raw, here, true)));
             }
         }
         "--mount" => {
             if let Some(mount) = mount_spec(v, here) {
                 found.push_mount("a bind mount of", mount);
+                found
+                    .stores
+                    .extend(mount_source(v).and_then(|raw| store_at(raw, here, false)));
             }
         }
         _ => {}
@@ -754,8 +778,13 @@ fn host_side(spec: &str) -> Option<&str> {
     None
 }
 
-/// A `--mount type=bind,source=…,target=…` spec.
+/// The finding of a `--mount type=bind,source=…,target=…` spec.
 fn mount_spec(spec: &str, here: &Here) -> Option<Mount> {
+    host_path_risk(mount_source(spec)?, here)
+}
+
+/// The host side of a `--mount type=bind,source=…` spec; `None` for another type.
+fn mount_source(spec: &str) -> Option<&str> {
     let mut kind = "volume";
     let mut source = None;
     for field in spec.split(',') {
@@ -766,10 +795,53 @@ fn mount_spec(spec: &str, here: &Here) -> Option<Mount> {
             _ => {}
         }
     }
-    if !kind.eq_ignore_ascii_case("bind") {
+    source.filter(|_| kind.eq_ignore_ascii_case("bind"))
+}
+
+/// The credential store that the host path `raw` of the command line leads to for certain: from the
+/// folder a `cd` the hook placed goes to, or through links that are there. `None` where it only may
+/// be one, and for one spelled out as a word of its own (`word`: `-v ~/.aws:/m`), which [`creddump`]
+/// sees itself; it does not look inside a `--mount` value.
+fn store_at(raw: &str, here: &Here, word: bool) -> Option<PathBuf> {
+    if here.placed != Placed::Here || here.below.is_some() || !is_path_like(raw) {
         return None;
     }
-    host_path_risk(source?, here)
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let scope = targets::Scope::new(&env, home, here.root, &here.dir, false);
+    let texts = scope.texts(&Word::spelled(raw)).into_iter();
+    let from_here = !raw.starts_with(['/', '~', '$', '`']) || spells_this_folder(raw);
+    let spelled_out = |text: &targets::Text| {
+        word && !from_here && credpaths::is_credential(&lexical(Path::new(&text.text)))
+    };
+    let mut places = texts
+        .filter(|text| text.empty.is_empty() && !text.pattern && !spelled_out(text))
+        .flat_map(|text| {
+            let path = here.dir.join(&text.text);
+            let landed = crate::localfs::landing_of(&path).into_place();
+            let real = crate::localfs::canonicalize(&path).ok();
+            [Some(lexical(&path)), landed, real]
+        })
+        .flatten();
+    places.find(|place| credpaths::is_credential(place))
+}
+
+/// Whether a command line that mounts `store` spelled out is denied for naming it, which
+/// [`creddump`] and the secret gate decide.
+fn denied_spelled_out(store: &Path, cwd: &Path, policy: &Policy, tier: Tier) -> bool {
+    let store = store.to_string_lossy();
+    if store.contains('\'') {
+        return false;
+    }
+    let line = format!("docker run -v '{store}':/k img");
+    matches!(
+        creddump::decide(&line, cwd, policy, tier),
+        Some(Verdict::Deny(_))
+    ) || matches!(
+        secrets::decide(&line, cwd, policy),
+        crate::io::Decision::Deny { .. }
+    )
 }
 
 /// Whether a mount source names a path rather than a named volume.
@@ -828,14 +900,14 @@ fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> 
             match here.names.unset_parts(&to.text, &known) {
                 // A variable nothing sets, a script's own folder: what is spelled out below it
                 // counts.
-                Some(read) if !here.unplaced => {
+                Some(read) if here.placed != Placed::Lost => {
                     for text in read {
-                        enter(&mut out, here, dir, false, Some(past_unset(&text)));
+                        enter(&mut out, here, dir, Placed::Here, Some(past_unset(&text)));
                     }
                 }
                 // A substitution the hook cannot run, or a variable set from one: the folder cannot
                 // be placed.
-                _ => enter(&mut out, here, dir, true, None),
+                _ => enter(&mut out, here, dir, Placed::Lost, None),
             }
             continue;
         }
@@ -852,20 +924,61 @@ fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> 
             // Through a part a link the line makes or re-points may lead anywhere, or a `..` after
             // a name that is not there yet on a line that may make a link, the folder cannot be
             // placed; nor can one below such a folder.
-            let unplaced = text.made_part(Some(dir), here.links).is_some()
-                || (here.links_may && unknown)
-                || over_cap
-                || (here.unplaced && !Path::new(&spelled).has_root());
+            let from = match Path::new(&spelled).has_root() {
+                true => Placed::Here,
+                false => here.placed,
+            };
+            // `cd ..` out of a folder the line went into steps back from it as the shell spells it,
+            // unless the line may have made it a link.
+            let steps = Path::new(&spelled).components().next() == Some(Component::ParentDir);
+            let (links, may) = match steps {
+                true => (here.own, here.steps_may),
+                false => (here.links, here.links_may),
+            };
+            let through_a_link = text.made_part(Some(dir), links).is_some() || (may && unknown);
+            // A link the line makes and says where to is followed there.
+            let led =
+                led(&path, links).filter(|_| through_a_link && !over_cap && from == Placed::Here);
+            for place in led.iter().flatten() {
+                enter(&mut out, here, place, Placed::Here, None);
+            }
+            let placed = match (through_a_link && led.is_none()) || over_cap {
+                true if here.steps_may || here.own.makes => Placed::Lost,
+                true => from.max(Placed::Unsure),
+                false => from,
+            };
             // From below a folder that names nothing, a relative one is still below it.
             let rooted = Path::new(&spelled).has_root();
             let under = here.below.as_ref().filter(|_| !rooted);
             let under = under.map(|under| below(&under.join(&spelled)));
             for place in std::iter::once(lexical(&path)).chain(physical) {
-                enter(&mut out, here, &place, unplaced, under.clone());
+                enter(&mut out, here, &place, placed, under.clone());
             }
         }
     }
     Some(out)
+}
+
+/// Where `path` leads through the first link in it that the line makes, when the line says where
+/// each such link leads ([`LineLinks::leads_of`]): `current/..` after `ln -sfn app current`.
+fn led(path: &Path, links: &LineLinks) -> Option<Vec<PathBuf>> {
+    let mut at = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::CurDir => {}
+            other => at.push(other),
+        }
+        if links.made.contains(&at) {
+            let rest = parts.as_path();
+            let leads = links.leads_of(&at)?;
+            return Some(leads.iter().map(|to| lexical(&to.join(rest))).collect());
+        }
+    }
+    None
 }
 
 /// Take `dir` into `out`, the folders a command may run in, as entered from `here`.
@@ -873,13 +986,13 @@ fn enter<'a>(
     out: &mut Vec<Here<'a>>,
     here: &Here<'a>,
     dir: &Path,
-    unplaced: bool,
+    placed: Placed,
     below: Option<PathBuf>,
 ) {
     match out.iter_mut().find(|h| h.dir == *dir && h.below == below) {
-        Some(known) => known.unplaced |= unplaced,
+        Some(known) => known.placed = known.placed.max(placed),
         None => out.push(Here {
-            unplaced,
+            placed,
             below,
             ..here.at(dir)
         }),
@@ -910,6 +1023,19 @@ fn below(rest: &Path) -> PathBuf {
     out
 }
 
+/// Whether the hook knows the folder a command runs in ([`Here::placed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Placed {
+    /// It does.
+    Here,
+    /// A `..` steps back from a name that is not there, which nothing the line names makes a link: a
+    /// relative host path counts by name in each of [`Here::worst`].
+    Unsure,
+    /// It may be any folder: a `cd` into one the hook cannot read (`cd "$(cat d.txt)"`), or through
+    /// a link the line may make. The folder itself counts too.
+    Lost,
+}
+
 /// Where a command of the line runs, and what the line does to the links its host paths may go
 /// through.
 struct Here<'a> {
@@ -919,6 +1045,11 @@ struct Here<'a> {
     links: &'a LineLinks,
     /// A command of the line may make a link ([`targets::may_make_links`]).
     links_may: bool,
+    /// The links it makes other than by unpacking an archive or by git ([`sshdir::own_links`]).
+    own: &'a LineLinks,
+    /// The folder may be a link the line makes, for a `cd ..` out of it
+    /// ([`targets::may_link_around_containers`]).
+    steps_may: bool,
     /// The folders a command may be in when a `cd` cannot be placed: the homes, the project and
     /// `/`.
     worst: &'a [PathBuf],
@@ -926,9 +1057,8 @@ struct Here<'a> {
     root: Option<&'a Path>,
     /// What the variables of the line may name.
     names: &'a LineNames,
-    /// The folder cannot be placed ([`cd_dirs`]): a relative host path counts by name in each of
-    /// [`Here::worst`].
-    unplaced: bool,
+    /// Whether the folder is `dir` ([`cd_dirs`]).
+    placed: Placed,
     /// Where it is below a folder that names nothing by itself (`cd "$APP"`,
     /// `cd "$(dirname "$0")"`): a host path in it counts by what is spelled out below that folder.
     /// `dir` is then where the line was before, where a compose file is looked for.
@@ -942,10 +1072,12 @@ impl<'a> Here<'a> {
             dir: dir.to_path_buf(),
             links: self.links,
             links_may: self.links_may,
+            own: self.own,
+            steps_may: self.steps_may,
             worst: self.worst,
             root: self.root,
             names: self.names,
-            unplaced: false,
+            placed: Placed::Here,
             below: None,
         }
     }
@@ -1058,15 +1190,12 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
         }
     }
     // In a folder a `cd` before cannot place, a relative host path, or one spelled from `$PWD`,
-    // counts by name in each home.
-    if here.unplaced {
-        let pwd = ["$PWD/", "${PWD}/", "$(pwd)/"];
-        let rest = match rooted {
-            false => Some(raw.trim_start_matches("./")),
-            true => pwd.iter().find_map(|p| raw.strip_prefix(p)),
-        };
+    // counts by name in each home, and where the line is lost that folder itself as the home.
+    if here.placed > Placed::Here {
+        let mut rests = in_folder(raw, rooted, &scope, dir);
+        rests.retain(|rest| here.placed == Placed::Lost || !rest.is_empty());
         let worst = here.worst.iter();
-        for place in rest
+        for place in rests
             .iter()
             .flat_map(|rest| worst.clone().map(move |w| w.join(rest)))
         {
@@ -1098,6 +1227,13 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
     risk
 }
 
+/// Whether the host path `raw` is spelled from the folder the command runs in: `"$PWD"/x`,
+/// `"$(pwd -P)"`, `"$(realpath .)"`.
+fn spells_this_folder(raw: &str) -> bool {
+    let here = ["PWD", "pwd", "realpath .", "readlink -f ."];
+    here.iter().any(|here| raw.contains(here))
+}
+
 /// What the host path `raw` names in `dir`, the folder the command runs in, when it is relative or
 /// spelled from that folder, however it is: `-v "$PWD":/app`, `"$(pwd -P)"`, `` `pwd` ``,
 /// `"${PWD%/}"/x`. An empty one is the folder itself. A path spelled out (`~`, `/x`) is where it says,
@@ -1106,8 +1242,7 @@ fn in_folder(raw: &str, rooted: bool, scope: &targets::Scope, dir: &Path) -> Vec
     if !rooted {
         return vec![raw.to_string()];
     }
-    const HERE: &[&str] = &["PWD", "pwd", "realpath .", "readlink -f ."];
-    if !HERE.iter().any(|here| raw.contains(here)) {
+    if !spells_this_folder(raw) {
         return Vec::new();
     }
     let real = crate::localfs::canonicalize(dir).ok();

@@ -719,7 +719,8 @@ fn scan_bash(
     }
     // The line's own variables as it gives them: `D=$HOME/.claude/plugins/data; rm -rf "$D"/*`
     // is the same wipe spelled out.
-    let line_values = with_line_values(command, &posix, budget, |text, budget| {
+    let leads = |value: &str| leads_to_own(value, protected);
+    let line_values = with_line_values(command, &posix, &leads, budget, |text, budget| {
         let reading = Reading::LineValues;
         check_text(text, protected, &mut runs, &mut plain_cwd, budget, reading)
     })?;
@@ -1948,6 +1949,46 @@ fn may_name_state(name: &str, protected: &Protected) -> bool {
             || could_be(name, "hooks.json"))
 }
 
+/// Most values of one variable [`value_forms`] reads on their own.
+const MAX_VALUE_FORMS: usize = 16;
+
+/// `text`, a word with two or more variables that `known` gives several values each, once with
+/// each value of each such variable that holds folders (a value with a `/`) in its place, the
+/// others as written: what a reading of every combination may leave out past its cap. Empty for a
+/// word with fewer such variables.
+fn value_forms(text: &str, known: &dyn Fn(&str) -> Option<Vec<String>>) -> Vec<String> {
+    let mut names: Vec<(String, Vec<String>)> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        let Some(spelled) = secretpath::expansion_at(&rest[at..]) else {
+            break;
+        };
+        rest = &rest[at + spelled.len().max(1)..];
+        let name = spelled.trim_start_matches('$');
+        let name = name.trim_start_matches('{').trim_end_matches('}');
+        let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !plain || names.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        if let Some(values) = known(spelled).filter(|values| values.len() > 1) {
+            names.push((name.to_string(), values));
+        }
+    }
+    if names.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (name, values) in names
+        .iter()
+        .filter(|(_, v)| v.iter().any(|v| v.contains('/')))
+    {
+        for value in values.iter().take(MAX_VALUE_FORMS) {
+            out.push(put_variable(text, name, value));
+        }
+    }
+    out
+}
+
 /// A place a word may name ([`linked_places`]), as [`normalize_path`] spells it.
 struct Place {
     path: String,
@@ -2005,6 +2046,13 @@ fn linked_places(
         .collect();
     let unknown = texts.is_empty() || texts.iter().any(|(t, _, _)| !t.empty.is_empty());
     let known = |spelled: &str| secretpath::known_in(scope, spelled);
+    // Where two variables of the word take several values each, more than one reading of the word
+    // holds: each value of one that holds folders read on its own, as the line's own variables are
+    // past their cap (`for A in … ~/.claude/plugins; do for B in … data/s*; do rm -rf "$A/$B"`).
+    for form in value_forms(&word.text, &known) {
+        let form = Word::spelled(&form);
+        texts.extend(scope.texts(&form).into_iter().map(|t| (t, whole, None)));
+    }
     // Removing all in a folder the hook cannot know may be of one of ours
     // (`D=$(cat d.txt); rm -rf "$D"/*`), where reading it by `*` alone says nothing.
     let removes_all =
@@ -3364,17 +3412,94 @@ const MAX_LINE_READINGS: usize = 16;
 /// [`MAX_LINE_READINGS`]. Past it, the words at their worst: a variable with more than one value,
 /// each a single name, stands for any name (`*`, matched against the names where it is); and past
 /// the cap still, each value of a variable that holds folders is read on its own, the others like
-/// it as written, a part the hook does not know. The first reason `check` gives.
+/// it as written, a part the hook does not know, and one that leads to a folder of ours with each
+/// value of another too ([`MAX_PAIRS`]). The line is read as the shell spells out what the hook can
+/// tell of it too ([`linevalues::spellings`]: `${X:-$HOME/x}` whatever the hook takes `X` to hold,
+/// but for its own `TMPDIR` where [`linevalues::tmpdir_held`] holds, `$(echo …)`, a list's words as
+/// bash and as zsh number them), and so is each value ([`line_values`]). A cut of a value
+/// (`${D#~}`, `${D/x}`, `${D:1}`) the hook cannot read as one text is read each way the shell may
+/// read it, at worst where it cannot read it at all ([`linevalues::cut_readings`]). A line that
+/// changes the case of a value (`${D^^}`) is read with the value itself in place too
+/// ([`linevalues::uncased`]), and a list's word that the hook cannot tell as each of its words
+/// ([`linevalues::any_words`]). The first reason `check` gives.
 fn with_line_values(
     command: &str,
     posix: &str,
+    leads: &dyn Fn(&str) -> bool,
     budget: &mut Budget,
     mut check: impl FnMut(&str, &mut Budget) -> Result<Option<String>, TooComplex>,
 ) -> Result<Option<String>, TooComplex> {
     if !posix.contains('$') {
         return Ok(None);
     }
-    let given = line_values(command, posix, budget)?;
+    if let Some(reason) = with_values_put(command, posix, &[], leads, budget, &mut check)? {
+        return Ok(Some(reason));
+    }
+    let lists: Vec<_> = linevalues::line_lists(command);
+    let lists: Vec<_> = lists.iter().map(linevalues::List::lowered).collect();
+    if let Some((text, given)) = linevalues::any_words(posix, &lists) {
+        budget.spend(text.len())?;
+        if let Some(reason) = with_values_put(command, &text, &given, leads, budget, &mut check)? {
+            return Ok(Some(reason));
+        }
+    }
+    let Some(plain) = linevalues::uncased(posix) else {
+        return Ok(None);
+    };
+    budget.spend(plain.len())?;
+    if let Some(reason) = check(&plain, budget)? {
+        return Ok(Some(reason));
+    }
+    let line = linevalues::uncased(command);
+    let line = line.as_deref().unwrap_or(command);
+    with_values_put(line, &plain, &[], leads, budget, &mut check)
+}
+
+/// Most readings [`with_line_values`] makes, past [`MAX_LINE_READINGS`], of one value that leads to a
+/// folder of ours with each value of another variable.
+const MAX_PAIRS: usize = 64;
+
+/// Whether the path `value`, of a line's own variable as the scan reads it (lowercased, `$home/x`,
+/// `~/x`), is a folder of ours, one in it, or the start of the path to one, as far as it is spelled.
+fn leads_to_own(value: &str, protected: &Protected) -> bool {
+    let Some(home) = protected.home.as_deref() else {
+        return false;
+    };
+    let path = normalize_path(&expand_home(value, &home.to_string_lossy()));
+    let own = own_folders(protected);
+    path.len() > 1
+        && own
+            .iter()
+            .any(|own| own.starts_with(&path) || path.starts_with(own))
+}
+
+/// [`with_line_values`] of the line as it is written, with `more` values of variables that `posix`
+/// reads and `command` does not give ([`linevalues::any_words`]).
+fn with_values_put(
+    command: &str,
+    posix: &str,
+    more: &[(String, String)],
+    leads: &dyn Fn(&str) -> bool,
+    budget: &mut Budget,
+    check: &mut impl FnMut(&str, &mut Budget) -> Result<Option<String>, TooComplex>,
+) -> Result<Option<String>, TooComplex> {
+    let held = linevalues::tmpdir_held(command);
+    for words in linevalues::spellings(posix, held) {
+        budget.spend(words.len())?;
+        if let Some(reason) = check(&words, budget)? {
+            return Ok(Some(reason));
+        }
+    }
+    if !linevalues::may_set(command) {
+        return Ok(None);
+    }
+    let mut given = line_values(command, posix, held, budget)?;
+    for (name, value) in more {
+        match given.iter_mut().find(|(n, _)| n == name) {
+            Some((_, values)) => values.push(value.clone()),
+            None => given.push((name.clone(), vec![value.clone()])),
+        }
+    }
     let counts: Vec<usize> = given.iter().map(|(_, values)| values.len()).collect();
     let within = |each: &dyn Fn(usize) -> bool| {
         (0..counts.len())
@@ -3405,10 +3530,25 @@ fn with_line_values(
         };
         let text = put(put(posix.to_string()));
         budget.spend(text.len())?;
-        match text == posix {
-            true => Ok(None),
-            false => check(&text, budget),
+        if text != posix {
+            if let Some(reason) = check(&text, budget)? {
+                return Ok(Some(reason));
+            }
         }
+        // A cut `put_variable` cannot read as one text, each way the shell may read it; past
+        // the cap, the Bash gates' own reading asks above Off.
+        let pairs: Vec<(String, String)> = given
+            .iter()
+            .zip(pick)
+            .filter_map(|((name, _), value)| value.map(|value| (name.clone(), value.to_string())))
+            .collect();
+        for reading in linevalues::cut_readings(&text, &pairs).unwrap_or_default() {
+            budget.spend(reading.len())?;
+            if let Some(reason) = check(&reading, budget)? {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
     };
     match within(&|i| !any_name[i]) {
         Some(all) => {
@@ -3428,7 +3568,9 @@ fn with_line_values(
             }
         }
         None => {
-            for at in (0..given.len()).filter(|&i| !any_name[i] && counts[i] > 1) {
+            let several = |i: &usize| !any_name[*i] && counts[*i] > 1;
+            let mut pairs = 0usize;
+            for at in (0..given.len()).filter(several) {
                 for value in &given[at].1 {
                     let pick: Vec<Option<&str>> = (0..given.len())
                         .map(|i| {
@@ -3446,6 +3588,24 @@ fn with_line_values(
                     if let Some(reason) = read(&pick, budget)? {
                         return Ok(Some(reason));
                     }
+                    // One that leads to a folder of ours, with each value of another below it too
+                    // (`for A in … ~/.claude/plugins; do for B in y data/s*; do rm -rf "$A/$B"`).
+                    if !leads(value) {
+                        continue;
+                    }
+                    for other in (0..given.len()).filter(|i| *i != at && several(i)) {
+                        for below in &given[other].1 {
+                            if pairs == MAX_PAIRS {
+                                break;
+                            }
+                            pairs += 1;
+                            let mut pick = pick.clone();
+                            pick[other] = Some(below.as_str());
+                            if let Some(reason) = read(&pick, budget)? {
+                                return Ok(Some(reason));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3453,18 +3613,20 @@ fn with_line_values(
     Ok(None)
 }
 
-/// Each variable the line itself gives a value that `posix` uses ([`linevalues::assigned`]), with
-/// those values as a word reads them, lowercased, each in every reading of the temporary folder's
-/// variables ([`shell::with_temp_readings`]: `D=${TMP:-$HOME/x}`).
+/// Each variable the line itself gives a value that `posix` uses, with the values in effect where a
+/// command reads it ([`linevalues::in_effect`]) as a word reads them, lowercased, each in every
+/// reading of the temporary folder's variables and spelled out ([`linevalues::value_readings`]:
+/// `D=${TMP:-$HOME/x}`, `D=$(echo ~/x)`), `held` as [`linevalues::tmpdir_held`] says.
 fn line_values(
     command: &str,
     posix: &str,
+    held: bool,
     budget: &mut Budget,
 ) -> Result<Vec<(String, Vec<String>)>, TooComplex> {
     budget.spend(command.len())?;
     let mut given: Vec<(String, Vec<String>)> = Vec::new();
     let mut seen: HashSet<(usize, String)> = HashSet::new();
-    for (name, value) in linevalues::assigned(command) {
+    for (name, value) in linevalues::in_effect(command, held) {
         let name = name.to_lowercase();
         if value.starts_with('(') || !uses_variable(posix, &name) {
             continue;
@@ -3476,7 +3638,7 @@ fn line_values(
                 given.len() - 1
             }
         };
-        for reading in shell::with_temp_readings(&value) {
+        for reading in linevalues::value_readings(&value, held) {
             budget.spend(reading.len())?;
             let reading = reading.to_lowercase().replace(['\'', '"', '\\'], "");
             if seen.insert((at, reading.clone())) {
@@ -4450,10 +4612,27 @@ fn protected_kind(word: &str, protected: &Protected, names: Names) -> Option<Kin
     if protected.hooks_files.iter().any(|f| contains_path(word, f)) {
         return Some(Kind::HooksJson);
     }
-    let project_state = comps
-        .windows(2)
-        .any(|w| could_be(w[0], ".safe-ai-skill") && is_state_component(w[1]));
+    // Markdown bold around a path (`**docs/a.md**`) holds `**` in a longer component, which the
+    // glob reader rejects and [`could_be`] then takes for anything; the shell reads it as `*`.
+    let project_state = comps.windows(2).any(|w| {
+        could_be(&one_star(w[0]), ".safe-ai-skill") && is_state_component(&one_star(w[1]))
+    });
     project_state.then_some(Kind::ProjectState)
+}
+
+/// Path component `c` as the shell matches it: a run of `*` in a longer component is one `*`
+/// (`**docs` is `*docs`, in bash and in zsh); a component of `*` alone stays as it is.
+fn one_star(c: &str) -> String {
+    if !c.contains("**") || c.chars().all(|ch| ch == '*') {
+        return c.to_string();
+    }
+    let mut out = String::with_capacity(c.len());
+    for ch in c.chars() {
+        if !(ch == '*' && out.ends_with('*')) {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Whether component `c` names a plugin data dir: the live one's basename and, with
@@ -10692,6 +10871,21 @@ mod tests {
     fn assert_defer(command: &str) {
         let d = bash(command);
         assert_eq!(d, Decision::Defer, "{command}");
+    }
+
+    #[test]
+    fn markdown_bold_around_a_path_names_no_state_file() {
+        assert_eq!(one_star("**docs"), "*docs");
+        assert_eq!(one_star("a.md**"), "a.md*");
+        assert_eq!(one_star("**"), "**");
+        assert_eq!(one_star("t*.json"), "t*.json");
+        let kind = |word: &str| protected_kind(word, &protected(), Names::Off);
+        assert_eq!(kind("**docs/regression-tests.md**"), None);
+        assert_eq!(kind(".safe-ai-skill/tier.json"), Some(Kind::ProjectState));
+        assert_eq!(kind(".safe-ai-skill/t**.json"), Some(Kind::ProjectState));
+        assert_eq!(kind(".s*/tier.json"), Some(Kind::ProjectState));
+        assert_defer("echo '**docs/regression-tests.md**'");
+        assert_deny("echo x > .safe-ai-skill/tier.json");
     }
 
     /// A temporary world for the link readings: a home whose Claude Code plugins' data folder holds

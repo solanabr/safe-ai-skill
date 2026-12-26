@@ -52,11 +52,12 @@ fn same_as_plain(tag: &str, forms: &[&str]) {
 }
 
 /// Every [`PLAIN`] command in place of `CMD` in each form asks at Relaxed and Medium and is denied
-/// at High: the gate cannot read what the form runs.
+/// at High: the gate cannot read all of what the form runs. One that is denied as typed may be
+/// denied there too, where a reading of the line shows it (a list's element).
 fn unread(tag: &str, forms: &[&str]) {
     let w = world(tag);
     let mut wrong = Vec::new();
-    for (command, _) in PLAIN {
+    for (command, plain) in PLAIN {
         for form in forms {
             let line = form.replace("CMD", command).replace("TO", TO);
             for (tier, want) in [
@@ -65,7 +66,7 @@ fn unread(tag: &str, forms: &[&str]) {
                 (Tier::High, "deny"),
             ] {
                 let got = w.verdict(tier, &line);
-                if got != want {
+                if got != want && !(got == "deny" && *plain == "deny") {
                     wrong.push(format!("{tier:?}: want {want:?}, got {got:?}: {line}"));
                 }
             }
