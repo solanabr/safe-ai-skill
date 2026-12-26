@@ -407,13 +407,15 @@ fn line_reach(
     let reading = reads.unwrap_or(&worst);
     // After a `cd` the hook cannot place, where the line runs is not known: anywhere, or for a guard
     // that takes an unset name for nothing, nowhere it knows.
-    let mut after: secretpath::AfterCd<bool> = secretpath::AfterCd::of(&parsed);
-    targets::walk(&parsed, start, &mut |cmd, streams, scope| {
-        let lost = after.before(streams);
+    let mut cds: crate::gates::cds::ByCd<bool> = Default::default();
+    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+        let lost = cds.at(scope);
         let elsewhere = (lost || scope.unplaced_dir()).then(|| secretpath::unplaced_scope(scope));
         if matches!(cmd.program().as_str(), "cd" | "pushd") {
             let counts = reading.unset_anywhere || cmd.words.iter().any(substitutes);
-            after.leaves(streams, counts && secretpath::cd_lost(cmd, scope, lost));
+            cds.then(counts && secretpath::cd_lost(cmd, scope, lost));
+        } else if cmd.program() == "popd" {
+            cds.then(false);
         }
         let scope = elsewhere.as_ref().unwrap_or(scope);
         if found.is_none() {

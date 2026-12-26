@@ -671,6 +671,12 @@ const ROWS: &[&str] = &[
     "node tools/seed.mjs && cd app && npm test && cd ..",
     "for f in tools/*.py; do python3 \"$f\"; done; cd out && ls",
     "cd app && npm run build && cd .. && bash tools/pack.sh",
+    // ---- A script whose own text names a protected folder, given the file it edits
+    "python3 scripts/docs_edit.py docs/guide.md && git diff --stat",
+    "for f in docs/*.md; do python3 scripts/docs_edit.py \"$f\"; done",
+    "D={proj}/scripts; for p in limits scripts; do python3 -I $D/docs_edit.py docs/guide.md $p; done",
+    "D={proj}/scripts; W=docs/guide.md; c(){ python3 -I $D/docs_edit.py $W $1 --write; }; c limits",
+    "D={proj}/scripts; python3 -I $D/docs_edit.py docs/guide.md limits",
     // ---- What a command prints, deleted or read
     "rm -rf $(find . -name node_modules -prune)",
     "DIRS=$(find . -name node_modules -prune); rm -rf $DIRS",
@@ -931,29 +937,7 @@ const FOLDERS: &[(&str, &str)] = &[
 ];
 
 /// Lines that are not silent yet, each with the decision that changes it.
-const PENDING: &[(&str, &str)] = &[
-    // A script whose own strings are prose that names a protected folder.
-    (
-        "398",
-        "python3 scripts/docs_edit.py docs/guide.md && git diff --stat",
-    ),
-    (
-        "398",
-        "for f in docs/*.md; do python3 scripts/docs_edit.py \"$f\"; done",
-    ),
-    (
-        "398",
-        "D={proj}/scripts; for p in limits scripts; do python3 -I $D/docs_edit.py docs/guide.md $p; done",
-    ),
-    (
-        "398",
-        "D={proj}/scripts; W=docs/guide.md; c(){ python3 -I $D/docs_edit.py $W $1 --write; }; c limits",
-    ),
-    (
-        "398",
-        "D={proj}/scripts; python3 -I $D/docs_edit.py docs/guide.md limits",
-    ),
-];
+const PENDING: &[(&str, &str)] = &[];
 
 /// Lines each world must not leave silent. A world the hooks do not judge would pass every other test.
 const CONTROLS: &[&str] = &[

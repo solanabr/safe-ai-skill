@@ -288,6 +288,33 @@ fn an_rpc_host_is_closed_where_the_settings_close_it() {
     }
 }
 
+/// A file that quotes an old failure, read on a line where nothing connects: no command failed, so nothing
+/// is told. The same text from a program that may have connected is explained.
+#[test]
+fn a_file_that_quotes_a_failure_gets_nothing() {
+    let w = World::new("sentence-quoted");
+    let text = "- Behind a proxy the download failed with `getaddrinfo ENOTFOUND github.com`.\n";
+    for (line, silent) in [
+        ("sed -n '1,40p' CHANGELOG.md | cut -c1-500", true),
+        ("for f in docs/*.md; do head -5 \"$f\" | cat; done", true),
+        ("date; cat CHANGELOG.md | head", true),
+        ("export A=1; cat CHANGELOG.md | head", true),
+        ("cp CHANGELOG.md out.md && cat out.md | head", true),
+        (
+            "mkdir -p out && cat CHANGELOG.md | head > out/c.txt; cat out/c.txt",
+            true,
+        ),
+        ("npm run seed 2>&1 | tail -5", false),
+        (
+            "for s in a b; do node \"$s.js\" 2>&1 | tail -1; done",
+            false,
+        ),
+    ] {
+        let answer = w.after(RELAXED, json!({ "command": line }), text, false);
+        assert_eq!(answer == Value::Null, silent, "{line}: {answer}");
+    }
+}
+
 #[test]
 fn a_failure_of_another_cause_or_outside_gets_nothing() {
     let w = World::new("sentence-none");

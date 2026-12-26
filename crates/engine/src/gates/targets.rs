@@ -1664,6 +1664,7 @@ impl LineLinks {
             Made::At { links, within } => {
                 self.leads.resize(self.made.len(), Vec::new());
                 self.made.extend_from_slice(links);
+                // `fd … -x ln` is a command of the line, and so is the `ln` it runs.
                 for folder in within {
                     if !self.within.contains(folder) {
                         self.within.push(folder.clone());

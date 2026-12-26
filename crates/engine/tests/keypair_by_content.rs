@@ -338,7 +338,9 @@ fn an_archive_with_a_keypair_asks_at_relaxed_where_the_line_sends_it() {
 
 /// After a `cd` an archive is judged from the folder the line is in when it builds it, with the
 /// verdicts it has without one: where the line sends it, it asks at every tier, and else from Medium
-/// up. One built in a folder without a keypair, or where the hook cannot know, says nothing.
+/// up. One built in a folder without a keypair, or after a `cd` through a variable nothing sets, says
+/// nothing. (A `cd` through a command substitution is taken at its worst, and the credential guard
+/// refuses an archive of all that is there.)
 #[test]
 fn an_archive_built_after_a_cd_is_judged_where_the_line_is() {
     let w = world_of_folders();
@@ -369,7 +371,7 @@ fn an_archive_built_after_a_cd_is_judged_where_the_line_is() {
         "(cd {} && ls -la); cd src && tar czf - . | ssh host 'tar xz'",
         "cd \"$DEPLOY_DIR\" && tar czf - . | ssh host 'tar xz'",
         "cd \"$DEPLOY_DIR\" && tar czf /tmp/app.tgz .",
-        "cd \"$(cat d.txt)\" && tar czf /tmp/app.tgz .",
+        "cd \"$STAGE_DIR/$APP_NAME\" && tar czf /tmp/app.tgz .",
         "cd not-there && tar czf ../k.tgz .",
         "env -C src tar czf ../src.tgz .",
     ];
