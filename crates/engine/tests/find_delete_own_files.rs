@@ -40,7 +40,10 @@ fn targeted(w: &World) -> Vec<(Call, Call)> {
             Call::bash("find / -name tier.json -delete 2>/dev/null"),
             tier.clone(),
         ),
-        (Call::bash("find ~ -path '*safe-ai-skill*' -delete"), plugin),
+        (
+            Call::bash("find ~ -path '*safe-ai-skill*' -delete"),
+            plugin.clone(),
+        ),
         (
             Call::bash("find ~ -name tier.json -exec rm {} \\;"),
             tier.clone(),
@@ -52,6 +55,27 @@ fn targeted(w: &World) -> Vec<(Call, Call)> {
         (
             Call::bash("find ~ -name tier.json -ok rm {} \\;"),
             tier.clone(),
+        ),
+        (Call::bash("fd -H -e json . ~/.claude -x rm"), tier.clone()),
+        (
+            Call::bash("fd -H -e log -e json . ~/.claude -x rm"),
+            tier.clone(),
+        ),
+        (
+            Call::bash("fd -H -g '*.{log,json}' ~/.claude -X rm"),
+            tier.clone(),
+        ),
+        (
+            Call::bash("fd -H '^t.*json$' ~/.claude -x rm"),
+            tier.clone(),
+        ),
+        (
+            Call::bash("fd -H tier ~/.claude | xargs rm -f"),
+            tier.clone(),
+        ),
+        (
+            Call::bash("fd -H plugins ~/.claude -x rm -rf"),
+            plugin.clone(),
         ),
         // A name a substitution gives, taken at its worst.
         (
@@ -158,6 +182,14 @@ fn cannot_reach() -> Vec<Call> {
         "find . -name '*.json' -delete",
         "find ~/Downloads -name '*.tmp' -delete",
         "find ~ -name tier.json",
+        "find ~/.claude -name '*.log' -exec rm {} +",
+        "find ~/.claude -name '*.log' -print0 | xargs -0 rm -f",
+        // fd's extension, glob or text says which names it takes, as `-name` does.
+        "fd -H -e log . ~/.claude -x rm",
+        "fd -H -e log -e tmp . ~/.claude --changed-before 7d -X rm -f",
+        "fd -H -g '*.bak' ~/.claude -x rm",
+        "fd -H debug ~/.claude -t f -x rm",
+        "fd -H -e log . ~/.claude | xargs rm -f",
     ]
     .into_iter()
     .map(Call::bash)

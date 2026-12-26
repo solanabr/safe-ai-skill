@@ -182,7 +182,13 @@ impl Select {
     /// Whether it selects by name at all: a pattern that is not one that matches every name, or an
     /// extension, as is asked of find's tests.
     pub(super) fn names(&self) -> bool {
-        let every = |word: &Word| match self.how {
+        let mut patterns = self.patterns.iter();
+        !self.extensions.is_empty() || patterns.any(|(_, word)| !self.takes_every_name(word))
+    }
+
+    /// Whether its pattern `word` matches every name.
+    fn takes_every_name(&self, word: &Word) -> bool {
+        match self.how {
             How::Glob => matches!(word.text.as_str(), "" | "*" | "**" | "**/*"),
             How::Regex => matches!(
                 word.text.as_str(),
@@ -190,12 +196,44 @@ impl Select {
             ),
             How::Fixed => word.text.is_empty(),
             How::Exact => false,
-        };
-        !self.extensions.is_empty() || self.patterns.iter().any(|(_, word)| !every(word))
+        }
+    }
+
+    /// The names it can select at most, as shell patterns in lowercase, one of which each has: its
+    /// extensions, or a pattern that is text or a glob. Empty where it may select any name, or the hook
+    /// cannot tell.
+    pub(super) fn only_names(&self) -> Vec<String> {
+        let known =
+            |words: &[(usize, Word)]| !words.is_empty() && words.iter().all(|w| !w.1.dynamic);
+        if known(&self.extensions) {
+            let ends = self
+                .extensions
+                .iter()
+                .map(|(_, word)| word.text.to_lowercase());
+            let ends = ends.map(|ext| format!("*.{}", ext.trim_start_matches('.')));
+            return ends.collect();
+        }
+        if self.full_path || !self.extensions.is_empty() || !known(&self.patterns) {
+            return Vec::new();
+        }
+        let text = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        let names = self.patterns.iter().filter_map(|(_, word)| {
+            let word = word.text.to_lowercase();
+            match self.how {
+                How::Exact => Some(word),
+                How::Glob => {
+                    (!word.contains(['/', '{', '[']) && !word.contains("**")).then_some(word)
+                }
+                How::Fixed | How::Regex => word.chars().all(text).then(|| format!("*{word}*")),
+            }
+        });
+        // All of its patterns must match: one of them is enough.
+        names.take(1).collect()
     }
 
     /// What its pattern and extensions pick, as shell patterns, each value as `values` reads it; none
-    /// for a value the hook does not know. A regular expression is read for the text in it.
+    /// for a value the hook does not know. A regular expression is read for the text in it. A pattern
+    /// that matches every name (`fd -e log .`) picks nothing beside an extension.
     pub(super) fn picks(&self, values: &[Option<Vec<String>>]) -> Vec<super::Pick> {
         let known = |id: &usize| values.get(*id).cloned().flatten().unwrap_or_default();
         let mut out = Vec::new();
@@ -205,7 +243,11 @@ impl Select {
                 ends.map(|ext| super::Pick::Name(format!("*.{}", ext.trim_start_matches('.')))),
             );
         }
-        for (id, _) in &self.patterns {
+        let mut patterns = self.patterns.iter().collect::<Vec<_>>();
+        if !self.extensions.is_empty() {
+            patterns.retain(|(_, word)| !self.takes_every_name(word));
+        }
+        for (id, _) in patterns {
             for value in known(id) {
                 let glob = match self.how {
                     How::Glob | How::Exact => value,

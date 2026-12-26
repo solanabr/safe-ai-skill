@@ -9754,8 +9754,15 @@ fn decide_line_writes(
     // A target the line computes (`> $(…)`, an unknown `$X`) on a line naming `.claude`.
     let names_claude = !computed::claude_dir_mentions(command).is_empty();
     let computed = names_claude.then(claude_files).is_some_and(|files| {
+        // What a deleter gets from finders whose names are known is theirs to answer for.
+        let named = |t: &Touch| matches!(&t.op, Op::Find(names) if !names.is_empty());
+        let mut finders = touches.iter().filter(|t| matches!(t.op, Op::Find(_)));
+        let found = finders.clone().next().is_some() && finders.all(named);
+        // The words the parser keeps for what an `xargs` or a `find -exec` adds.
+        let handed = |raw: &str| matches!(raw, "$XARGS" | "$LAUNCHER");
         touches.iter().any(|t| {
             t.paths.is_empty()
+                && !(found && matches!(t.op, Op::Delete) && handed(&t.raw))
                 && matches!(t.op, Op::Write(_) | Op::Delete | Op::Find(_))
                 && t.raw.contains(['$', '`'])
                 && computed::may_name(&t.raw, &places, &files, homes)
@@ -11201,16 +11208,16 @@ fn touch_targets(
 ) -> Vec<(PathBuf, Guarded)> {
     let mut out = Vec::new();
     let delete = matches!(touch.op, Op::Delete | Op::Find(_));
-    // `find -name GLOB`: only what the globs name is deleted.
-    let named = |gk: &str| match &touch.op {
-        Op::Find(names) if !names.is_empty() => {
-            let base = gk.rsplit('/').next().unwrap_or(gk);
-            names
-                .iter()
-                .any(|n| crate::gates::bash::glob_match(n, base))
-        }
+    // `find -name GLOB`: only what the globs name is deleted, a folder with all in it when a program
+    // takes it so: any part of a path below the start.
+    let named = |below: &str| match &touch.op {
+        Op::Find(names) if !names.is_empty() => below.split('/').any(|part| {
+            let mut names = names.iter();
+            names.any(|name| crate::gates::bash::glob_match(name, part))
+        }),
         _ => true,
     };
+    let base = |key: &str| key.rsplit('/').next().unwrap_or_default().to_string();
     for path in &touch.paths {
         let key = normalize_path(&path.to_string_lossy());
         if touch.glob {
@@ -11231,14 +11238,15 @@ fn touch_targets(
             }
             continue;
         }
-        if let Some(kind) = classify_path(path, homes).filter(|_| named(&key)) {
+        if let Some(kind) = classify_path(path, homes).filter(|_| named(&base(&key))) {
             out.push((path.clone(), kind));
         }
         if delete {
             let prefix = format!("{key}/");
             for g in guarded {
                 let gk = normalize_path(&g.to_string_lossy());
-                if gk.starts_with(&prefix) && named(&gk) && crate::localfs::exists(g) {
+                let below = gk.strip_prefix(&prefix);
+                if below.is_some_and(named) && crate::localfs::exists(g) {
                     if let Some(kind) = classify(&gk, homes) {
                         out.push((g.clone(), kind));
                     }

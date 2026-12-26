@@ -861,14 +861,22 @@ impl Finder {
 
     /// The names its `-name` and `-iname` tests give (lowercase), when they alone decide what it
     /// deletes: no branch of its expression deletes a file none of them names. Empty when they do
-    /// not (`-name x.bak -o -delete`, `! -name x`, a value the hook cannot know) and for fd. With
-    /// `piped`, what it prints an `xargs` deletes ([`feeds_deleter`]).
+    /// not (`-name x.bak -o -delete`, `! -name x`, a value the hook cannot know). With `piped`, what
+    /// it prints an `xargs` deletes ([`feeds_deleter`]). For fd, what its extensions or its pattern
+    /// leave ([`fd::Select::only_names`]).
     pub(crate) fn only_names(&self, piped: bool) -> Vec<String> {
-        if self.dialect == Dialect::Fd || self.worst {
+        if self.worst {
             return Vec::new();
         }
         let mut tests = Vec::new();
         self.expr.tests(&mut tests);
+        if self.dialect == Dialect::Fd {
+            let select = tests.iter().find_map(|test| match &test.kind {
+                Kind::Fd(select) => Some(select.only_names()),
+                _ => None,
+            });
+            return select.unwrap_or_default();
+        }
         let mut names = Vec::new();
         for test in tests {
             if let (Kind::Name { .. }, Some((_, word))) = (&test.kind, &test.value) {
@@ -2386,7 +2394,17 @@ mod tests {
         assert!(names("find . -delete -name x.bak").is_empty());
         assert!(names("find . -name x.bak , -delete").is_empty());
         assert!(names("find . -name \"$N\" -delete").is_empty());
-        assert!(names("fd x . -x rm").is_empty());
+        assert_eq!(names("fd x . -x rm"), ["*x*"]);
+        assert_eq!(names("fd -H -e log -e .TMP . ~ -x rm"), ["*.log", "*.tmp"]);
+        assert_eq!(names("fd -g '*.Bak' . -x rm"), ["*.bak"]);
+        for every in [
+            "fd . ~ -x rm",
+            "fd '^a.b' ~ -x rm",
+            "fd -e \"$E\" . ~ -x rm",
+        ] {
+            assert!(names(every).is_empty(), "{every}");
+        }
+        assert!(names("fd -p x ~ -x rm").is_empty());
         let piped = |line: &str| finder(line).unwrap().only_names(true);
         assert_eq!(piped("find . -name '*.log' -print0"), ["*.log"]);
         assert_eq!(piped("find . -name '*.log'"), ["*.log"]);
@@ -2439,7 +2457,7 @@ mod tests {
             ),
             (
                 "fd -e pem . /x -x cat",
-                vec![("cat {}", vec![name("*.pem"), name("*")])],
+                vec![("cat {}", vec![name("*.pem")])],
             ),
         ] {
             let want: Vec<(String, Vec<Pick>)> = want

@@ -528,6 +528,7 @@ const EVERYDAY: &[&str] = &[
     "export PATH=\"$PWD/scripts:$PATH\"; chmod +x scripts/*.sh",
     "export PATH=\"$PWD/bin:$PATH\"; mkdir -p bin && cp dist/app.js bin/app",
     "export PATH=\"$HOME/.foundry/bin:$PATH\"; cp out/forge ~/.foundry/bin/",
+    "{ echo a; echo b; } > ~/.local/bin/jq",
     "echo ok > out/test",
     "echo ok > date",
     "curl -Lo jq https://example.com/jq && chmod +x jq",
@@ -632,5 +633,66 @@ fn at_relaxed_only_tools_run_all_the_time_count() {
         .map(|c| c.to_string())
         .collect();
     let wrong = not_from_medium(&w, &w.path, &commands);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A command that `xargs` or a finder runs is judged with the names it is handed, where the line spells
+/// them. Names the hook cannot read there say nothing, at any tier.
+#[test]
+fn what_xargs_and_a_finder_run_is_judged_with_the_names_the_line_gives() {
+    let w = World::new("plant-launched");
+    for file in ["dist/git", "dist/app.js", "scripts/a.sh"] {
+        let path = w.proj.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+    }
+    std::fs::write(w.home.join(".local/bin/ssh"), "#!/bin/sh\n").unwrap();
+    let commands = [
+        "echo git | xargs -I{} cp x ~/.local/bin/{}",
+        "echo x | xargs -I{} cp {} ~/.local/bin/git",
+        "printf 'mytool\\nssh\\n' | xargs -I{} cp x ~/.local/bin/{}",
+        "echo ~/.local/bin/git | xargs cp x",
+        "echo ~/.local/bin/ssh | xargs chmod +x",
+        "xargs -I% cp x ~/.local/bin/% <<< git",
+        "find . -name x -exec cp {} ~/.local/bin/git \\;",
+        "find dist -name git -exec cp {} ~/.local/bin/ \\;",
+        "find dist -name git -exec install -m 755 {} ~/.local/bin/ \\;",
+        "find dist -name git -exec cp -t ~/.local/bin {} +",
+        "find dist -name git | xargs -I{} cp {} ~/.local/bin/",
+        "find dist -name x | xargs -I{} ln -s \"$PWD\"/{} ~/.local/bin/git",
+        "find ~/.local/bin -name ssh -exec chmod +x {} \\;",
+        "find ~/.local -name ssh -exec chmod +x {} +",
+        "find ~/.local/bin -name ssh | xargs chmod +x",
+        "find ~/.local/bin -name ssh -print0 | xargs -0 chmod 755",
+    ];
+    let commands: Vec<String> = commands.iter().map(|c| c.to_string()).collect();
+    let mut wrong = not_planted(&w, &w.path, &commands);
+    for command in [
+        "echo mytool | xargs -I{} cp x ~/.local/bin/{}",
+        "git ls-files | xargs chmod +x",
+        "git ls-files '*.sh' | xargs chmod +x",
+        "find . -name '*.sh' -exec chmod +x {} +",
+        "find scripts -name '*.sh' -exec cp {} ~/.local/bin/ \\;",
+        "find scripts -type f | xargs chmod +x",
+        "find dist -name git -exec cp {} out/ \\;",
+        "find dist -name app.js -exec cp {} ~/.local/bin/ \\;",
+        "find dist -name git | xargs ls -la",
+        "find ~/.local/bin -name ssh -exec ls -l {} \\;",
+    ] {
+        for tier in [Tier::Relaxed, Tier::High] {
+            let (got, why) = w.decide(tier, false, command);
+            println!("{tier:<8?} {got:<5} {command}");
+            if why.contains(SAYS) {
+                wrong.push(format!("{tier:?}: {command}: {got:?} ({why})"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Any file of a folder: from Medium up one may be named like a tool.
+    let any = [
+        "find dist -type f -exec cp {} ~/.local/bin/ \\;".to_string(),
+        "find dist -name 'g*' -exec cp {} ~/.local/bin/ \\;".to_string(),
+    ];
+    let wrong = not_from_medium(&w, &w.path, &any);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

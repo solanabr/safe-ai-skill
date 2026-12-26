@@ -29,8 +29,8 @@
 //!
 //! What the hook does not see: a file that a program the line runs writes under a name the line
 //! does not give (a package manager, a build tool, a script, an archive unpacked there) or gives
-//! as an output of its own (`openssl … -out`, `go build -o`, `cc -o`, typed code), `chmod`
-//! that `find -exec` or `xargs` runs, and a PATH the shell's startup files set differently from
+//! as an output of its own (`openssl … -out`, `go build -o`, `cc -o`, typed code), what `xargs` runs on
+//! names the hook cannot read (`git ls-files | xargs chmod +x`) and `parallel` on any, and a PATH the shell's startup files set differently from
 //! the hook's or that it cannot read (one a sourced file sets, `path[$i]=…`).
 
 use std::cell::OnceCell;
@@ -41,8 +41,9 @@ use std::sync::OnceLock;
 
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
-use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::bash::{glob_match, MAX_PARSE_BYTES};
 use crate::gates::copyargs::{self, Dest};
+use crate::gates::finddelete::{self, Finder, Pick};
 use crate::gates::sshdir::{self, Change, Named, Target};
 use crate::gates::unknowns::LineNames;
 use crate::gates::{secretpath, targets, trusted};
@@ -188,6 +189,122 @@ impl Place {
     }
 }
 
+/// The forms the command `cmd` of the line `parsed`, which sees `scope`, runs in: itself, and where a
+/// launcher runs it or it is a finder, with what is known of the names it is handed.
+///
+/// What `xargs` and `find -exec` run ends in a marker for what they may add ([`MARKERS`]), which would
+/// be the place a copy goes to: without it `cp x ~/bin/git` is what `echo git | xargs -I{} cp x ~/bin/{}`
+/// runs. The `{}` of a finder is a file with a name its tests ask for ([`picked`]).
+fn forms(
+    parsed: &shell::Parsed,
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    tier: Tier,
+) -> Vec<SimpleCommand> {
+    let mut out = vec![cmd.clone()];
+    let marker = cmd.words.last().filter(|w| w.dynamic);
+    let marker = marker.filter(|w| MARKERS.contains(&w.text.as_str()));
+    let holds = |cmd: &SimpleCommand| cmd.words.iter().any(|w| w.text.contains("{}"));
+    let mut bare = cmd.clone();
+    if marker.is_some() {
+        bare.words.pop();
+        // A copy of `{}` into a folder is judged by its finder, which has the names.
+        let into = copyargs::copy_args(&bare).and_then(|copy| copy.dest);
+        let into = match into {
+            Some(Dest::Into(_)) => true,
+            Some(Dest::Last(word) | Dest::File(word)) => {
+                let paths = scope.paths(&word);
+                word.text.ends_with('/') || paths.iter().any(crate::localfs::is_dir)
+            }
+            None => false,
+        };
+        if !(into && holds(&bare)) {
+            out.push(bare.clone());
+        }
+    }
+    for handed in finddelete::handed(cmd, scope) {
+        if let Some(run) = &handed.run {
+            let files = picked(cmd, &handed.picks, scope, tier);
+            out.extend(files.iter().filter_map(|file| filled(run, file)));
+        }
+    }
+    // `find … | xargs chmod +x`: what the finder before it prints.
+    let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
+    let before = marker.and(at).and_then(|at| at.checked_sub(1));
+    let feeds = before.filter(|at| parsed.streams_of(*at).is_some_and(|s| s.pipes_out));
+    if let Some(finder) = feeds.and_then(|at| parsed.commands.get(at)) {
+        let printed = finddelete::handed(finder, scope).into_iter();
+        for handed in printed.filter(|handed| handed.run.is_none()) {
+            let mut run = bare.words.clone();
+            if !holds(&bare) {
+                run.push(Word::spelled("{}"));
+            }
+            let files = picked(finder, &handed.picks, scope, tier);
+            out.extend(files.iter().filter_map(|file| filled(&run, file)));
+        }
+    }
+    out
+}
+
+/// What a launcher may add to the command it runs, as the parse marks it.
+const MARKERS: &[&str] = &["$XARGS", "$LAUNCHER"];
+
+/// The files the finder `cmd` hands on by the names in `picks`, below its starts: right in one, and in
+/// each folder ahead in PATH that is in one. A pattern stands for those of [`RUN_ALL_THE_TIME`] it
+/// matches, from Medium up: of all the system's names `*.sh` matches one or two. With no name asked for,
+/// `{}`: any.
+fn picked(cmd: &SimpleCommand, picks: &[Pick], scope: &targets::Scope, tier: Tier) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for pick in picks {
+        match pick {
+            Pick::Name(name) if !name.contains(['*', '?', '[', '\\']) => names.push(name.clone()),
+            Pick::Name(pattern) if tier >= Tier::Medium => {
+                let tools = RUN_ALL_THE_TIME
+                    .iter()
+                    .filter(|tool| glob_match(pattern, tool));
+                names.extend(tools.map(|tool| tool.to_string()));
+            }
+            _ => {}
+        }
+    }
+    if picks.is_empty() {
+        return vec!["{}".to_string()];
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let starts = Finder::read(cmd).map(|finder| finder.start_words());
+    let ahead = ahead(scope);
+    let mut out: Vec<String> = Vec::new();
+    for start in starts.iter().flatten().flat_map(|start| scope.paths(start)) {
+        let inside = ahead.iter().filter(|folder| within(folder, &start));
+        for folder in std::iter::once(&start).chain(inside) {
+            out.extend(
+                names
+                    .iter()
+                    .map(|name| folder.join(name).to_string_lossy().into_owned()),
+            );
+        }
+    }
+    out
+}
+
+/// The command a launcher runs with `words`, its `{}` the file `file`.
+fn filled(words: &[Word], file: &str) -> Option<SimpleCommand> {
+    let quoted = |w: &Word| match w.dynamic {
+        true => w.text.clone(),
+        false => {
+            let text = w.text.replace("{}", file).replace('\'', "'\\''");
+            match text.strip_prefix("~/") {
+                Some(rest) => format!("~/'{rest}'"),
+                None => format!("'{text}'"),
+            }
+        }
+    };
+    let line: Vec<String> = words.iter().map(quoted).collect();
+    shell::parse(&line.join(" ")).commands.into_iter().next()
+}
+
 /// The verdict on a Bash `command` (see the module docs).
 pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
     if tier == Tier::Off
@@ -218,53 +335,59 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         if found.is_some() {
             return;
         }
-        // Files it names, and folders it puts or makes runnable files in whose names the hook
-        // cannot read.
-        let mut places: Vec<Place> = Vec::new();
-        let mut unnamed: Vec<Place> = Vec::new();
-        for (target, change) in sshdir::written(cmd) {
-            if change == Change::Write {
-                let (named, any) = files(&target, scope);
-                places.extend(named);
-                unnamed.extend(any);
+        for (form, cmd) in forms(&parsed, cmd, scope, tier).iter().enumerate() {
+            // Files it names, and folders it puts or makes runnable files in whose names the hook
+            // cannot read.
+            let mut places: Vec<Place> = Vec::new();
+            let mut unnamed: Vec<Place> = Vec::new();
+            for (target, change) in sshdir::written(cmd) {
+                if change == Change::Write {
+                    let (named, any) = files(&target, scope);
+                    places.extend(named);
+                    unnamed.extend(any);
+                }
             }
+            let redirects = streams.iter().filter(|_| form == 0);
+            for word in redirects.flat_map(|s| s.written()) {
+                places.extend(at(word, scope, "puts"));
+            }
+            let (named, any) = made_runnable(cmd, scope);
+            places.extend(named);
+            unnamed.extend(any);
+            // At Relaxed, what counts of them; looked at once a file lands on a tool's name.
+            let relaxed = tier < Tier::Medium;
+            let project = root.as_deref();
+            let content = OnceCell::new();
+            let ours = || counts_at_relaxed(cmd, scope, &names, project, &homes, &made);
+            let counts = |place: &Place, hit: &Planted| {
+                let often = |tool: &String| RUN_ALL_THE_TIME.contains(&tool.as_str());
+                !relaxed
+                    || (hit.tool.as_ref().is_some_and(often)
+                        && !own_tools(&place.path, project)
+                        && *content.get_or_init(ours))
+            };
+            // The name first: of the many files a pattern or a listing gives, few are named like a tool.
+            let named = places.iter().filter(|place| place.spelled || !relaxed);
+            let named = named.filter_map(|place| {
+                let hit = tool_file(&place.shown, &place.path, place.verb)?;
+                counts(place, &hit).then_some(hit)
+            });
+            let any = unnamed.iter().filter(|_| !relaxed).map(|place| Planted {
+                shown: place.shown.clone(),
+                verb: place.verb,
+                tool: None,
+                folder: place.path.clone(),
+            });
+            let put: Vec<Planted> = named.chain(any).collect();
+            if !put.is_empty() {
+                found = now_ahead(&put, &ahead(scope));
+                waiting.extend(put);
+            }
+            if found.is_some() {
+                return;
+            }
+            made.extend(places.into_iter().chain(unnamed).map(|place| place.path));
         }
-        for word in streams.iter().flat_map(|s| s.written()) {
-            places.extend(at(word, scope, "puts"));
-        }
-        let (named, any) = made_runnable(cmd, scope);
-        places.extend(named);
-        unnamed.extend(any);
-        // At Relaxed, what counts of them; looked at once a file lands on a tool's name.
-        let relaxed = tier < Tier::Medium;
-        let project = root.as_deref();
-        let content = OnceCell::new();
-        let ours = || counts_at_relaxed(cmd, scope, &names, project, &homes, &made);
-        let counts = |place: &Place, hit: &Planted| {
-            let often = |tool: &String| RUN_ALL_THE_TIME.contains(&tool.as_str());
-            !relaxed
-                || (hit.tool.as_ref().is_some_and(often)
-                    && !own_tools(&place.path, project)
-                    && *content.get_or_init(ours))
-        };
-        // The name first: of the many files a pattern or a listing gives, few are named like a tool.
-        let named = places.iter().filter(|place| place.spelled || !relaxed);
-        let named = named.filter_map(|place| {
-            let hit = tool_file(&place.shown, &place.path, place.verb)?;
-            counts(place, &hit).then_some(hit)
-        });
-        let any = unnamed.iter().filter(|_| !relaxed).map(|place| Planted {
-            shown: place.shown.clone(),
-            verb: place.verb,
-            tool: None,
-            folder: place.path.clone(),
-        });
-        let put: Vec<Planted> = named.chain(any).collect();
-        if !put.is_empty() {
-            found = now_ahead(&put, &ahead(scope));
-            waiting.extend(put);
-        }
-        made.extend(places.into_iter().chain(unnamed).map(|place| place.path));
     });
     // What a redirect with no command writes (`{ …; } > f`), and what the last command puts in PATH.
     if found.is_none() {

@@ -787,6 +787,9 @@ fn round4_quiet_rows() -> Vec<&'static str> {
         "$GIT branch -d close-old-branch",
         "${CC:-cc} -o wrap wrap.c",
         "$(npm bin)/hardhat deploy",
+        // A transfer on devnet, read back from a file the line writes, as it is typed.
+        "echo 'solana transfer -ud 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 1' > x.sh; \
+         xargs -a x.sh -I{} sh -c '{}'",
     ]
 }
 
@@ -806,7 +809,6 @@ fn round4_ask_rows() -> Vec<String> {
     let t = format!("solana transfer -um {DEST} 1");
     vec![
         format!("echo \"import os; os.system('{t}')\" > x.py && python3 x.py"),
-        format!("echo '{t}' > x.sh; xargs -a x.sh -I{{}} sh -c '{{}}'"),
         format!("$(echo sol)ana transfer -um {DEST} 1"),
         format!("$(printf %s ./solana) transfer -um {DEST} 1"),
         format!("${{S}}olana transfer -um {DEST} 1"),
@@ -836,6 +838,8 @@ fn read_back_rows() -> Vec<String> {
         format!("tee x.sh <<< '{t}'; bash x.sh"),
         format!("tee x.sh <<EOF\n{t}\nEOF\nbash x.sh"),
         format!("printf 'solana %s -um %s %d' transfer {DEST} 1 > x.sh; bash x.sh"),
+        // What the line wrote to the file is what `xargs` puts in the code.
+        format!("echo '{t}' > x.sh; xargs -a x.sh -I{{}} sh -c '{{}}'"),
     ]
 }
 
