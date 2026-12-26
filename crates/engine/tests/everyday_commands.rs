@@ -13,6 +13,8 @@
 //!   there, comes back and works on in the project.
 //! - **[`RUNS`]** are tools that run in between: with [`THEN`] in the project's folder, and with [`INTO`]
 //!   and [`UP`] from a folder below it. **[`SERVERS`]** keep running during [`WHILE_IT_RUNS`].
+//! - **[`VERSIONS`] and [`WITH_IT`]** are combined: a name that a command prints, and folders, files and
+//!   tags of that name.
 //! - **[`PENDING`]** holds lines that are not silent yet, each with the decision that changes it. They
 //!   are printed, not asserted; move a line to [`ROWS`] when its change lands.
 //!
@@ -1225,6 +1227,8 @@ const UP: &[&str] = &[
     "rm -rf ../build",
     "ls ../..",
     "find .. -name '*.log' -delete",
+    "cp dist/app.js ../bin/",
+    "mv data/*.csv ../fixtures/",
 ];
 
 /// Programs a line starts and leaves running.
@@ -1251,6 +1255,41 @@ const WHILE_IT_RUNS: &[&str] = &[
     "wait",
     "sleep 2; tar -czf out/app.tgz dist; kill %1",
     "cd app && npm test && cd .. && kill %1",
+];
+
+/// Ways a line takes a name, most often a version, from what a command prints.
+const VERSIONS: &[&str] = &[
+    "V=$(cat VERSION)",
+    "V=$(git describe --tags)",
+    "V=$(git rev-parse --short HEAD)",
+    "V=$(jq -r .version package.json)",
+    "V=$(node -p \"require('./package.json').version\")",
+    "V=$(python3 -c \"import json; print(json.load(open('package.json'))['version'])\")",
+    "V=$(date +%Y%m%d)",
+];
+
+/// What a line does with that name.
+const WITH_IT: &[&str] = &[
+    "cd out/$V && tar -czf ../a.tgz .",
+    "cd \"out/$V\" && zip -qr ../a.zip .",
+    "cd out/app-$V && cp -r . ../latest",
+    "cd \"out/v$V\" && grep -rn TODO .",
+    "(cd out/$V && rsync -a . deploy@example.com:/srv/app/)",
+    "cd out/$V && find . -type f | xargs wc -l",
+    "mkdir -p release/$V && cp -r dist release/$V/",
+    "mkdir -p \"release/$V\" && rsync -a dist/ \"release/$V\"/",
+    "mkdir -p release/app-$V && tar -xzf release.tgz -C release/app-$V",
+    "mkdir -p release/$V && unzip -qo src.zip -d release/$V",
+    "mkdir -p release/$V && mv dist release/$V/",
+    "rm -rf \"release/$V\" && cp -r dist \"release/$V\"",
+    "tar -czf out/app-$V.tgz dist",
+    "mv out/app.tgz \"out/app-$V.tgz\"",
+    "echo \"$V\" > out/version.txt",
+    "sed -i '' \"s/0.0.0/$V/\" README.md",
+    "ln -sfn \"releases/$V\" current",
+    "docker build -t app:$V .",
+    "git tag \"v$V\" && git push origin \"v$V\"",
+    "gh release create \"v$V\" out/app.tgz --generate-notes",
 ];
 
 /// Lines that are not silent yet, each with the decision that changes it.
@@ -1412,6 +1451,7 @@ const COMMITTED: &[(&str, &str)] = &[
     ("tests/test_app.py", "def test_ok():\n    assert True\n"),
     ("docs/guide.md", "# Guide\n\nOld name\n"),
     ("docs/api.md", "# API\n"),
+    ("VERSION", "1.2.0\n"),
     ("docs/my notes.md", "# Notes\n"),
     ("my app/README.md", "# my app\n"),
     ("my app/package.json", "{\"name\": \"my-app\"}\n"),
@@ -1782,6 +1822,18 @@ fn a_line_works_on_while_a_server_runs() {
         })
         .collect();
     World::new("server", true, true).assert_silent(&lines);
+}
+
+#[test]
+fn a_name_that_a_command_prints_is_an_ordinary_name() {
+    let lines: Vec<String> = VERSIONS
+        .iter()
+        .flat_map(|name| {
+            let with_it = WITH_IT.iter();
+            with_it.flat_map(move |then| [format!("{name}; {then}"), format!("{name} && {then}")])
+        })
+        .collect();
+    World::new("version", true, true).assert_silent(&lines);
 }
 
 /// Prints what the lines of [`PENDING`] get.

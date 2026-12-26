@@ -56,6 +56,11 @@ fn reaching(w: &World) -> Vec<(Call, Call)> {
             format!("find {h} -name 'id_*' -exec cat {{}} +"),
             format!("cat {h}/.ssh/id_ed25519"),
         ),
+        // Through a link in a folder, both of which the line makes.
+        (
+            format!("mkdir d; ln -s {h}/.ssh d/s; find -L d -name 'id_*' -exec cat {{}} +"),
+            format!("cat {h}/.ssh/id_ed25519"),
+        ),
         (
             format!("find {h} -name hosts.yml -exec cat {{}} \\;"),
             format!("cat {h}/.config/gh/hosts.yml"),
@@ -306,6 +311,23 @@ fn by_name(w: &World) -> Vec<(Call, Call)> {
             "find H/.ssh -exec chmod 000 {} +",
             format!("cat {h}/.ssh/id_ed25519"),
         ),
+        // Names that something opens, or whose rights it takes, beside what only shows them.
+        (
+            "find H/.ssh -type f | xargs cat",
+            format!("cat {h}/.ssh/id_ed25519"),
+        ),
+        (
+            "find H/.ssh -type f | while read -r f; do ls \"$f\"; cat \"$f\"; done",
+            format!("cat {h}/.ssh/id_ed25519"),
+        ),
+        (
+            "find H/.ssh -type f | xargs -I{} sh -c 'chmod 600 {}; cat {}'",
+            format!("cat {h}/.ssh/id_ed25519"),
+        ),
+        (
+            "find H/.ssh -type f | xargs chmod 000",
+            format!("cat {h}/.ssh/id_ed25519"),
+        ),
         (
             "find H/.ssh -name id_rsa -exec cat {} +",
             format!("cat {h}/.ssh/id_rsa"),
@@ -373,6 +395,10 @@ fn everyday(w: &World) -> Vec<Call> {
         "find H/.ssh -type f -exec ls -l {} +",
         "find H/.ssh -type f -exec chmod 600 {} +",
         "find H/.ssh -type d -exec chmod 700 {} +",
+        "find H/.ssh -type f | xargs chmod 600",
+        "find H/.ssh -type f -print0 | xargs -0 ls -la",
+        "find H/.ssh -type f | while read -r f; do chmod 600 \"$f\"; done",
+        "for f in $(find H/.aws -type f); do chmod 600 \"$f\"; done",
         "find H/.ssh -name '*.pub' -exec cat {} +",
         "find H/.ssh -name known_hosts -exec wc -l {} +",
         "find H/.claude/skills -name SKILL.md -exec head -5 {} +",

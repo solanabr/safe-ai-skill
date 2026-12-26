@@ -58,6 +58,7 @@ mod program_imports;
 mod programs;
 mod prose;
 mod reader;
+mod recipes;
 mod signers;
 mod source;
 mod typescript;
@@ -196,6 +197,8 @@ pub(crate) fn verdict(
     let mut shells = Vec::new();
     // A file is judged once for each way it runs, whatever line runs it first.
     let mut judged: HashSet<(PathBuf, Option<Kind>)> = HashSet::new();
+    // A script or a target run by its name is judged once ([`recipes`]).
+    let mut named: HashSet<(PathBuf, String)> = HashSet::new();
     // A Perl or Ruby file is judged once ([`tongue_verdict`]).
     let mut tongues: HashSet<PathBuf> = HashSet::new();
     while let Some((text, dir, held, depth)) = texts.pop() {
@@ -223,12 +226,26 @@ pub(crate) fn verdict(
                 true => fed.as_slice(),
                 false => &[],
             };
-            if script.is_none() && tongued.is_none() && given.is_none() && fed.is_empty() {
+            let recipe = match script {
+                None if SCRIPT_FINDINGS => recipes::runner(&cmd.words),
+                _ => None,
+            };
+            let nothing = script.is_none() && tongued.is_none() && recipe.is_none();
+            if nothing && given.is_none() && fed.is_empty() {
                 continue;
             }
             let Some(dirs) = super::directories(cmd, &parsed, dir) else {
                 continue;
             };
+            if let Some((what, runner)) = &recipe {
+                for dir in &dirs.current {
+                    let Some((file, dir, lines)) = recipes::lines(runner, dir, &mut reader) else {
+                        continue;
+                    };
+                    let new = |of: &str| named.insert((file.real.clone(), of.to_string()));
+                    found.extend(recipe_verdicts(&file, &dir, &lines, what, new, policy));
+                }
+            }
             // Each file fed to it is read as `sh <file>` would be, in each folder it runs in.
             for dir in &dirs.current {
                 for file in fed {
@@ -1511,6 +1528,35 @@ fn is_keypair(path: &str) -> bool {
     parts.windows(2).any(|pair| pair == [".config", "solana"])
         || name == "id.json"
         || name.ends_with("keypair.json")
+}
+
+/// The verdicts on the `lines` of `file` that `what` runs in `dir` by a name, each judged as a line of a
+/// shell script is ([`shell_verdict`]), those of a script or a target that is `new`.
+fn recipe_verdicts(
+    file: &File,
+    dir: &Path,
+    lines: &[recipes::Line],
+    what: &str,
+    mut new: impl FnMut(&str) -> bool,
+    policy: &Policy,
+) -> Vec<Option<Verdict>> {
+    let runs: Vec<&str> = lines.iter().map(|line| line.of.as_str()).collect();
+    let first = |at: usize| at == 0 || runs[at - 1] != runs[at];
+    let mut judged = false;
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if first(at) {
+            judged = new(&line.of);
+        }
+        if judged {
+            let source = format!(
+                "`{}` (new or changed since the last commit), whose {} `{what}` runs",
+                file.shown, line.of
+            );
+            found.push(shell_verdict(&line.placed(), dir, &source, policy));
+        }
+    }
+    found
 }
 
 /// The verdict on shell code `text`, run in `dir` by what `source` says, when it holds a finding

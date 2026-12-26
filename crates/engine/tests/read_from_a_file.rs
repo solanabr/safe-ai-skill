@@ -4,7 +4,7 @@
 //! path from the root or the home, a `..`, a dot name, a link) is judged as before. A delete of all of
 //! such a folder keeps its verdict. Owner: unknowns.rs's `LineNames`, cds.rs's `folder_read`.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "test-hooks"))]
 
 mod common;
 mod linkworld;

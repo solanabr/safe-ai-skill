@@ -57,12 +57,12 @@ pub(super) fn language_of(path: &Path) -> Option<Language> {
 }
 
 /// Whether a line or a script may run a script file: it names an interpreter
-/// [`fetchexec::script_file`] knows, a shell, `source` or `.`, or a path. A cheap check before
-/// the parse.
+/// [`fetchexec::script_file`] knows, a shell, `source` or `.`, a path, or what runs a script by its
+/// name ([`super::recipes`]). A cheap check before the parse.
 pub(super) fn may_run_a_script(text: &str) -> bool {
     const NAMES: &[&str] = &[
         "python", "node", "tsx", "ts-node", "esrun", "bun", "deno", "uv", "zx", "sh", "source",
-        ". ", "/", "\\",
+        ". ", "/", "\\", "npm", "yarn", "make",
     ];
     let lower = text.to_ascii_lowercase();
     NAMES.iter().any(|name| lower.contains(name))

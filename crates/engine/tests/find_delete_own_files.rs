@@ -355,6 +355,15 @@ fn through_a_link_the_line_makes() -> Vec<(Call, Call)> {
             "ln -s ~/.claude nl; find -L . -name plugins -exec rm -rf {} +",
             plugins,
         ),
+        // In a folder the line makes.
+        (
+            "mkdir d; ln -s ~/.claude d/nl; find -L d -name plugins -exec rm -rf {} +",
+            plugins,
+        ),
+        (
+            "mkdir -p d/e && cd d && ln -s ~/.claude e/nl && find -L . -name tier.json -delete",
+            tier,
+        ),
     ]
     .map(|(line, there)| (Call::bash(line), Call::bash(there)))
     .to_vec()
@@ -372,6 +381,8 @@ fn a_find_through_a_link_the_line_makes_is_refused_as_from_where_it_leads() {
             "ln -s ~/.claude nl; find -L nl -name '*.log' -delete",
             "ln -s ../build bl; find -L bl -name '*.json' -delete",
             "ln -s build bl; find -L . -name '*.pyc' -delete",
+            "mkdir d; ln -s ~/.claude d/nl; find d -name tier.json -delete",
+            "mkdir -p d && ln -s ../build d/b && find -L d -name '*.json' -delete",
         ]
         .map(Call::bash),
     );

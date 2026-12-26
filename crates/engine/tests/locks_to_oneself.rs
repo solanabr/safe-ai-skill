@@ -62,6 +62,43 @@ fn giving_a_folder_to_oneself_stays_silent() {
     ]));
 }
 
+/// Windows gives the user's name as `USERNAME`, with neither `USER` nor `LOGNAME`, and a name may
+/// have a dot in it, which `chown` also takes for the start of a group.
+#[test]
+fn the_name_windows_gives_is_the_users_own() {
+    let named = |tag: &str, user: &str, username: &str| {
+        world(tag)
+            .with_env("USER", user)
+            .with_env("LOGNAME", user)
+            .with_env("USERNAME", username)
+    };
+    let nobody = || Call::bash("chown -R nobody ~/Documents");
+    let refused = |lines: &[&str]| -> Vec<(Call, Call)> {
+        let rows = calls(lines).into_iter();
+        rows.map(|call| (call, nobody())).collect()
+    };
+    let w = named("locks-username", "", "jo.doe");
+    w.assert_silent(&calls(&[
+        "chown -R jo.doe ~/Documents",
+        "chown -R jo.doe:staff ~/projects",
+        "chown -R \"$USERNAME\" ~/Documents",
+        "chown -R \"$(whoami)\" ~/Documents",
+        "install -d -o jo.doe ~/Documents",
+    ]));
+    w.assert_refused(&refused(&[
+        "chown -R jo ~/Documents",
+        "chown -R doe ~/Documents",
+        "USERNAME=nobody; chown -R \"$USERNAME\" ~/Documents",
+    ]));
+    // Where the system gives `USER`, that is the name.
+    let w = named("locks-username-beside", "jo.doe", "nobody");
+    w.assert_silent(&calls(&["chown -R jo.doe ~/Documents"]));
+    w.assert_refused(&refused(&[
+        "chown -R nobody ~/projects",
+        "chown -R \"$USERNAME\" ~/Documents",
+    ]));
+}
+
 #[test]
 fn giving_a_folder_to_another_owner_is_refused() {
     let w = world("locks-to-others");

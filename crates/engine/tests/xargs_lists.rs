@@ -152,6 +152,16 @@ fn everyday_commands_on_a_list_are_silent_at_relaxed() {
         "find . -type f -name '*.orig' | xargs rm -f",
         "find . -type f | grep '\\.orig$' | xargs rm -f",
         "find build -type f | xargs rm -f",
+        // Links the line makes that no finder follows, that lead to no folder of the home, or below
+        // which it finds none by name.
+        "ln -s ~ h; find h -maxdepth 1 -name 'D*' | xargs rm -rf",
+        "ln -s ~ h; find . -maxdepth 2 -name 'D*' -exec rm -rf {} +",
+        "ln -s ~ h; find -L h -maxdepth 1 -name '*.log' | xargs rm -f",
+        "ln -s ../build b; find -L b -maxdepth 1 -name 'D*' -exec rm -rf {} +",
+        "ln -sfn build current && find -L current -name '*.map' -exec rm -f {} +",
+        "ln -s ~/Downloads d; find d/ -maxdepth 1 -name '*.zip' | xargs rm -rf",
+        "mkdir -p d && ln -s ~ d/h && find d -name 'D*' -exec rm -rf {} +",
+        "mkdir -p out && ln -s ../build out/b && find -L out -name '*.map' -exec rm -f {} +",
         // Lists the line writes itself.
         "echo build > l; cat l | xargs rm -rf",
         "ls -d build/* > l; tail -n +3 l | xargs rm -rf",
@@ -203,6 +213,16 @@ fn what_the_line_shows_xargs_is_refused_from_relaxed() {
         "fd -d1 '^Doc' ~ | xargs rm -rf",
         "cd ~ && find . -maxdepth 1 -name 'D*' | cut -c3- | xargs rm -rf",
         "find ~ -name tier.json | head -1 | xargs rm -f",
+        // The same through a link to the home that the line makes.
+        "ln -s ~ h; find -L h -maxdepth 1 -name 'D*' | xargs rm -rf",
+        "ln -s ~ h; find -L h -maxdepth 1 -name 'D*' -exec rm -rf {} +",
+        "ln -s ~ h && find h/ -maxdepth 1 -name 'D*' -exec rm -rf {} +",
+        "ln -s ~ h && find -H h -maxdepth 1 -name 'D*' | xargs rm -rf",
+        "ln -s ~ h; find -L . -maxdepth 2 -name 'D*' -exec rm -rf {} +",
+        "ln -s ~ h; fd -L -d2 '^Doc' . -x rm -rf",
+        "ln -s ~ h; fd -d1 '^Doc' h/ | xargs rm -rf",
+        "mkdir d; ln -s ~ d/h; find -L d -name 'D*' -exec rm -rf {} +",
+        "mkdir -p d && cd d && ln -s ~ h && find -L . -name 'Doc*' | xargs rm -rf",
         // A list the line writes itself.
         "echo ~/Documents > l; cat l | xargs rm -rf",
         "echo ~/Documents > l; xargs rm -rf < l",

@@ -63,6 +63,7 @@ use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
 use crate::gates::codeuse;
 use crate::gates::finddelete::{self, Finder, FDS, FINDS};
 use crate::gates::keyfiles::clean::BUILD_DIRS;
+use crate::gates::secretpath::Made;
 use crate::gates::targets::{self, Scope, Text};
 use crate::headless::{self, Unattended};
 use crate::lists::{self, CredClass};
@@ -542,6 +543,7 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
     if tier < Tier::Medium {
         places.lists = parsed.lists.clone();
     }
+    places.made = targets::may_make_links(&parsed).then(|| Made::of(&parsed, &session.cwd));
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
     let mut reads = Reads::default();
@@ -667,6 +669,8 @@ struct Places {
     /// Below Medium, the substitutions that stand for what a list the line does not show hands an
     /// `xargs` ([`shell::Parsed::lists`]).
     lists: Vec<String>,
+    /// The links the line makes, for a finder that starts from one or finds one.
+    made: Option<Made>,
 }
 
 impl Places {
@@ -688,6 +692,7 @@ impl Places {
             dots: std::cell::Cell::new(false),
             followed: std::cell::Cell::new(0),
             lists: Vec::new(),
+            made: None,
         }
     }
 
@@ -1002,7 +1007,7 @@ impl Places {
             Some(folders.take(MAX_HOME_FOLDERS).collect::<Vec<PathBuf>>())
         });
         let mut folders: Vec<PathBuf> = folders.flatten().collect();
-        while let Some(at) = finddelete::takes_one_of(cmd, scope, &folders) {
+        while let Some(at) = finddelete::takes_one_of(cmd, scope, &folders, self.made.as_ref()) {
             let folder = Word {
                 text: folders.swap_remove(at).to_string_lossy().into_owned(),
                 quoted: true,
@@ -3123,7 +3128,7 @@ fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places, some: bool) -> Opti
             let by_pattern = || {
                 let git = places.root.as_ref()?.join(".git");
                 let fd = FDS.contains(&cmd.program().as_str()) && finder.removes();
-                (fd && finddelete::takes_folder(cmd, scope, &git))
+                (fd && finddelete::takes_folder(cmd, scope, &git, places.made.as_ref()))
                     .then(|| places.git_at(&git))
                     .flatten()
             };
@@ -4021,6 +4026,7 @@ mod tests {
             dots: std::cell::Cell::new(false),
             followed: std::cell::Cell::new(0),
             lists: Vec::new(),
+            made: None,
         };
         let kind = |p: &str| places.classify_one(Path::new(p), false);
         assert_eq!(kind("/"), Some(Kind::Root));

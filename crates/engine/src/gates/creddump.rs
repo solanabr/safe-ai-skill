@@ -304,7 +304,7 @@ fn inspect(
     // it reads in, from each directory the line changes to.
     let hook_cwd = [cwd.to_path_buf()];
     let line_cwds = line_cwds(parsed, cwd, parsed.commands.len());
-    let lists = only_lists(parsed);
+    let lists = lists_only(parsed, true);
     // A loop's file is opened before the loop goes anywhere (`while read d; do cd "$d"; …; done < f`).
     let (looped, input_files) = loop_files(parsed);
     let looped: Vec<([String; 1], Cwds)> = looped
@@ -374,7 +374,11 @@ fn inspect(
         (Decision::Deny { reason }, _) | (_, Some(Verdict::Deny(reason))) => Some(reason),
         _ => None,
     };
-    if let Some(reason) = printed_paths_read(command, cwd, &refused)? {
+    let printed = match lists {
+        true => None,
+        false => printed_paths_read(command, cwd, &refused)?,
+    };
+    if let Some(reason) = printed {
         return Ok(Some(Verdict::Deny(reason)));
     }
     if let Some(reason) = redirect_onto_key_material(parsed, cwd)? {
@@ -6071,14 +6075,30 @@ fn shows_no_content(cmd: &SimpleCommand) -> bool {
 /// or filters a pipe, and that goes to the screen. A list in a file or a variable, a command that takes
 /// one, a file on standard input and a folder in a variable that the line enters could all show more.
 pub(crate) fn only_lists(parsed: &shell::Parsed) -> bool {
+    lists_only(parsed, false)
+}
+
+/// [`only_lists`]; with `handed`, also where `xargs` or a `read` takes the names for commands that show
+/// them, or set a mode that leaves the owner able to read (`find ~/.ssh -type f | xargs chmod 600`).
+fn lists_only(parsed: &shell::Parsed, handed: bool) -> bool {
+    let piped = |i: usize| parsed.streams_of(i).is_some_and(|s| s.pipes_in);
+    let reads = |i: usize, cmd: &SimpleCommand| handed && cmd.program() == "read" && piped(i);
+    let takes = |cmd: &SimpleCommand| {
+        let locks = ["chown", "chgrp", "chflags", "chattr", "setfacl"];
+        handed && !locks.contains(&cmd.program().as_str()) && finds::only_shows(&cmd.words)
+    };
+    let read = parsed
+        .commands
+        .iter()
+        .enumerate()
+        .any(|(i, cmd)| reads(i, cmd));
     let filters = |(i, cmd): (usize, &SimpleCommand)| {
         let program = cmd.program();
         let p = program.as_str();
         let acts = |w: &Word| {
             crate::gates::tamper::filter_acts(p, &w.text) || w.text.starts_with("--files0-from")
         };
-        let piped = || parsed.streams_of(i).is_some_and(|s| s.pipes_in);
-        p == "for" || NAME_FILTERS.contains(&p) && piped() && !cmd.words.iter().skip(1).any(acts)
+        p == "for" || NAME_FILTERS.contains(&p) && piped(i) && !cmd.words.iter().skip(1).any(acts)
     };
     let enters = |cmd: &SimpleCommand| {
         matches!(cmd.program().as_str(), "cd" | "pushd")
@@ -6096,9 +6116,15 @@ pub(crate) fn only_lists(parsed: &shell::Parsed) -> bool {
         && parsed.input_files.is_empty()
         && !parsed.assigned_values.iter().any(substitutes)
         && commands.all(|(i, cmd)| {
-            (shows_no_content(cmd) || filters((i, cmd)))
+            let passes = filters((i, cmd)) || reads(i, cmd);
+            (shows_no_content(cmd) || passes)
                 && !enters(cmd)
-                && !cmd.words.iter().any(given)
+                && !cmd
+                    .words
+                    .iter()
+                    .any(|w| given(w) && !(w.text == "$XARGS" && takes(cmd)))
+                // What a `read` names is in a variable, which any command after it may take.
+                && (!read || passes || cmd.program() == "find" || takes(cmd))
         })
 }
 

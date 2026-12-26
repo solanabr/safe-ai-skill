@@ -279,18 +279,46 @@ fn acl_rights(perms: &str) -> u8 {
     bits
 }
 
-/// Whether `name` is the user the hooks run as: by id, or by the name the environment gives.
-fn is_owner(name: &str) -> bool {
+/// The number of the account the hooks run as; Windows has none.
+fn own_number() -> Option<String> {
     #[cfg(unix)]
     // SAFETY: geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() }.to_string();
+    let number = Some(unsafe { libc::geteuid() }.to_string());
     #[cfg(not(unix))]
-    let uid = String::new();
-    let named = ["USER", "LOGNAME"]
-        .iter()
-        .filter_map(|var| std::env::var(var).ok())
-        .any(|user| !user.is_empty() && user == name);
-    name == uid || named
+    let number = None;
+    number
+}
+
+/// The names `env` gives that account: `USER` and `LOGNAME`, and where it has neither, as on
+/// Windows, `USERNAME`.
+fn own_names(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let given = |var: &str| env(var).filter(|name| !name.is_empty());
+    let names: Vec<String> = ["USER", "LOGNAME"].into_iter().filter_map(given).collect();
+    match names.is_empty() {
+        true => given("USERNAME").into_iter().collect(),
+        false => names,
+    }
+}
+
+/// The hooks' own environment, for [`own_names`].
+fn hook_env(var: &str) -> Option<String> {
+    std::env::var(var).ok()
+}
+
+/// Whether `name` is the user the hooks run as: by number, or by a name the environment gives.
+fn is_owner(name: &str) -> bool {
+    own_number().is_some_and(|number| number == name)
+        || own_names(hook_env).iter().any(|own| own == name)
+}
+
+/// Whether the owner `chown` reads in `spec` (`owner`, `owner:group`, `owner.group`) is that user;
+/// a name may have a dot of its own.
+fn gives_to_owner(spec: &str) -> bool {
+    let owner = spec.split(':').next().unwrap_or_default();
+    is_owner(owner)
+        || owner
+            .split_once('.')
+            .is_some_and(|(name, _)| is_owner(name))
 }
 
 /// A macOS ACL entry (`everyone deny search`, `user:alice allow write,append`).
@@ -384,12 +412,12 @@ fn names_folder_itself(word: &Word, command: &str, physical: bool) -> bool {
     dynamic && (printed.iter().any(|p| command.contains(p)) || (physical && here()))
 }
 
-/// Puts the user's own account, by its number, in each owner of `line`, parsed as `parsed`, that
-/// prints or names it (`$(whoami)`, `"$(id -u):$(id -g)"`, `$USER`, `U=$(whoami); chown "$U"`):
-/// giving a folder to oneself takes nothing away. Not on a line that may give those names another
-/// meaning, or run them as another user: one with a function, an alias, a sourced file or its own
-/// `PATH`, or a shell that `sudo` or `su` starts.
-fn name_own_account(parsed: &mut shell::Parsed, line: &str) {
+/// Puts `account`, the user's own, in each owner of `line`, parsed as `parsed`, that prints or
+/// names it (`$(whoami)`, `"$(id -u):$(id -g)"`, `$USER`, `U=$(whoami); chown "$U"`): giving a
+/// folder to oneself takes nothing away. Not on a line that may give those names another meaning,
+/// or run them as another user: one with a function, an alias, a sourced file or its own `PATH`, or
+/// a shell that `sudo` or `su` starts.
+fn name_own_account(parsed: &mut shell::Parsed, line: &str, account: Option<String>) {
     let program = |word: &Word| shell::base_name(&word.text);
     let runs = |names: &[&str]| {
         let mut words = parsed.commands.iter().filter_map(|cmd| cmd.words.first());
@@ -448,14 +476,9 @@ fn name_own_account(parsed: &mut shell::Parsed, line: &str) {
             }
         }
     }
-    #[cfg(unix)]
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() }.to_string();
-    #[cfg(not(unix))]
-    let uid = String::new();
-    if uid.is_empty() {
+    let Some(account) = account else {
         return;
-    }
+    };
     for cmd in &mut parsed.commands {
         let install = matches!(cmd.program().as_str(), "install" | "ginstall");
         let mut wanted = false;
@@ -464,7 +487,7 @@ fn name_own_account(parsed: &mut shell::Parsed, line: &str) {
             if wanted && !text.starts_with('-') {
                 wanted = false;
                 if own_account(text, &own) {
-                    word.text.clone_from(&uid);
+                    word.text.clone_from(&account);
                     word.dynamic = false;
                     word.splits = false;
                 }
@@ -520,6 +543,7 @@ fn own_account(text: &str, own: &[(String, bool)]) -> bool {
         .trim_end_matches('}');
     match own.iter().find(|(known, _)| known == name) {
         Some((_, account)) => *account,
+        None if name == "USERNAME" => hook_env(name).is_some_and(|user| is_owner(&user)),
         None => matches!(name, "USER" | "LOGNAME" | "UID" | "EUID"),
     }
 }
@@ -604,7 +628,7 @@ fn change_of_words(program: &str, args: &[Word]) -> Option<(Change, Vec<Word>, b
             let change = match shown(first) {
                 Some(spec) => match spec.split([':', '.']).next().unwrap_or_default() {
                     "" => Change::Nothing,
-                    owner if is_owner(owner) => Change::Nothing,
+                    _ if gives_to_owner(&spec) => Change::Nothing,
                     _ => Change::Owner,
                 },
                 None => Change::Unknown,
@@ -1600,7 +1624,8 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
     let project = crate::gates::envread::session_root(cwd);
     let start = targets::Scope::new(&env, home.as_deref(), project.as_deref(), cwd, false);
     let mut parsed = shell::parse(command);
-    name_own_account(&mut parsed, command);
+    let account = own_number().or_else(|| own_names(hook_env).into_iter().next());
+    name_own_account(&mut parsed, command, account);
     let parsed = parsed;
     places.names = LineNames::of(&parsed);
     let mut out = Vec::new();
@@ -2464,6 +2489,38 @@ mod tests {
         octal(text)
             .or_else(|| symbolic(text))
             .unwrap_or(Change::Unknown)
+    }
+
+    /// Windows has no number for the account, and names it in `USERNAME` alone.
+    #[test]
+    fn an_account_without_a_number_goes_by_its_name() {
+        let given = |vars: &'static [(&str, &str)]| {
+            own_names(move |var| {
+                let found = vars.iter().find(|(name, _)| *name == var);
+                found.map(|(_, value)| value.to_string())
+            })
+        };
+        assert_eq!(given(&[("USERNAME", "jo.doe")]), ["jo.doe"]);
+        assert_eq!(given(&[("USER", ""), ("USERNAME", "jo")]), ["jo"]);
+        assert_eq!(given(&[("USER", "jo"), ("USERNAME", "ann")]), ["jo"]);
+        assert!(given(&[("USERNAME", "")]).is_empty());
+
+        let owner = |line: &str, account: Option<&str>| {
+            let mut parsed = shell::parse(line);
+            name_own_account(&mut parsed, line, account.map(str::to_string));
+            let word = &parsed.commands[parsed.commands.len() - 1].words[2];
+            (word.text.clone(), word.dynamic)
+        };
+        for line in [
+            "chown -R \"$(whoami)\" ~/Documents",
+            "chown -R \"$(id -un):staff\" ~/Documents",
+            "chown -R \"$USER\" ~/Documents",
+        ] {
+            assert_eq!(owner(line, Some("jo.doe")), ("jo.doe".to_string(), false));
+            assert!(owner(line, None).1, "{line}: no account to put there");
+        }
+        let other = "chown -R \"$OWNER\" ~/Documents";
+        assert!(owner(other, Some("jo.doe")).1);
     }
 
     #[test]

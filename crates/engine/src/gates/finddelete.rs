@@ -648,9 +648,15 @@ impl<'a> Line<'a> {
 }
 
 /// Whether the finder `cmd`, which sees `scope`, could hand the folder `folder`, resolved on disk, or
-/// one above it that it finds by name, to a program that takes a folder with all in it.
-pub(crate) fn takes_folder(cmd: &SimpleCommand, scope: &targets::Scope, folder: &Path) -> bool {
-    takes_one_of(cmd, scope, &[folder.to_path_buf()]).is_some()
+/// one above it that it finds by name, to a program that takes a folder with all in it; `made` are
+/// the links the line makes.
+pub(crate) fn takes_folder(
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    folder: &Path,
+    made: Option<&secretpath::Made>,
+) -> bool {
+    takes_one_of(cmd, scope, &[folder.to_path_buf()], made).is_some()
 }
 
 /// Which of `folders` it could hand to such a program, as [`takes_folder`] asks of one. Where it
@@ -659,6 +665,7 @@ pub(crate) fn takes_one_of(
     cmd: &SimpleCommand,
     scope: &targets::Scope,
     folders: &[PathBuf],
+    made: Option<&secretpath::Made>,
 ) -> Option<usize> {
     let target = |folder: &PathBuf| Target {
         root: folder.clone(),
@@ -676,7 +683,10 @@ pub(crate) fn takes_one_of(
         ..Reading::worst()
     };
     let names = LineNames::NEW;
-    let line = Line::alone(&names);
+    let line = Line {
+        made,
+        ..Line::alone(&names)
+    };
     reach(cmd, scope, &line, &targets, question, &reading).map(|reach| reach.target)
 }
 
@@ -1043,19 +1053,25 @@ impl Finder {
                     continue;
                 };
                 let follow = self.enters(&shown);
-                let Some((real, kind)) = resolve(&path, follow) else {
-                    continue;
-                };
-                let name = start_name(&shown);
-                out.push(Place {
+                let on_disk = resolve(&path, follow);
+                let place = |(real, kind)| Place {
                     shown: as_printed.then(|| shown.trim_end_matches('/').to_string()),
-                    spelled: Some(path),
+                    spelled: Some(path.clone()),
                     real,
-                    name: Some(name),
+                    name: Some(start_name(&shown)),
                     kind,
                     trail: PathBuf::new(),
                     loose: false,
-                });
+                };
+                match (on_disk, made) {
+                    (Some(found), _) => out.push(place(found)),
+                    // A folder the line makes has nothing in it but what the line puts there: its links
+                    // count (`mkdir d; ln -s ~ d/h; find -L d …`).
+                    (None, Some(made)) if self.follow_inner => {
+                        out.extend(place((path.clone(), FileKind::Dir)).made_links(made));
+                    }
+                    _ => {}
+                }
             }
         }
         if lost {
