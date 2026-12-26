@@ -1238,7 +1238,7 @@ fn git_findings(walk: &GitWalk<'_>, tier: Tier, out: &mut Vec<Finding>) {
         ),
         "reset" if any(&|t| t.starts_with("--ha")) => discard(
             Reach::Tree,
-            "runs git reset --hard, discarding uncommitted changes",
+            "runs git reset --hard, which can discard uncommitted changes",
             tier,
             out,
         ),
@@ -2606,6 +2606,17 @@ mod tests {
         ] {
             row(cmd, ["-", "-", "-", "-"]);
         }
+    }
+
+    /// Onto another commit it asks whatever the work tree holds, so the reason says what it can do.
+    #[test]
+    fn a_hard_reset_says_that_it_can_discard_uncommitted_changes() {
+        let command = "git reset --hard origin/main";
+        let found = decide(command, Path::new("."), &Policy::default(), Tier::Relaxed);
+        let Some(Verdict::Ask(why)) = found else {
+            panic!("{command}: {found:?}");
+        };
+        assert!(why.contains("can discard uncommitted changes"), "{why}");
     }
 
     #[test]

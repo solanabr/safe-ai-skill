@@ -187,6 +187,9 @@ pub(crate) struct Reading<'a> {
     /// A start, or a folder a `cd` went to, that a variable nothing in sight sets names may be
     /// anywhere; else it names nothing. One from a substitution always may.
     pub(crate) unset_anywhere: bool,
+    /// Set when the walk for the links a finder follows runs out of the run's lookups: what they lead
+    /// to is then not known, and counts as nothing here. With `None` it is taken at its worst.
+    pub(crate) unfinished: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl Reading<'_> {
@@ -198,6 +201,7 @@ impl Reading<'_> {
             most: usize::MAX,
             shows: &|_| false,
             unset_anywhere: true,
+            unfinished: None,
         }
     }
 }
@@ -1023,7 +1027,13 @@ impl Ask<'_> {
         }
         match inner_links(place) {
             Some(links) => links.iter().find_map(|link| self.reaches_from(link)),
-            None => Some(first),
+            None => match self.reading.unfinished {
+                Some(unfinished) => {
+                    unfinished.set(true);
+                    None
+                }
+                None => Some(first),
+            },
         }
     }
 
@@ -1606,6 +1616,39 @@ mod tests {
         assert_eq!(h.deletes("find -L {T} -name '*.pyc' -delete"), None);
         crate::localfs::spend_run_lookups(false);
         assert_eq!(h.deletes("find -L {T} -name id.json -delete"), None);
+    }
+
+    /// A guard may ask to be told that such a walk ran out instead.
+    #[test]
+    fn a_walk_past_the_lookups_can_be_told_apart() {
+        let h = Home::new("spent-told");
+        let targets = [h.wallet.clone(), h.data.clone()];
+        let reads = |line: &str| {
+            let unfinished = std::cell::Cell::new(false);
+            let reading = Reading {
+                unfinished: Some(&unfinished),
+                ..Reading::worst()
+            };
+            let (line, home) = (h.spell(line), Some(h.home.as_path()));
+            let reach = line_could_read_as(&line, Some(&h.project), home, &targets, &reading);
+            (reach.map(|reach| reach.target), unfinished.get())
+        };
+        let (follows, links) = ("find -L {T} -type f -exec cat {} +", h.temp.join("hl"));
+        crate::localfs::spend_run_lookups(true);
+        assert_eq!(reads(follows), (None, true));
+        assert_eq!(reads("find {T} -type f -exec cat {} +"), (None, false));
+        assert_eq!(
+            reads("find -L {T} -name '*.pyc' -exec cat {} +"),
+            (None, false)
+        );
+        assert_eq!(
+            reads("find ~ -name tier.json -exec cat {} +"),
+            (DATA, false)
+        );
+        crate::localfs::spend_run_lookups(false);
+        assert_eq!(reads(follows), (None, false));
+        std::os::unix::fs::symlink(&h.home, links).unwrap();
+        assert_eq!(reads(follows), (WALLET, false));
     }
 
     /// A finder that reads what it finds, through a program or piped names.

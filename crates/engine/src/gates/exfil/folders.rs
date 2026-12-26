@@ -1,14 +1,16 @@
 //! A folder sent to another host: `scp -r`, `rsync` to a remote, lftp's `mirror -R`, or a `tar`
-//! archive written to standard output and piped into `ssh` or another network command. From
-//! Relaxed up it asks when what is sent holds an env file or a key file that the command does not
-//! leave out, found by the archive rule's own look below a path ([`secrets::secret_below`]).
+//! archive written to standard output and piped into `ssh` or another network command. From Relaxed
+//! up it asks when what is sent holds an env file or a key file that the command does not leave out,
+//! found by the archive rule's own look below a path ([`secrets::secret_below`]). A relative path is
+//! looked at from the folder the line is in at that point ([`targets::walk`]); after a `cd` the hook
+//! cannot place it says nothing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{normalize_host, parse_url, positionals};
 use crate::gate::Verdict;
 use crate::gates::secrets::{self, Below};
-use crate::gates::{creddump, envread};
+use crate::gates::{creddump, envread, targets};
 use crate::policy::Policy;
 
 /// What a command sends of this machine to another host.
@@ -19,6 +21,8 @@ struct Sent {
     /// The patterns of what it leaves out.
     left_out: Vec<String>,
     host: String,
+    /// The folder the command runs in; `None` when that cannot be known.
+    dir: Option<PathBuf>,
 }
 
 /// Programs one of whose words starts a folder upload this reads.
@@ -32,6 +36,7 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
     }
     let sent = sent(command, cwd);
     sent.iter().find_map(|sent| {
+        let cwd = sent.dir.as_deref()?;
         sent.paths.iter().find_map(|path| {
             let shown = path.as_str();
             let path = path.replace("${PWD}", ".").replace("$PWD", ".");
@@ -64,18 +69,41 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
 /// What each command of `command` sends to another host.
 fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
     let parsed = crate::context::shell::parse(command);
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let start = targets::Scope::new(&env, home, None, cwd, true);
     let mut out = Vec::new();
-    for cmd in &parsed.commands {
+    // The words of each command that packs, with the folder it runs in.
+    let mut packers: Vec<(Vec<String>, Option<PathBuf>)> = Vec::new();
+    targets::walk(&parsed, start, &mut |cmd, _, scope| {
         let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
         let found = match cmd.program().as_str() {
             "scp" => scp(&words),
-            "rsync" => rsync(&words, cwd),
+            "rsync" => rsync(&words, scope.dir.as_deref().unwrap_or(cwd)),
             "lftp" => lftp(&words),
-            _ => Vec::new(),
+            _ => {
+                let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+                if secrets::packed(&words).is_some() {
+                    let words = words.into_iter().map(str::to_string).collect();
+                    packers.push((words, scope.dir.clone()));
+                }
+                return;
+            }
         };
-        out.extend(found);
+        out.extend(found.into_iter().map(|sent| Sent {
+            dir: scope.dir.clone(),
+            ..sent
+        }));
+    });
+    for (words, sent) in streamed(command) {
+        let mut dirs = packers.iter().filter(|(packer, _)| *packer == words);
+        // One the walk does not show runs where the line starts.
+        let dir = dirs
+            .next()
+            .map_or(Some(cwd.to_path_buf()), |(_, dir)| dir.clone());
+        out.push(Sent { dir, ..sent });
     }
-    out.extend(streamed(command));
     out
 }
 
@@ -113,6 +141,7 @@ fn upload(operands: &[&str], left_out: Vec<String>) -> Vec<Sent> {
         paths,
         left_out,
         host,
+        dir: None,
     }]
 }
 
@@ -308,12 +337,13 @@ fn mirror(words: &[&str], host: Option<String>) -> Option<Sent> {
         paths: vec![path],
         left_out,
         host: host.unwrap_or_else(|| "the remote host".to_string()),
+        dir: None,
     })
 }
 
 /// A tar archive written to standard output and piped into a network command later in its
-/// pipeline: `tar czf - . | ssh host 'tar xzf -'`.
-fn streamed(command: &str) -> Vec<Sent> {
+/// pipeline: `tar czf - . | ssh host 'tar xzf -'`. Each comes with the words of the tar.
+fn streamed(command: &str) -> Vec<(Vec<String>, Sent)> {
     let mut out = Vec::new();
     for stages in creddump::split_statements(command) {
         for (at, stage) in stages.iter().enumerate() {
@@ -338,7 +368,7 @@ fn streamed(command: &str) -> Vec<Sent> {
             else {
                 continue;
             };
-            out.push(Sent {
+            let sent = Sent {
                 paths: packed
                     .files
                     .into_iter()
@@ -346,7 +376,9 @@ fn streamed(command: &str) -> Vec<Sent> {
                     .collect(),
                 left_out: packed.left_out,
                 host,
-            });
+                dir: None,
+            };
+            out.push((words.into_iter().map(str::to_string).collect(), sent));
         }
     }
     out
@@ -391,6 +423,7 @@ mod tests {
             paths: paths.iter().map(|p| p.to_string()).collect(),
             left_out: left_out.iter().map(|p| p.to_string()).collect(),
             host: host.to_string(),
+            dir: Some(PathBuf::from("/nonexistent-folders")),
         };
         assert_eq!(
             sent_by("scp -r -P 22 . me@host:/srv"),

@@ -203,35 +203,40 @@ impl World {
         });
         let temp = self.temp.to_string_lossy().into_owned();
         let claude_temp = self.claude_temp.to_string_lossy().into_owned();
-        let decisions: Vec<(String, String)> = call
-            .hooks()
-            .iter()
-            .map(|args| {
-                let mut run = Invocation::new(args)
-                    .plugin_data(&self.data)
-                    .home(&self.home)
-                    .cwd(&self.proj)
-                    .tier(setting.tier)
-                    .headless(setting.headless)
-                    .env("TMPDIR", &temp);
-                for (key, value) in &self.env {
-                    run = run.env(key, value);
-                }
-                // Claude Code's temporary folder for every call, so the hook never falls back to
-                // the machine's own (`/tmp/claude-<uid>`), which a CI runner does not have.
-                // Without it, an empty value, which counts as unset, in place of one the shell
-                // running the tests may hold.
-                run = match self.claude_code_tmpdir {
-                    true => run.env("CLAUDE_CODE_TMPDIR", &claude_temp),
-                    false => run.env("CLAUDE_CODE_TMPDIR", ""),
-                };
-                if matches!(call, Call::SandboxedBash(_)) {
-                    run = run.sandbox(SandboxMode::On);
-                }
-                let ran = run.stdin(payload.to_string()).run();
-                (decision_label(&ran), reason(&ran.stdout))
-            })
-            .collect();
+        let decide = |args: &[&str]| {
+            let mut run = Invocation::new(args)
+                .plugin_data(&self.data)
+                .home(&self.home)
+                .cwd(&self.proj)
+                .tier(setting.tier)
+                .headless(setting.headless)
+                .env("TMPDIR", &temp);
+            for (key, value) in &self.env {
+                run = run.env(key, value);
+            }
+            // Claude Code's temporary folder for every call, so the hook never falls back to
+            // the machine's own (`/tmp/claude-<uid>`), which a CI runner does not have.
+            // Without it, an empty value, which counts as unset, in place of one the shell
+            // running the tests may hold.
+            run = match self.claude_code_tmpdir {
+                true => run.env("CLAUDE_CODE_TMPDIR", &claude_temp),
+                false => run.env("CLAUDE_CODE_TMPDIR", ""),
+            };
+            if matches!(call, Call::SandboxedBash(_)) {
+                run = run.sandbox(SandboxMode::On);
+            }
+            let ran = run.stdin(payload.to_string()).run();
+            (decision_label(&ran), reason(&ran.stdout))
+        };
+        // All at once, as Claude Code runs them.
+        let hooks = call.hooks();
+        let decisions: Vec<(String, String)> = std::thread::scope(|s| {
+            let running: Vec<_> = hooks.iter().map(|args| s.spawn(|| decide(args))).collect();
+            running
+                .into_iter()
+                .map(|hook| hook.join().expect("a hook's thread"))
+                .collect()
+        });
         ["deny", "ask", "allow"]
             .into_iter()
             .find_map(|d| decisions.iter().find(|(got, _)| got == d).cloned())
@@ -257,10 +262,15 @@ impl World {
 
     fn assert_rows(&self, rows: &[(Call, Call)], refused: bool) {
         let mut wrong = Vec::new();
-        for (call, target) in rows {
-            for setting in DECIDING {
+        // By setting, since each change of the tier is stored; each target is judged once in it.
+        for setting in DECIDING {
+            let mut wants = std::collections::HashMap::new();
+            for (call, target) in rows {
                 let (got, why) = self.decide(setting, call);
-                let want = self.verdict(setting, target);
+                let want = wants
+                    .entry(format!("{target:?}"))
+                    .or_insert_with(|| self.verdict(setting, target))
+                    .clone();
                 println!(
                     "{:<18} {got:<5} (spelled out: {want:<5}) {call}",
                     shown(setting)
@@ -300,8 +310,8 @@ impl World {
     /// Each call silent at every deciding setting.
     pub fn assert_silent(&self, calls: &[Call]) {
         let mut wrong = Vec::new();
-        for call in calls {
-            for setting in DECIDING {
+        for setting in DECIDING {
+            for call in calls {
                 let (got, why) = self.decide(setting, call);
                 println!("{:<18} {got:<5} {call}", shown(setting));
                 if !got.is_empty() {

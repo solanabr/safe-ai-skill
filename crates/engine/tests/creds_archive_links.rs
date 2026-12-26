@@ -11,9 +11,9 @@
 //! inside a folder they archive lead to (checked the same way); plain tar and zip -y keep them as
 //! links.
 //!
-//! That walk stops at its own cap, 4,096 folders or about half a second, inside the run's lookups.
-//! A tree it could not finish asks, but at Relaxed outside a headless run, where it stays silent: a
-//! known limit there. The links the git index lists inside it are judged however far the walk got.
+//! That walk stops at its own cap, 4,096 folders or about half a second, inside the run's lookups. A tree it
+//! could not finish asks at Medium and High and stays silent at Relaxed, headless too: a known limit there. The
+//! links the git index lists inside it are judged however far the walk got.
 //!
 //! The copiers that follow the links inside a folder are judged the same way: cp with -L or --dereference, and with -r on macOS, whose
 //! cp follows them there while GNU's does not; rsync with -L, --copy-links, --copy-unsafe-links or -k; scp -r; 7z a -l. Forms that
@@ -294,10 +294,9 @@ fn at_off_copies_through_inner_links_get_what_their_targets_get() {
     w.assert_off_silent(&copies_that_keep_inner_links());
 }
 
-/// Each call silent at Relaxed outside a headless run, a known limit there, and asked at every
-/// other deciding setting: exactly, outside a headless run, where `exact` (headless asks follow
-/// the run's own handling); silent at Off. Each decision is timed, and with `SAFE_AI_SKILL_PERF`
-/// held to a second.
+/// Each call silent at Relaxed, headless too, a known limit there, and asked at Medium and High:
+/// exactly, outside a headless run, where `exact` (headless asks follow the run's own handling);
+/// silent at Off. Each decision is timed, and with `SAFE_AI_SKILL_PERF` held to a second.
 fn assert_quiet_at_relaxed_only(w: &World, calls: &[Call], exact: bool) {
     let perf = std::env::var_os("SAFE_AI_SKILL_PERF").is_some();
     let mut wrong = Vec::new();
@@ -308,7 +307,7 @@ fn assert_quiet_at_relaxed_only(w: &World, calls: &[Call], exact: bool) {
             let took = began.elapsed();
             let shown = linkworld::shown(setting);
             println!("{shown:<18} {got:<5} {:>6} ms  {call}", took.as_millis());
-            let quiet = matches!(setting.tier, common::Tier::Relaxed) && !setting.headless;
+            let quiet = matches!(setting.tier, common::Tier::Relaxed);
             let right = match quiet {
                 true => got.is_empty(),
                 false if exact && !setting.headless => got == "ask",
@@ -467,6 +466,20 @@ fn past_the_cap_the_links_the_git_index_lists_are_judged() {
     ]
     .map(Call::bash);
     assert_quiet_at_relaxed_only(&w, &unknown, true);
+    // A plain `cp -r`, which follows links on macOS alone, asks only at High.
+    let copy = Call::bash(format!("cp -r {u} out"));
+    for setting in linkworld::DECIDING {
+        let (got, why) = w.decide(setting, &copy);
+        let want = match setting.tier {
+            common::Tier::High if cfg!(target_os = "macos") => ["ask", "deny"].as_slice(),
+            _ => &[""],
+        };
+        let shown = linkworld::shown(setting);
+        assert!(
+            want.contains(&got.as_str()),
+            "{shown}: {copy} is `{got}` ({why})"
+        );
+    }
 }
 
 /// A link the git index lists deep in a tree past the walk's own cap is refused, whether the walk

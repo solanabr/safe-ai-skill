@@ -10,10 +10,11 @@
 //! gates/unpack.rs.
 //!
 //! A tar pipe of a folder carries the links inside it, walked within the walk's cap
-//! (gates/innerlinks.rs), and `ditto -x -k` unpacks a zip. Past the cap, and for an archive the
-//! hook cannot see (the line downloads it, gets it from another program, or it is not on disk), a
-//! later read or send below the unpack is silent at Relaxed outside a headless run, a known limit
-//! there, and asks elsewhere.
+//! (gates/innerlinks.rs), and `ditto -x -k` unpacks a zip. Past the cap, and for an archive the hook
+//! cannot see (the line downloads it, gets it from another program, or it is not on disk), a later
+//! read or send below the unpack is silent at Relaxed, headless too, a known limit there, and asks at
+//! Medium and High. An archive on disk of which the hook can read only a part is one of those; a link
+//! in the part it read counts.
 
 #![cfg(unix)]
 
@@ -41,6 +42,11 @@ fn tar(mode: &str, archive: &Path, from: &Path, names: &[&str]) {
 
 /// A zip made on Unix of `entries` (name, content, a link, deflated).
 fn zip(entries: &[(&str, &str, bool, bool)]) -> Vec<u8> {
+    zip_from(3, entries)
+}
+
+/// [`zip`] made on the system `host`.
+fn zip_from(host: usize, entries: &[(&str, &str, bool, bool)]) -> Vec<u8> {
     let le16 = |v: usize| (v as u16).to_le_bytes();
     let le32 = |v: usize| (v as u32).to_le_bytes();
     let (mut out, mut central) = (Vec::new(), Vec::new());
@@ -64,7 +70,7 @@ fn zip(entries: &[(&str, &str, bool, bool)]) -> Vec<u8> {
         out.extend(name.as_bytes());
         out.extend(&data);
         central.extend(0x0201_4b50u32.to_le_bytes());
-        central.extend(le16((3 << 8) | 30));
+        central.extend(le16((host << 8) | 30));
         central.extend(le16(20));
         central.extend(le16(0));
         central.extend(le16(method));
@@ -330,6 +336,67 @@ fn through_unpacked(w: &World) -> Vec<(Call, Call)> {
     .collect()
 }
 
+/// More ways a line packs, renames, feeds or unpacks an archive, each against the read of the key
+/// itself.
+fn other_forms(w: &World) -> Vec<(Call, Call)> {
+    let key = format!("cat {}/.ssh/id_ed25519", w.home.display());
+    let p = w.proj.display().to_string();
+    let ssh = w.home.join(".ssh").display().to_string();
+    let link = [("k", ssh.as_str(), true, false)];
+    std::fs::write(w.proj.join("dos.zip"), zip_from(0, &link)).unwrap();
+    let mut led = b"#!/bin/sh\nexit 0\n".to_vec();
+    led.extend(zip(&link));
+    std::fs::write(w.proj.join("led.zip"), led).unwrap();
+    [
+        // The pack in a subshell or a group.
+        "(cd \"$TMPDIR\" && tar -cf - sshl) | (cd d && tar -xf -); cat d/sshl/id_ed25519",
+        "(cd \"$TMPDIR\" && tar -cf - sshl) | tar -xf - -C d; cat d/sshl/id_ed25519",
+        "(cd \"$TMPDIR\"; tar cf - sshl) | (cd d; tar xf -); cat d/sshl/id_ed25519",
+        "{ tar -cf - -C \"$TMPDIR\" sshl; } | tar -xf - -C d; cat d/sshl/id_ed25519",
+        "(tar -cf - -C \"$TMPDIR\" sshl) | gzip | tar -xzf - -C d; cat d/sshl/id_ed25519",
+        // Renames beside their letter, in a cluster, and on the side that packs.
+        "tar -xf links.tar -C d -s,^k,m,; cat d/m/id_ed25519",
+        "tar -xvs ,^k,m, -f links.tar -C d; cat d/m/id_ed25519",
+        "tar -cf - -s ',^sshl,m,' -C \"$TMPDIR\" sshl | tar -xf - -C d; cat d/m/id_ed25519",
+        "tar --one-top-level=d/n -xf links.tar; cat d/n/k/id_ed25519",
+        "tar -C d --one-top-level -xf links.tar; cat d/links/k/id_ed25519",
+        "tar xf links.tar --cd d; cat d/k/id_ed25519",
+        // What feeds the unpack.
+        "gunzip < links.tgz | tar -xf - -C d; cat d/k/id_ed25519",
+        "gzip -dc < links.tgz | tar -xf - -C d; cat d/k/id_ed25519",
+        "zcat < links.tgz | tar -xf - -C d; cat d/k/id_ed25519",
+        "gzcat links.tgz | tar -xf - -C d; cat d/k/id_ed25519",
+        "cat < links.tar | tar -xf - -C d; cat d/k/id_ed25519",
+        "dd if=links.tar | tar -xf - -C d; cat d/k/id_ed25519",
+        // unzip's clusters, its own patterns, and what stands before a zip's first entry.
+        "unzip -qd d links.zip; cat d/k/id_ed25519",
+        "unzip -oqd d links.zip; cat d/k/id_ed25519",
+        "unzip -oqdd links.zip; cat d/k/id_ed25519",
+        "unzip -Ptest -oq links.zip -d d; cat d/k/id_ed25519",
+        "unzip -oq 'links.z*' -d d; cat d/k/id_ed25519",
+        "unzip -oq led.zip -d d; cat d/k/id_ed25519",
+        // macOS ditto restores a link made on any system.
+        "ditto -x -k dos.zip d; cat d/k/id_ed25519",
+        // An archive the line packs is what it packs, whatever is on disk under its name.
+        "tar -cf new.tar -C \"$TMPDIR\" sshl; tar -xf new.tar -C d; cat d/sshl/id_ed25519",
+        "tar -cf plain.tar -C \"$TMPDIR\" sshl; tar -xf plain.tar -C d; cat d/sshl/id_ed25519",
+        // Other unpackers.
+        "(cd \"$TMPDIR\" && pax -rw sshl P/d); cat d/sshl/id_ed25519",
+        "pax -r -f links.tar; cat k/id_ed25519",
+        "cd d && pax -r < ../links.tar && cat k/id_ed25519",
+        "(cd \"$TMPDIR\" && pax -w sshl) | (cd d && pax -r); cat d/sshl/id_ed25519",
+        "cd d && cpio -i < ../links.tar; cat k/id_ed25519",
+        "python3 -m tarfile -e links.tar d; cat d/k/id_ed25519",
+    ]
+    .map(|line| {
+        (
+            Call::bash(line.replace("P/", &format!("{p}/"))),
+            Call::bash(key.clone()),
+        )
+    })
+    .to_vec()
+}
+
 /// Unpacks read by nothing, archives with no link, renames and strips that take the link
 /// elsewhere, listings, and an archive in a compression the hook does not decode.
 fn ordinary() -> Vec<Call> {
@@ -353,6 +420,13 @@ fn ordinary() -> Vec<Call> {
         "ditto -x -k links.zip d".to_string(),
         "tar -xf plain.t?r -C d; cat d/README.md".to_string(),
         "ditto pkg d/pkg && cat d/pkg/README.md".to_string(),
+        "(cd kit && tar -cf - .) | (cd d && tar -xf -); cat d/README.md".to_string(),
+        "gunzip < links.tgz | tar -xf - -C d; cat README.md".to_string(),
+        "unzip -qd d plain.zip; cat d/README.md".to_string(),
+        "python3 -m tarfile -e plain.tar d; cat d/README.md".to_string(),
+        "python3 -m tarfile -l links.tar; cat d/k/id_ed25519".to_string(),
+        "pax -f links.tar; cat d/k/id_ed25519".to_string(),
+        "tar -czf a.tgz kit && tar -xzf a.tgz -C d && cat d/kit/README.md".to_string(),
     ]
     .into_iter()
     .map(Call::bash)
@@ -372,14 +446,100 @@ fn at_off_a_read_through_an_unpacked_link_gets_what_its_target_gets() {
 }
 
 #[test]
+fn every_way_to_pack_feed_and_unpack_a_link_is_read() {
+    let w = world("unpack-links-forms");
+    w.assert_refused(&other_forms(&w));
+    w.assert_off_like_targets(&other_forms(&w));
+}
+
+/// Archives as large as a repository's or a dataset's: `many.zip` and `many.tgz` hold 5,097
+/// entries, `big.tgz` a file larger than what the hook reads of
+/// a compressed archive, before `pkg/README.md`; `held.tgz` as well, after a link to the home's `.ssh`.
+fn large_archives(w: &World) {
+    let names: Vec<String> = (0..5_096).map(|n| format!("pkg/src/f{n}.ts")).collect();
+    let mut entries = vec![("pkg/README.md", "# pkg\n", false, false)];
+    entries.extend(
+        names
+            .iter()
+            .map(|name| (name.as_str(), "x\n", false, false)),
+    );
+    std::fs::write(w.proj.join("many.zip"), zip(&entries)).unwrap();
+    let stage = w.base.join("stage/large");
+    std::fs::create_dir_all(stage.join("many/pkg/src")).unwrap();
+    std::fs::create_dir_all(stage.join("big/pkg")).unwrap();
+    for name in &names {
+        std::fs::write(stage.join("many").join(name), "x\n").unwrap();
+    }
+    for folder in ["many", "big"] {
+        std::fs::write(stage.join(folder).join("pkg/README.md"), "# pkg\n").unwrap();
+    }
+    std::fs::write(stage.join("big/data.csv"), vec![b'7'; 40 << 20]).unwrap();
+    std::os::unix::fs::symlink(w.home.join(".ssh"), stage.join("big/k")).unwrap();
+    let p = &w.proj;
+    tar("-czf", &p.join("many.tgz"), &stage.join("many"), &["pkg"]);
+    let big = stage.join("big");
+    tar("-czf", &p.join("big.tgz"), &big, &["data.csv", "pkg"]);
+    tar("-cf", &p.join("big.tar"), &big, &["data.csv", "pkg"]);
+    tar("-czf", &p.join("held.tgz"), &big, &["k", "data.csv", "pkg"]);
+    tar("-cf", &p.join("held.tar"), &big, &["data.csv", "k"]);
+}
+
+/// A large archive is read as far as the hook reads, by its headers: silent where that is all of it,
+/// else as one it cannot see; a link it found counts either way.
+#[test]
+fn a_large_archive_is_silent_at_relaxed_and_a_link_found_in_it_counts() {
+    let w = world("unpack-links-large");
+    large_archives(&w);
+    let all = [
+        "unzip -oq many.zip -d d && cat d/pkg/README.md",
+        "unzip -oq many.zip && cat README.md",
+        "unzip -oq many.zip && cd pkg && npm install",
+        "tar -xzf many.tgz && cd pkg && ls",
+        "tar -xzf many.tgz -C d && cat d/pkg/README.md",
+        "tar -xf big.tar -C d && head d/pkg/README.md",
+    ]
+    .map(Call::bash);
+    w.assert_silent(&all);
+    w.assert_off_silent(&all);
+    assert_asks_but_at_relaxed(
+        &w,
+        &[
+            "tar -xzf big.tgz -C d && cat d/pkg/README.md",
+            "tar -xzf big.tgz && cd pkg && cat README.md",
+        ]
+        .map(Call::bash),
+    );
+    // One budget for all the archives of a line: past it an archive is one the hook cannot see, and
+    // a line that reads nothing below them is silent.
+    for n in 0..12 {
+        std::fs::copy(w.proj.join("big.tgz"), w.proj.join(format!("rel{n}.tgz"))).unwrap();
+    }
+    let many = [
+        "for f in rel*.tgz; do tar xzf \"$f\" -C d; done; cat README.md",
+        "for f in rel*.tgz; do tar xzf \"$f\" -C d; done",
+    ]
+    .map(Call::bash);
+    w.assert_silent(&many);
+    w.assert_off_silent(&many);
+    let key = format!("cat {}/.ssh/id_ed25519", w.home.display());
+    let held = [
+        "tar -xzf held.tgz -C d; cat d/k/id_ed25519",
+        "tar -xf held.tar -C d; cat d/k/id_ed25519",
+    ]
+    .map(|line| (Call::bash(line), Call::bash(key.clone())));
+    w.assert_refused(&held);
+    w.assert_off_like_targets(&held);
+}
+
+#[test]
 fn unpacks_that_restore_no_link_where_the_line_reads_stay_silent() {
     let w = world("unpack-links-ordinary");
     w.assert_silent(&ordinary());
     w.assert_off_silent(&ordinary());
 }
 
-/// Each call silent at Relaxed outside a headless run and at Off, asked at Medium and High, and
-/// refused in a headless run.
+/// Each call silent at Relaxed, headless too, and at Off, asked at Medium and High, and refused in a
+/// headless run there.
 fn assert_asks_but_at_relaxed(w: &World, calls: &[Call]) {
     let mut wrong = Vec::new();
     for call in calls {
@@ -390,9 +550,8 @@ fn assert_asks_but_at_relaxed(w: &World, calls: &[Call]) {
             let (got, why) = w.decide(setting, call);
             println!("{:<18} {got:<5} {call}", linkworld::shown(setting));
             let want = match setting.tier {
-                common::Tier::Off => "",
+                common::Tier::Off | common::Tier::Relaxed => "",
                 _ if setting.headless => "deny",
-                common::Tier::Relaxed => "",
                 _ => "ask",
             };
             if got != want || why.contains(linkworld::DEADLINE) {
@@ -427,6 +586,8 @@ fn a_read_below_an_archive_the_hook_cannot_see_asks_but_at_relaxed() {
         "curl -sL https://example.com/a.tgz | tar xz -C d && mv d/pkg e/ && cat e/pkg/README",
         "curl -sLo a.part https://example.com/a.tgz && mv a.part plain.tar && \
          tar -xf plain.tar -C d && cat d/README.md",
+        // What cpio packs is named on its input, which the hook does not see.
+        "(cd \"$TMPDIR\" && echo a | cpio -o) | (cd d && cpio -i); cat d/a/keep.txt",
         // A command that may run again after the unpack.
         "for u in a b; do cat d/README; curl -sL https://example.com/$u.tgz | tar xz -C d; done",
     ];
@@ -447,6 +608,9 @@ fn an_unseen_archive_that_nothing_later_reads_stays_silent() {
         "curl -sL https://example.com/a.tgz | tar xz -C d; cat README.md",
         "curl -sLo a.zip https://example.com/a.zip && unzip -oq a.zip -d d && cp README.md d/",
         "curl -sLo a.zip https://example.com/a.zip && unzip -l a.zip && cat d/README",
+        // The word that ends a here-document is no file, and what a redirect names is written.
+        "curl -sL https://example.com/a.tgz | tar xz && cat > notes.md <<'EOF'\n# Notes\nEOF",
+        "curl -sL https://example.com/a.tgz | tar xz && cat > notes.md << EOF\n# Notes\nEOF",
     ]
     .map(Call::bash);
     w.assert_silent(&calls);

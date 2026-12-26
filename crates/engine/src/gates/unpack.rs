@@ -4,10 +4,11 @@
 //! an unpack through a pipe.
 //!
 //! Archives: a plain or gzip tar (ustar names with their prefix, GNU long names, pax `path` and
-//! `linkpath`), and a zip, read from its central directory (a link is an entry made on Unix whose
-//! mode says so; its target is its content, stored or deflated). Another compression (xz, bzip2,
-//! zstd, lz4, compress) is not decoded: it reads as holding no link, a documented limit (issue
-//! #100). A decoder for one goes into [`unpacked`].
+//! `linkpath`), and a zip, read from its end record and central directory (a link is an entry whose
+//! mode says so, made on a system the unpacker takes links from; its target is its content, stored or
+//! deflated). Another compression (xz, bzip2, zstd, lz4, compress) is not decoded: it reads as holding
+//! no link, a documented limit (issue #100). An archive read in part, at a cap or up to bytes the hook
+//! cannot read, gives the links found before that and says so ([`Entries::Links`]).
 //!
 //! Renames: bsdtar's `-s /old/new/flags` and GNU tar's `--transform` (`--xform`), whose old part is
 //! a basic regular expression. The hook reads literals, `.`, bracket expressions, `*` and the `^`
@@ -16,14 +17,55 @@
 //! `None`). The rename applies to an entry's name and, unless its flags say otherwise, to a link's
 //! target; then `--strip-components` drops leading folders from the name, as both tars do.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::context::shell::{self, Parsed, SimpleCommand, Step};
 
-/// The most bytes of a local archive the hook reads for its links, as stored and once gzip is
-/// undone, and the most entries.
-pub(crate) const MAX_ARCHIVE_BYTES: usize = 32 << 20;
-pub(crate) const MAX_ENTRIES: usize = 4096;
+/// The most bytes the hook reads of a compressed archive, as stored and once gzip is undone, and of a
+/// zip's central directory; of a plain tar, its headers in as many bytes, 65,536 entries. What its files
+/// hold is passed over, not read.
+const MAX_ARCHIVE_BYTES: usize = 32 << 20;
+
+/// The most bytes read of all the archives a line unpacks, and the longest their reading runs; a
+/// `test-hooks` build may replace the time ([`crate::gate::allowance`]).
+const MAX_LINE_BYTES: usize = 2 * MAX_ARCHIVE_BYTES;
+const MAX_LINE_TIME: Duration = Duration::from_millis(1_000);
+
+/// What the archives of one line have cost to read so far. Past it one is read in no part.
+#[derive(Debug, Default)]
+pub(crate) struct Budget {
+    bytes: usize,
+    began: Option<Instant>,
+}
+
+impl Budget {
+    /// The bytes that may still be read; none once the time is up.
+    fn left(&mut self) -> usize {
+        let began = *self.began.get_or_insert_with(Instant::now);
+        match began.elapsed() < crate::gate::allowance(MAX_LINE_TIME) {
+            true => MAX_LINE_BYTES.saturating_sub(self.bytes),
+            false => 0,
+        }
+    }
+}
+
+/// An archive as it was read: its length, when it was changed, and what it held for which unpacker. A
+/// line is taken apart more than once in a run, and opens each archive once.
+type Known = (
+    std::path::PathBuf,
+    Unpacker,
+    (u64, Option<SystemTime>),
+    Entries,
+);
+
+/// The most archives whose entries are kept.
+const MAX_KNOWN: usize = 64;
+
+thread_local! {
+    static KNOWN: std::cell::RefCell<Vec<Known>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// The longest link target read from a zip entry.
 const MAX_ZIP_TARGET: usize = 4096;
@@ -44,73 +86,116 @@ pub(crate) type LinkEntry = (String, String);
 /// What the hook reads of the links a local archive holds ([`link_entries`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Entries {
-    /// Its symbolic link entries.
-    Links(Vec<LinkEntry>),
-    /// It is there and the hook cannot read it: malformed, past a cap, or on a share elsewhere
-    /// than this machine.
-    Unread,
+    /// Its symbolic link entries: with `all`, every one; else those before a cap or before bytes the
+    /// hook cannot read, none for an archive on a share elsewhere than this machine.
+    Links { links: Vec<LinkEntry>, all: bool },
     /// No such file is there yet: the line may make or download it before it unpacks it.
     Absent,
 }
 
-/// The symbolic link entries of the local archive `archive` ([`link_entries_in`]).
-pub(crate) fn link_entries(archive: &Path) -> Entries {
+/// What unpacks an archive, for the zip entries it restores as links: tested with Info-ZIP unzip 6.00,
+/// bsdtar 3.5 and macOS's ditto on a link entry of each system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unpacker {
+    Unzip,
+    Tar,
+    Ditto,
+}
+
+impl Unpacker {
+    /// Whether it restores a zip's link entry made on the system `host` (the high byte of "version made
+    /// by") as a link.
+    fn takes_links_from(self, host: u8) -> bool {
+        match self {
+            // VMS, Unix, Atari, BeOS and AtheOS.
+            Unpacker::Unzip => matches!(host, 2 | 3 | 5 | 16 | 30),
+            Unpacker::Tar => host == 3,
+            Unpacker::Ditto => true,
+        }
+    }
+}
+
+/// The symbolic link entries of the local archive `archive`, as `by` restores them: a tar's
+/// ([`tar_links`]), a gzip one's, or a zip's ([`zip_links`]); none in a compression the hook does not
+/// decode. Read within `budget`, the line's.
+pub(crate) fn link_entries(archive: &Path, by: Unpacker, budget: &mut Budget) -> Entries {
+    let part = Entries::Links {
+        links: Vec::new(),
+        all: false,
+    };
     if crate::localfs::is_foreign(archive) {
-        return Entries::Unread;
+        return part;
     }
     if !crate::localfs::is_file(archive) {
         return Entries::Absent;
     }
-    archive_bytes(archive)
-        .and_then(link_entries_in)
-        .map_or(Entries::Unread, Entries::Links)
-}
-
-/// The bytes of the file `archive`; `None` past [`MAX_ARCHIVE_BYTES`], or when it cannot be read.
-fn archive_bytes(archive: &Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut raw = Vec::new();
-    let file = std::fs::File::open(archive).ok()?;
-    file.take(MAX_ARCHIVE_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    (raw.len() <= MAX_ARCHIVE_BYTES).then_some(raw)
-}
-
-/// The bytes of an archive, once what the hook decodes is undone ([`unpacked`]).
-enum Unpacked {
-    Tar(Vec<u8>),
-    Zip(Vec<u8>),
-    /// A compression the hook does not decode (issue #100).
-    Undecoded,
-}
-
-/// What the archive bytes `raw` hold: a gzip member is inflated; a zip is read as one; another
-/// compression is [`Unpacked::Undecoded`]. A decoder for one of those belongs here.
-fn unpacked(raw: Vec<u8>) -> Option<Unpacked> {
-    if raw.starts_with(b"PK\x03\x04") || raw.starts_with(b"PK\x05\x06") {
-        return Some(Unpacked::Zip(raw));
+    let Ok(meta) = std::fs::metadata(archive) else {
+        return part;
+    };
+    let stamp = (meta.len(), meta.modified().ok());
+    let known = KNOWN.with(|known| {
+        let known = known.borrow();
+        let mut same = known
+            .iter()
+            .filter(|(path, unpacker, _, _)| path == archive && *unpacker == by);
+        same.find(|(_, _, at, _)| *at == stamp)
+            .map(|(_, _, _, entries)| entries.clone())
+    });
+    if let Some(known) = known {
+        return known;
     }
-    if UNDECODED.iter().any(|magic| raw.starts_with(magic)) {
-        return Some(Unpacked::Undecoded);
+    let most = budget.left().min(MAX_ARCHIVE_BYTES);
+    if most == 0 {
+        return part;
     }
-    if raw.starts_with(&[0x1f, 0x8b]) {
+    let (links, all, read) = links_of(archive, by, most).unwrap_or_default();
+    budget.bytes = budget.bytes.saturating_add(read);
+    let entries = Entries::Links { links, all };
+    // One cut short by the line's budget may be read further by another line.
+    if all || most == MAX_ARCHIVE_BYTES {
+        KNOWN.with(|known| {
+            let mut known = known.borrow_mut();
+            known.truncate(MAX_KNOWN - 1);
+            known.insert(0, (archive.to_path_buf(), by, stamp, entries.clone()));
+        });
+    }
+    entries
+}
+
+/// [`link_entries`] of the file `archive`, of which at most `most` bytes are read: the entries, whether
+/// those are all, and the bytes it took. `None` when it cannot be read.
+fn links_of(archive: &Path, by: Unpacker, most: usize) -> Option<(Vec<LinkEntry>, bool, usize)> {
+    let mut file = std::fs::File::open(archive).ok()?;
+    let mut magic = Vec::new();
+    file.by_ref().take(8).read_to_end(&mut magic).ok()?;
+    if by != Unpacker::Tar || magic.starts_with(b"PK") {
+        return zip_links(&mut file, by, most);
+    }
+    if UNDECODED.iter().any(|known| magic.starts_with(known)) {
+        return Some((Vec::new(), true, 0));
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        let mut raw = Vec::new();
+        file.take(most as u64).read_to_end(&mut raw).ok()?;
         let body = gzip_body(&raw)?;
-        let data =
-            miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_ARCHIVE_BYTES).ok()?;
-        return Some(Unpacked::Tar(data));
+        // Past the cap, or where the stream breaks off, what came before it still counts.
+        let inflated = miniz_oxide::inflate::decompress_to_vec_with_limit(body, most);
+        let (data, whole) = match inflated {
+            Ok(data) => (data, true),
+            Err(stopped) => (stopped.output, false),
+        };
+        let read = raw.len().max(data.len());
+        let (links, all, _) = tar_links(&mut std::io::Cursor::new(data), most);
+        return Some((links, all && whole, read));
     }
-    Some(Unpacked::Tar(raw))
-}
-
-/// The symbolic link entries of the archive bytes `raw`: a tar's ([`tar_links_in`]) or a zip's
-/// ([`zip_links_in`]); none in a compression the hook does not decode. `None` for bytes that are
-/// neither, or malformed, or past [`MAX_ENTRIES`].
-pub(crate) fn link_entries_in(raw: Vec<u8>) -> Option<Vec<LinkEntry>> {
-    match unpacked(raw)? {
-        Unpacked::Tar(data) => tar_links_in(&data),
-        Unpacked::Zip(data) => zip_links_in(&data),
-        Unpacked::Undecoded => Some(Vec::new()),
+    let read = tar_links(&mut std::io::BufReader::new(&mut file), most);
+    match read {
+        // A zip after other bytes, as a self-extracting one.
+        (links, false, read) if links.is_empty() => {
+            zip_links(&mut file, by, most).or(Some((links, false, read)))
+        }
+        read => Some(read),
     }
 }
 
@@ -156,23 +241,44 @@ fn entry_name(name: &str) -> String {
     name.trim_end_matches('/').to_string()
 }
 
-/// The symbolic link entries of the tar `data`: ustar names with their prefix, GNU long names and
-/// link names, and pax `path` and `linkpath` records. `None` when a header is malformed or past
-/// [`MAX_ENTRIES`].
-fn tar_links_in(data: &[u8]) -> Option<Vec<LinkEntry>> {
+/// Most bytes of a GNU or pax header's content the hook reads.
+const MAX_HEADER_BYTES: u64 = 1 << 20;
+
+/// The symbolic link entries of the tar `data`, whether the reader came to its end, and the bytes of
+/// headers it read: ustar names with their prefix, GNU long names and link names, and pax `path`,
+/// `linkpath` and `size` records. It stops at a malformed header, and once it has read `most` bytes.
+fn tar_links(data: &mut (impl Read + Seek), most: usize) -> (Vec<LinkEntry>, bool, usize) {
+    let (mut links, mut read) = (Vec::new(), 0);
+    let all = read_tar(data, most, &mut links, &mut read).unwrap_or(false);
+    (links, all, read)
+}
+
+/// [`tar_links`] into `out`, counting in `read`: whether it came to the end; `None` at a malformed
+/// header.
+fn read_tar(
+    data: &mut (impl Read + Seek),
+    most: usize,
+    out: &mut Vec<LinkEntry>,
+    read_so_far: &mut usize,
+) -> Option<bool> {
     const BLOCK: usize = 512;
     let text = |field: &[u8]| -> String {
         let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
         String::from_utf8_lossy(&field[..end]).into_owned()
     };
-    let mut out = Vec::new();
-    let mut at: usize = 0;
-    // The name and link name a GNU or pax header gives the entry after it.
+    // The name, link name and size a GNU or pax header gives the entry after it.
     let (mut long_name, mut long_link): (Option<String>, Option<String>) = (None, None);
-    for _ in 0..MAX_ENTRIES {
-        let header = data.get(at..at.checked_add(BLOCK)?)?;
+    let mut long_size: Option<u64> = None;
+    while *read_so_far < most {
+        *read_so_far += BLOCK;
+        let mut header = [0u8; BLOCK];
+        match data.read(&mut header).ok()? {
+            // A tar without its two empty blocks ends with its last entry; an empty file holds none.
+            0 => return Some(true),
+            read => data.read_exact(&mut header[read..]).ok()?,
+        }
         if header.iter().all(|b| *b == 0) {
-            return Some(out);
+            return Some(true);
         }
         let sum: u32 = header
             .iter()
@@ -186,22 +292,35 @@ fn tar_links_in(data: &[u8]) -> Option<Vec<LinkEntry>> {
             })
             .sum();
         let stored = u32::from_str_radix(text(&header[148..156]).trim(), 8).ok()?;
-        let size = u64::from_str_radix(text(&header[124..136]).trim(), 8).ok()?;
         if sum != stored {
             return None;
         }
-        let size = usize::try_from(size).ok()?;
-        let body = at.checked_add(BLOCK)?;
-        let content = data.get(body..body.checked_add(size)?)?;
-        match header[156] {
-            b'L' => long_name = Some(text(content)),
-            b'K' => long_link = Some(text(content)),
+        let kind = header[156];
+        let special = matches!(kind, b'L' | b'K' | b'x' | b'g');
+        let size = match long_size.take_if(|_| !special) {
+            Some(size) => size,
+            None => tar_size(&header[124..136])?,
+        };
+        let padded = size.checked_next_multiple_of(BLOCK as u64)?;
+        let mut content = Vec::new();
+        if special && kind != b'g' {
+            let read = data.by_ref().take(size.min(MAX_HEADER_BYTES));
+            { read }.read_to_end(&mut content).ok()?;
+            *read_so_far = read_so_far.saturating_add(content.len());
+        }
+        let rest = padded.checked_sub(content.len() as u64)?;
+        data.seek(SeekFrom::Current(i64::try_from(rest).ok()?))
+            .ok()?;
+        match kind {
+            b'L' => long_name = Some(text(&content)),
+            b'K' => long_link = Some(text(&content)),
             b'x' => {
-                for record in String::from_utf8_lossy(content).lines() {
+                for record in String::from_utf8_lossy(&content).lines() {
                     let field = record.split_once(' ').map_or(record, |(_, rest)| rest);
                     match field.split_once('=') {
                         Some(("path", value)) => long_name = Some(value.to_string()),
                         Some(("linkpath", value)) => long_link = Some(value.to_string()),
+                        Some(("size", value)) => long_size = value.parse().ok(),
                         _ => {}
                     }
                 }
@@ -223,87 +342,257 @@ fn tar_links_in(data: &[u8]) -> Option<Vec<LinkEntry>> {
                 }
             }
         }
-        let blocks = size.div_ceil(BLOCK);
-        at = body.checked_add(blocks.checked_mul(BLOCK)?)?;
     }
-    None
+    Some(false)
 }
 
-/// The symbolic link entries of the zip `data`, from its central directory: an entry made on Unix
-/// (the high byte of "version made by" is 3) whose mode, the high half of its external attributes,
-/// is a link's; its target is its content, stored or deflated. `None` when the directory is
-/// malformed, is a zip64 one, holds more than [`MAX_ENTRIES`] entries, or a link's content is
-/// compressed some other way.
-fn zip_links_in(data: &[u8]) -> Option<Vec<LinkEntry>> {
+/// A tar header's size field: octal digits, or with its first bit set a binary number (GNU, for a file
+/// of 8 GB or more).
+fn tar_size(field: &[u8]) -> Option<u64> {
+    let (first, rest) = field.split_first()?;
+    if first & 0x80 != 0 {
+        return rest.iter().try_fold(u64::from(first & 0x7f), |size, byte| {
+            size.checked_mul(256)?.checked_add(u64::from(*byte))
+        });
+    }
+    let digits = String::from_utf8_lossy(field);
+    let digits = digits.trim_matches(['\0', ' ']);
+    match digits.is_empty() {
+        true => Some(0),
+        false => u64::from_str_radix(digits, 8).ok(),
+    }
+}
+
+/// The symbolic link entries of the zip `file` that `by` restores as links, read by seeking to its end
+/// record and central directory, whatever stands before its first entry; and whether those are all. An
+/// entry is a link where its mode, the high half of its external attributes, says so; its target is its
+/// content, stored or deflated. Past `most` bytes of the directory, in a zip64 one, and for a link's
+/// content compressed some other way or encrypted, not all are known. Last, the bytes it read. `None`
+/// where there is no end record or no directory.
+fn zip_links(
+    file: &mut std::fs::File,
+    by: Unpacker,
+    most: usize,
+) -> Option<(Vec<LinkEntry>, bool, usize)> {
     const END: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const CENTRAL: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
-    const LOCAL: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+    /// The end record's own bytes, and the most its comment holds.
+    const END_BYTES: u64 = 22;
+    const MAX_COMMENT: u64 = 65_535;
     const LINK: u32 = 0o120_000;
     const TYPE: u32 = 0o170_000;
-    let u16_at = |at: usize| -> Option<usize> {
-        let b = data.get(at..at.checked_add(2)?)?;
-        Some(usize::from(u16::from_le_bytes([b[0], b[1]])))
-    };
-    let u32_at = |at: usize| -> Option<u32> {
-        let b = data.get(at..at.checked_add(4)?)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    // The end record is in the last 22 bytes and the comment after it, at most 65535.
-    let earliest = data.len().saturating_sub(22 + 65_535);
-    let end = (earliest..=data.len().saturating_sub(22))
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    let tail_at = len.saturating_sub(END_BYTES + MAX_COMMENT);
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(tail_at)).ok()?;
+    file.by_ref()
+        .take(END_BYTES + MAX_COMMENT)
+        .read_to_end(&mut tail)
+        .ok()?;
+    let last = tail.len().checked_sub(END_BYTES as usize)?;
+    let end = (0..=last)
         .rev()
-        .find(|at| data.get(*at..at + 4) == Some(&END[..]))?;
-    let count = u16_at(end + 10)?;
-    let offset = usize::try_from(u32_at(end + 16)?).ok()?;
-    if count == 0xffff || offset == 0xffff_ffff || count > MAX_ENTRIES {
-        return None;
+        .find(|at| tail.get(*at..at + 4) == Some(&END[..]))?;
+    let count = usize::from(u16_at(&tail, end + 10)?);
+    let size = u64::from(u32_at(&tail, end + 12)?);
+    let offset = u64::from(u32_at(&tail, end + 16)?);
+    if count == 0xffff || offset == 0xffff_ffff {
+        return Some((Vec::new(), false, tail.len()));
     }
-    let mut out = Vec::new();
-    let mut at = offset;
+    // The directory ends where the end record starts; what stands before the archive moves it, and
+    // every offset in it, by as much.
+    let directory_at = (tail_at + end as u64).checked_sub(size)?;
+    let moved = directory_at.checked_sub(offset)?;
+    let mut data = Vec::new();
+    file.seek(SeekFrom::Start(directory_at)).ok()?;
+    file.by_ref()
+        .take(size.min(most as u64))
+        .read_to_end(&mut data)
+        .ok()?;
+    let read = tail.len() + data.len();
+    let mut links = Vec::new();
+    let mut all = true;
+    let mut at = 0usize;
     for _ in 0..count {
-        if data.get(at..at.checked_add(4)?)? != CENTRAL {
-            return None;
-        }
-        let made_on = data.get(at + 5).copied()?;
-        let method = u16_at(at + 10)?;
-        let stored_size = usize::try_from(u32_at(at + 20)?).ok()?;
-        let (name_len, extra_len, comment_len) =
-            (u16_at(at + 28)?, u16_at(at + 30)?, u16_at(at + 32)?);
-        let mode = u32_at(at + 38)? >> 16;
-        let local = usize::try_from(u32_at(at + 42)?).ok()?;
-        let name_at = at.checked_add(46)?;
-        let name = data.get(name_at..name_at.checked_add(name_len)?)?;
-        if made_on == 3 && mode & TYPE == LINK {
-            if data.get(local..local.checked_add(4)?)? != LOCAL {
-                return None;
+        let entry = data.get(at..).filter(|entry| entry.starts_with(&CENTRAL));
+        let Some(entry) = entry.filter(|entry| entry.len() >= 46) else {
+            return Some((links, false, read));
+        };
+        let lens = [28, 30, 32].map(|field| u16_at(entry, field).map_or(0, usize::from));
+        let mode = u32_at(entry, 38)? >> 16;
+        if by.takes_links_from(entry[5]) && mode & TYPE == LINK {
+            let name = entry.get(46..46 + lens[0]).unwrap_or_default();
+            match zip_target(file, entry, moved) {
+                Some(target) => links.push((entry_name(&String::from_utf8_lossy(name)), target)),
+                None => all = false,
             }
-            let skip = 30usize
-                .checked_add(u16_at(local + 26)?)?
-                .checked_add(u16_at(local + 28)?)?;
-            let body_at = local.checked_add(skip)?;
-            let body = data.get(body_at..body_at.checked_add(stored_size)?)?;
-            let target = match method {
-                0 => body.to_vec(),
-                8 => {
-                    miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_ZIP_TARGET).ok()?
-                }
-                _ => return None,
-            };
-            out.push((
-                entry_name(&String::from_utf8_lossy(name)),
-                String::from_utf8_lossy(&target).into_owned(),
-            ));
         }
-        at = name_at
-            .checked_add(name_len)?
-            .checked_add(extra_len)?
-            .checked_add(comment_len)?;
+        at = lens.iter().fold(at + 46, |at, len| at + len);
     }
-    Some(out)
+    Some((links, all, read))
 }
 
-/// How an unpacker places what it unpacks: renames, leading folders it drops, and whether it
-/// drops all folders (`unzip -j`).
+/// The target of the link whose central directory entry is `entry`, in a zip that starts `moved` bytes
+/// into `file`: its content, stored or deflated. `None` for one encrypted, compressed some other way or
+/// malformed.
+fn zip_target(file: &mut std::fs::File, entry: &[u8], moved: u64) -> Option<String> {
+    const LOCAL: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+    const ENCRYPTED: u16 = 1;
+    let stored = u32_at(entry, 20)?;
+    let local = u64::from(u32_at(entry, 42)?).checked_add(moved)?;
+    if u16_at(entry, 8)? & ENCRYPTED != 0 || stored as usize > MAX_ZIP_TARGET {
+        return None;
+    }
+    let mut header = [0u8; 30];
+    file.seek(SeekFrom::Start(local)).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if !header.starts_with(&LOCAL) {
+        return None;
+    }
+    let skip = u64::from(u16_at(&header, 26)?) + u64::from(u16_at(&header, 28)?);
+    let mut body = Vec::new();
+    file.seek(SeekFrom::Start(local.checked_add(30 + skip)?))
+        .ok()?;
+    file.by_ref()
+        .take(u64::from(stored))
+        .read_to_end(&mut body)
+        .ok()?;
+    let target = match u16_at(entry, 10)? {
+        0 => body,
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&body, MAX_ZIP_TARGET).ok()?,
+        _ => return None,
+    };
+    Some(String::from_utf8_lossy(&target).into_owned())
+}
+
+/// The little-endian numbers of a zip's records.
+fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    let b = data.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    let b = data.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// One word of a tar's arguments, or one letter of a cluster (`-xzf`, the old `xzf`), with its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TarArg<'a> {
+    Short(char, Option<&'a str>),
+    /// Without its dashes, as spelled: tar takes the start of a name for it.
+    Long(&'a str, Option<&'a str>),
+    Operand(&'a str),
+}
+
+impl TarArg<'_> {
+    /// Whether it is the long option `name`, or a start of it that is no option itself.
+    pub(crate) fn is_long(&self, name: &str) -> bool {
+        matches!(self, TarArg::Long(spelled, _) if *spelled == name
+            || (spelled.len() >= 3 && name.starts_with(spelled) && !TAR_VALUED.contains(spelled)))
+    }
+}
+
+/// A tar's long options whose value is the next word when `=` gives none.
+const TAR_VALUED: &[&str] = &[
+    "cd",
+    "directory",
+    "exclude",
+    "exclude-from",
+    "file",
+    "files-from",
+    "format",
+    "group",
+    "mtime",
+    "owner",
+    "strip-components",
+    "transform",
+    "use-compress-program",
+    "xform",
+];
+
+/// The arguments `words` of a tar, or of a pax, whose letters mean the same here: the value of an option
+/// beside its letter (`-Cd`, `-s,^a,b,`), or in the next word, in the order of the letters.
+pub(crate) fn tar_args<'a>(words: &[&'a str]) -> Vec<TarArg<'a>> {
+    /// What `-H` names as a format for GNU tar; bsdtar's `-H` has no value.
+    const FORMATS: &[&str] = &["gnu", "oldgnu", "pax", "posix", "ustar", "v7"];
+    let mut out = Vec::new();
+    let mut rest = words.iter().copied().enumerate().peekable();
+    let mut operands_only = false;
+    while let Some((at, word)) = rest.next() {
+        if operands_only || word == "-" {
+            out.push(TarArg::Operand(word));
+            continue;
+        }
+        if word == "--" {
+            operands_only = true;
+            continue;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let valued = || {
+                TAR_VALUED
+                    .iter()
+                    .any(|v| *v == name || (name.len() >= 3 && v.starts_with(name)))
+            };
+            let value = match attached {
+                None if valued() => rest.next().map(|(_, value)| value),
+                attached => attached,
+            };
+            out.push(TarArg::Long(name, value));
+            continue;
+        }
+        let dashed = word.starts_with('-');
+        if !dashed && at > 0 {
+            out.push(TarArg::Operand(word));
+            continue;
+        }
+        let letters = word.trim_start_matches('-');
+        for (i, letter) in letters.char_indices() {
+            let attached = letters
+                .get(i + letter.len_utf8()..)
+                .filter(|rest| dashed && !rest.is_empty());
+            let next = attached.or(rest.peek().map(|(_, word)| *word));
+            let valued = match letter {
+                'C' | 'I' | 'N' | 'T' | 'V' | 'X' | 'b' | 'f' | 'g' => true,
+                'H' => next.is_some_and(|value| FORMATS.contains(&value)),
+                's' => next.is_some_and(is_rename),
+                _ => false,
+            };
+            if !valued {
+                out.push(TarArg::Short(letter, None));
+                continue;
+            }
+            if attached.is_none() {
+                rest.next();
+            }
+            out.push(TarArg::Short(letter, next));
+            if attached.is_some() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` is a rename as bsdtar's and pax's `-s` take it (`,old,new,flags`); GNU tar's `-s` has
+/// no value.
+pub(crate) fn is_rename(text: &str) -> bool {
+    let Some(delimiter) = text.chars().next().filter(|c| !c.is_alphanumeric()) else {
+        return false;
+    };
+    let body = &text[delimiter.len_utf8()..];
+    let flags = until_delimiter(body, delimiter)
+        .and_then(|(_, rest)| until_delimiter(rest, delimiter))
+        .map(|(_, flags)| flags);
+    delimiter != '-' && flags.is_some_and(|flags| flags.chars().all(|c| "bghHprRsS".contains(c)))
+}
+
+/// How an unpacker places what it unpacks: renames, leading folders it drops, whether it drops all
+/// folders (`unzip -j`), and a folder it puts all in.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Unpack {
     renames: Vec<Rename>,
@@ -311,54 +600,60 @@ pub(crate) struct Unpack {
     first_only: bool,
     strip: usize,
     junk_paths: bool,
+    /// GNU tar's `--one-top-level`: what is not below this folder already goes into it.
+    top: Option<String>,
 }
 
 impl Unpack {
-    /// A tar's unpacking options in `words` (its arguments): bsdtar's `-s`, GNU tar's
-    /// `--transform`/`--xform` and `--strip-components`. `None` when a rename is one the hook does
-    /// not read ([`Rename::parse`]).
+    /// A tar's options in `words` (its arguments), for what it unpacks or packs: bsdtar's `-s`, GNU
+    /// tar's `--transform`/`--xform`, `--strip-components` and `--one-top-level`. `None` when a rename
+    /// is one the hook does not read ([`Rename::parse`]).
     pub(crate) fn of_tar(words: &[&str]) -> Option<Unpack> {
         let mut unpack = Unpack::default();
-        let mut rest = words.iter();
-        while let Some(word) = rest.next() {
-            if *word == "--" {
-                break;
-            }
-            if *word == "-s" {
-                unpack.renames.push(Rename::parse(rest.next()?, false)?);
-                unpack.first_only = true;
-                continue;
-            }
-            let Some(long) = word.strip_prefix("--") else {
-                continue;
-            };
-            let (name, attached) = match long.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (long, None),
-            };
-            let mut value = || attached.or_else(|| rest.next().copied());
-            if name.len() >= 3 && ("transform".starts_with(name) || "xform".starts_with(name)) {
-                let mut expression = value()?;
-                while !expression.is_empty() {
-                    let (rename, after) = Rename::parse_gnu(expression)?;
-                    unpack.renames.push(rename);
-                    expression = after;
+        let args = tar_args(words);
+        for arg in &args {
+            match *arg {
+                TarArg::Short('s', Some(rename)) => {
+                    unpack.renames.push(Rename::parse(rename, false)?);
+                    unpack.first_only = true;
                 }
-            } else if name.len() >= 5 && "strip-components".starts_with(name) {
-                unpack.strip = value()?.parse().ok()?;
+                TarArg::Long(name, value)
+                    if name.len() >= 3
+                        && ["transform", "xform"].iter().any(|n| n.starts_with(name)) =>
+                {
+                    let mut expression = value?;
+                    while !expression.is_empty() {
+                        let (rename, after) = Rename::parse_gnu(expression)?;
+                        unpack.renames.push(rename);
+                        expression = after;
+                    }
+                }
+                TarArg::Long(name, value)
+                    if name.len() >= 5 && "strip-components".starts_with(name) =>
+                {
+                    unpack.strip = value?.parse().ok()?;
+                }
+                TarArg::Long(name, value)
+                    if name.len() >= 5 && "one-top-level".starts_with(name) =>
+                {
+                    let archive = args.iter().find_map(|arg| match *arg {
+                        TarArg::Short('f', archive) => archive,
+                        arg @ TarArg::Long(_, archive) if arg.is_long("file") => archive,
+                        _ => None,
+                    });
+                    let top = value.or(archive.map(archive_stem))?;
+                    unpack.top = Some(entry_name(top));
+                }
+                _ => {}
             }
         }
         Some(unpack)
     }
 
-    /// unzip's placing options in `words`: `-j` drops all folders.
-    pub(crate) fn of_unzip(words: &[&str]) -> Unpack {
-        let junk_paths = words.iter().take_while(|w| **w != "-x").any(|w| {
-            w.strip_prefix('-')
-                .is_some_and(|flags| !flags.starts_with('-') && flags.contains('j'))
-        });
+    /// unzip's placing options: `-j` drops all folders.
+    pub(crate) fn of_unzip(line: &Unzip) -> Unpack {
         Unpack {
-            junk_paths,
+            junk_paths: line.junk_paths,
             ..Unpack::default()
         }
     }
@@ -376,6 +671,10 @@ impl Unpack {
         let kept = match self.junk_paths {
             true => parts.last()?.to_string(),
             false => parts[self.strip..].join("/"),
+        };
+        let kept = match &self.top {
+            Some(top) if !Path::new(&kept).starts_with(top) => format!("{top}/{kept}"),
+            _ => kept,
         };
         Some((kept, target))
     }
@@ -399,6 +698,19 @@ impl Unpack {
         }
         text
     }
+}
+
+/// The name GNU tar's `--one-top-level` makes of the archive `archive`: its own, without the endings of
+/// an archive.
+fn archive_stem(archive: &str) -> &str {
+    let name = archive.rsplit('/').next().unwrap_or(archive);
+    let ending = [
+        ".gz", ".tgz", ".taz", ".Z", ".taZ", ".bz2", ".tbz", ".tbz2", ".tz2", ".lz", ".lzma",
+        ".tlz", ".lzo", ".xz", ".txz", ".zst", ".tzst",
+    ];
+    let bare = ending.iter().find_map(|end| name.strip_suffix(end));
+    let bare = bare.unwrap_or(name);
+    bare.strip_suffix(".tar").unwrap_or(bare)
 }
 
 /// One rename an unpacker applies ([`Unpack`]).
@@ -439,9 +751,11 @@ impl Rename {
         let (new, rest) = until_delimiter(rest, delimiter)?;
         let flags_end = rest.find(';').filter(|_| gnu).unwrap_or(rest.len());
         let (flags, rest) = rest.split_at(flags_end);
+        // GNU's `x` flag makes the old part an extended expression.
+        let extended = gnu && flags.contains('x');
         let mut rename = Rename {
-            old: Bre::parse(&old)?,
-            new: replacement(&new, if gnu { '&' } else { '~' })?,
+            old: Bre::parse(&old, extended)?,
+            new: replacement(&new, gnu)?,
             global: false,
             names: true,
             targets: true,
@@ -525,8 +839,10 @@ fn until_delimiter(body: &str, delimiter: char) -> Option<(String, &str)> {
     None
 }
 
-/// The pieces of a replacement where `matched` stands for the match; `None` with a back reference.
-fn replacement(new: &str, matched: char) -> Option<Vec<Piece>> {
+/// The pieces of a replacement, in which `&` (`gnu`) or bsdtar's `~` stands for the match; `None` with a
+/// back reference, and with GNU's `\U`, `\L`, `\u`, `\l` and `\E`, which change the case of what follows.
+fn replacement(new: &str, gnu: bool) -> Option<Vec<Piece>> {
+    let matched = if gnu { '&' } else { '~' };
     let mut out: Vec<Piece> = Vec::new();
     let mut text = String::new();
     let mut chars = new.chars();
@@ -534,6 +850,7 @@ fn replacement(new: &str, matched: char) -> Option<Vec<Piece>> {
         match c {
             '\\' => match chars.next()? {
                 d if d.is_ascii_digit() => return None,
+                c if gnu && "ULulE".contains(c) => return None,
                 next => text.push(next),
             },
             c if c == matched => {
@@ -581,8 +898,9 @@ impl Atom {
 }
 
 impl Bre {
-    /// `None` for a group, an interval, a back reference, an alternation or a character class.
-    fn parse(pattern: &str) -> Option<Bre> {
+    /// `None` for a group, an interval, a back reference, an alternation or a character class, which an
+    /// `extended` expression spells without a `\`.
+    fn parse(pattern: &str, extended: bool) -> Option<Bre> {
         let mut chars: Vec<char> = pattern.chars().collect();
         let start = chars.first() == Some(&'^');
         if start {
@@ -601,11 +919,12 @@ impl Bre {
                 '\\' => {
                     let next = *chars.get(at)?;
                     at += 1;
-                    if "(){}|+?123456789".contains(next) {
+                    if "123456789".contains(next) || (!extended && "(){}|+?".contains(next)) {
                         return None;
                     }
                     Atom::Char(next)
                 }
+                c if extended && "(){}|+?".contains(c) => return None,
                 '.' => Atom::Any,
                 '*' if !items.is_empty() => {
                     let last = items.last_mut()?;
@@ -694,8 +1013,8 @@ fn bracket(chars: &[char], at: usize) -> Option<(Atom, usize)> {
 /// Programs that pass what they read on to their output, so a pipe through them carries an archive
 /// unchanged or only (de)compressed, when they are given no file of their own.
 const FILTERS: &[&str] = &[
-    "cat", "pv", "gzip", "gunzip", "zcat", "pigz", "unpigz", "bzip2", "bunzip2", "bzcat", "xz",
-    "unxz", "xzcat", "lzma", "unlzma", "zstd", "unzstd", "zstdcat", "lz4", "unlz4", "lz4cat",
+    "cat", "pv", "gzip", "gunzip", "zcat", "gzcat", "pigz", "unpigz", "bzip2", "bunzip2", "bzcat",
+    "xz", "unxz", "xzcat", "lzma", "unlzma", "zstd", "unzstd", "zstdcat", "lz4", "unlz4", "lz4cat",
     "tee", "dd", "buffer", "mbuffer",
 ];
 
@@ -721,9 +1040,9 @@ fn names_files(cmd: &SimpleCommand) -> bool {
 }
 
 /// The files the command `cmd` of a line writes to its output when a pipe takes it: the operands of
-/// `cat`, `pv` or a decompressor that writes to its output (`gunzip -c`, `gzip -dc`, `zcat`).
-/// Empty for any other command.
-pub(crate) fn emitted_files(cmd: &SimpleCommand) -> Vec<&shell::Word> {
+/// `cat`, `pv` or a decompressor that writes to its output (`gunzip -c`, `gzip -dc`, `zcat`), and
+/// `dd`'s `if=`. Empty for any other command.
+pub(crate) fn emitted_files(cmd: &SimpleCommand) -> Vec<shell::Word> {
     let program = cmd.program();
     let args = cmd.words.get(1..).unwrap_or_default();
     let flags: String = args
@@ -732,7 +1051,7 @@ pub(crate) fn emitted_files(cmd: &SimpleCommand) -> Vec<&shell::Word> {
         .collect();
     let long = |name: &str| args.iter().any(|w| w.text == name);
     let to_output = match program.as_str() {
-        "cat" | "pv" | "zcat" | "bzcat" | "xzcat" | "zstdcat" | "lz4cat" => true,
+        "cat" | "pv" | "zcat" | "gzcat" | "bzcat" | "xzcat" | "zstdcat" | "lz4cat" => true,
         "gunzip" | "unxz" | "bunzip2" | "unzstd" | "unlz4" | "unpigz" => {
             flags.contains('c') || long("--stdout") || long("--to-stdout")
         }
@@ -740,15 +1059,29 @@ pub(crate) fn emitted_files(cmd: &SimpleCommand) -> Vec<&shell::Word> {
             (flags.contains('c') || long("--stdout") || long("--to-stdout"))
                 && (flags.contains('d') || long("--decompress"))
         }
+        "dd" if !args.iter().any(|w| w.text.starts_with("of=")) => {
+            let from = args.iter().filter_map(|w| {
+                let text = w.text.strip_prefix("if=")?.to_string();
+                Some(shell::Word { text, ..w.clone() })
+            });
+            return from.collect();
+        }
         _ => false,
     };
     match to_output {
         true => args
             .iter()
             .filter(|w| w.text != "-" && !w.text.starts_with('-'))
+            .cloned()
             .collect(),
         false => Vec::new(),
     }
+}
+
+/// Whether `cmd` hands the file a redirect gives it on to its output ([`FILTERS`]):
+/// `gunzip < a.tgz | tar -xf -`.
+pub(crate) fn passes_input(cmd: &SimpleCommand) -> bool {
+    FILTERS.contains(&cmd.program().as_str()) && !names_files(cmd)
 }
 
 /// For each command of `parsed`, the command whose output reaches its input through a pipe, through
@@ -757,72 +1090,33 @@ pub(crate) fn emitted_files(cmd: &SimpleCommand) -> Vec<&shell::Word> {
 /// reads its input; one before it that reads none ([`READ_NO_INPUT`]) passes it on. The parse does
 /// not tell `x | { cd d && tar -xf -; }` from `x | cd d && tar -xf -`, so both count as feeding the
 /// tar, which in the second reads the session's input, not the pipe.
+///
+/// A pipe out of a subshell or group takes what each command in it writes, the last one counting
+/// (`(cd s && tar -cf - x) | tar -xf -`, [`group_readers`]).
 pub(crate) fn pipe_feeds(parsed: &Parsed) -> Vec<Option<usize>> {
     let count = parsed.commands.len();
     let mut direct: Vec<Option<usize>> = vec![None; count];
-    let pipes_in = |at: usize| parsed.streams_of(at).is_some_and(|s| s.pipes_in);
-    let reads_file = |at: usize| {
-        parsed
-            .streams_of(at)
-            .is_some_and(|s| s.read().next().is_some())
-    };
-    let reads_no_input = |at: usize| {
-        parsed.commands.get(at).is_some_and(|cmd| {
-            READ_NO_INPUT.contains(&cmd.program().as_str())
-                && parsed.streams_of(at).is_none_or(|s| !s.pipes_out)
-        })
-    };
     for (step_at, step) in parsed.steps.iter().enumerate() {
         let Step::Run(from) = step else {
             continue;
         };
-        if !parsed.streams_of(*from).is_some_and(|s| s.pipes_out) {
+        let Some(streams) = parsed.streams_of(*from) else {
             continue;
-        }
-        let mut rest = parsed.steps[step_at + 1..]
-            .iter()
-            .filter(|s| !matches!(s, Step::Assign(_) | Step::Prefix(_)));
-        let subshell = matches!(rest.clone().next(), Some(Step::Enter { process: false }));
-        if subshell {
-            rest.next();
-        }
-        let mut depth = 0usize;
-        let mut first = true;
-        for next in rest {
-            match next {
-                Step::Enter { .. } => depth += 1,
-                Step::Leave if depth == 0 => break,
-                Step::Leave => depth -= 1,
-                Step::Run(at) if depth == 0 => {
-                    // Outside a subshell the pipe reaches the next command only.
-                    if first && !subshell && !pipes_in(*at) {
-                        break;
-                    }
-                    if !first && pipes_in(*at) {
-                        break;
-                    }
-                    first = false;
-                    if reads_file(*at) {
-                        break;
-                    }
-                    if reads_no_input(*at) {
-                        continue;
-                    }
-                    direct[*at] = Some(*from);
-                    break;
-                }
-                _ => {}
-            }
+        };
+        let after = step_at + 1;
+        let reader = match streams.pipes_out {
+            true => first_reader(parsed, after),
+            false if streams.written().next().is_some() || quiet(parsed, *from) => None,
+            false => group_readers(parsed, after)
+                .into_iter()
+                .find_map(|start| first_reader(parsed, start)),
+        };
+        if let Some(reader) = reader {
+            direct[reader] = Some(*from);
         }
     }
     // Through filters, to where the bytes started.
-    let filter = |at: usize| {
-        parsed.commands.get(at).is_some_and(|cmd| {
-            FILTERS.contains(&cmd.program().as_str())
-                && !names_files(cmd)
-                && parsed.streams_of(at).is_some_and(|s| s.pipes_out)
-        })
-    };
+    let filter = |at: usize| parsed.commands.get(at).is_some_and(passes_input);
     (0..count)
         .map(|at| {
             let mut source = direct[at]?;
@@ -837,31 +1131,219 @@ pub(crate) fn pipe_feeds(parsed: &Parsed) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// Whether unzip, with the arguments `words`, writes what it unpacks to files: not when it lists,
-/// tests or prints (`-l`, `-t`, `-v`, `-Z`, `-z`, `-p`, `-c`). An attached `-d` value is no flag.
-pub(crate) fn unzip_extracts(words: &[&str]) -> bool {
-    !words.iter().take_while(|w| **w != "-x").any(|w| {
-        w.strip_prefix('-').is_some_and(|flags| {
-            !flags.starts_with(['-', 'd']) && flags.contains(['l', 't', 'v', 'Z', 'z', 'p', 'c'])
-        })
-    })
+/// Whether the command at `at` of `parsed` reads nothing from its input ([`READ_NO_INPUT`]).
+fn quiet(parsed: &Parsed, at: usize) -> bool {
+    let program = parsed.commands.get(at).map(SimpleCommand::program);
+    program.is_some_and(|program| READ_NO_INPUT.contains(&program.as_str()))
 }
 
-/// The archive word of unzip's arguments `args`: the first operand, past the values of `-d`, `-P`,
-/// `-O` and `-I`; none after `-x`.
-pub(crate) fn unzip_archive(args: &[shell::Word]) -> Option<&shell::Word> {
-    let mut rest = args.iter();
-    while let Some(word) = rest.next() {
-        match word.text.as_str() {
-            "-d" | "-P" | "-O" | "-I" => {
-                rest.next();
+/// The first command from the step `start` on, where a pipe's reader starts, that reads the pipe.
+fn first_reader(parsed: &Parsed, start: usize) -> Option<usize> {
+    let pipes_in = |at: usize| parsed.streams_of(at).is_some_and(|s| s.pipes_in);
+    let mut rest = parsed
+        .steps
+        .get(start..)?
+        .iter()
+        .filter(|s| !matches!(s, Step::Assign(_) | Step::Prefix(_)))
+        .peekable();
+    let subshell = matches!(rest.peek(), Some(Step::Enter { process: false }));
+    if subshell {
+        rest.next();
+    }
+    let mut depth = 0usize;
+    let mut first = true;
+    for next in rest {
+        match next {
+            Step::Enter { .. } => depth += 1,
+            Step::Leave if depth == 0 => return None,
+            Step::Leave => depth -= 1,
+            Step::Run(at) if depth == 0 => {
+                // Outside a subshell the pipe reaches the next command only.
+                if first && !subshell && !pipes_in(*at) {
+                    return None;
+                }
+                if !first && pipes_in(*at) {
+                    return None;
+                }
+                first = false;
+                let streams = parsed.streams_of(*at);
+                if streams.is_some_and(|s| s.read().next().is_some()) {
+                    return None;
+                }
+                if quiet(parsed, *at) && streams.is_none_or(|s| !s.pipes_out) {
+                    continue;
+                }
+                return Some(*at);
             }
-            "-x" => return None,
-            text if text.starts_with('-') => {}
-            _ => return Some(word),
+            _ => {}
         }
     }
     None
+}
+
+/// The steps where the reader of a pipe may start that takes the output of a subshell or group, for a
+/// command in it whose next step is `after` and that no pipe of its own takes the output of. In
+/// `{ a; b; } | c` the parse gives `c` a pipe in and none before it a pipe out; of `(a) | (b)` and
+/// `{ a; } | (b)` it tells no pipe, so each subshell after `a` may be its reader, as in `(a); (b)` too,
+/// where `a` writes to the terminal.
+fn group_readers(parsed: &Parsed, after: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut left = false;
+    for (at, step) in parsed.steps.iter().enumerate().skip(after) {
+        match step {
+            Step::Enter { process } => {
+                if depth == 0 && !process {
+                    out.push(at);
+                }
+                depth += 1;
+            }
+            Step::Leave if depth == 0 => left = true,
+            Step::Leave => depth -= 1,
+            Step::Run(next) if depth == 0 => {
+                let streams = parsed.streams_of(*next);
+                if streams.is_some_and(|s| s.pipes_in) {
+                    out.push(at);
+                    break;
+                }
+                // Past the subshell a command that no pipe feeds ends the pipeline; in the group, one
+                // whose output its own pipe takes feeds the next.
+                if left || streams.is_some_and(|s| s.pipes_out) {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What an `unzip` is given ([`unzip_line`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Unzip {
+    /// The archive, or a pattern unzip expands itself.
+    pub(crate) archive: Option<shell::Word>,
+    /// Where `-d` has it unpack.
+    pub(crate) into: Option<shell::Word>,
+    /// It writes what it unpacks to files: not when it lists, tests or prints (`-l`, `-t`, `-v`, `-Z`,
+    /// `-z`, `-p`, `-c`).
+    pub(crate) extracts: bool,
+    junk_paths: bool,
+}
+
+/// The arguments `args` of an unzip: clusters of letters, in which `d`, `P`, `O` and `I` take the rest of
+/// the word or the next one as their value (`-oqd d`, `-oqdd`, `-Ptest`); then the archive, the members
+/// it takes, those it leaves out after `-x`, and `-d` once more.
+pub(crate) fn unzip_line(args: &[shell::Word]) -> Unzip {
+    let mut line = Unzip {
+        extracts: true,
+        ..Unzip::default()
+    };
+    let mut rest = args.iter();
+    while let Some(word) = rest.next() {
+        let Some(letters) = word.text.strip_prefix('-').filter(|l| !l.is_empty()) else {
+            // What follows the archive is members and `-x`'s, up to a `-d`.
+            line.archive.get_or_insert_with(|| word.clone());
+            continue;
+        };
+        if line.archive.is_some() && !letters.starts_with('d') {
+            continue;
+        }
+        for (at, letter) in letters.char_indices() {
+            match letter {
+                'd' | 'P' | 'O' | 'I' => {
+                    let value = letters.get(at + 1..).filter(|rest| !rest.is_empty());
+                    let value = match value {
+                        Some(text) => Some(shell::Word {
+                            text: text.to_string(),
+                            ..word.clone()
+                        }),
+                        None => rest.next().cloned(),
+                    };
+                    if letter == 'd' {
+                        line.into = value;
+                    }
+                    break;
+                }
+                'l' | 't' | 'v' | 'Z' | 'z' | 'p' | 'c' => line.extracts = false,
+                'j' => line.junk_paths = true,
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+/// The archive and the folder of `python3 -m tarfile -e a.tar [d]`, whose arguments are `args`.
+pub(crate) fn tarfile_line(args: &[shell::Word]) -> Option<(shell::Word, shell::Word)> {
+    let module = args.windows(2).position(|pair| {
+        let [option, name] = pair else { return false };
+        option.text == "-m" && name.text == "tarfile"
+    })?;
+    let mut rest = args[module + 2..].iter();
+    rest.find(|w| matches!(w.text.as_str(), "-e" | "--extract"))?;
+    let mut operands = rest.filter(|w| !w.text.starts_with('-'));
+    let archive = operands.next()?.clone();
+    let into = operands.next().cloned();
+    Some((archive, into.unwrap_or_else(|| shell::Word::spelled("."))))
+}
+
+/// What a `cpio` with the arguments `args` does with an archive, when it unpacks or passes files on:
+/// the archive `-I` or `-F` names, for one that reads none from its input; and where it unpacks.
+/// `None` when it packs or lists. What it packs or passes on is named on its input, which the hook does
+/// not see.
+pub(crate) fn cpio_line(args: &[shell::Word]) -> Option<(Option<shell::Word>, shell::Word)> {
+    let (mut unpacks, mut passes, mut lists) = (false, false, false);
+    let (mut archive, mut into, mut operand) = (None, None, None);
+    let mut rest = args.iter();
+    while let Some(word) = rest.next() {
+        if let Some(long) = word.text.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(shell::Word::spelled(value))),
+                None => (long, None),
+            };
+            match name {
+                "extract" => unpacks = true,
+                "pass-through" => passes = true,
+                "list" => lists = true,
+                "file" => archive = attached.or_else(|| rest.next().cloned()),
+                "directory" => into = attached.or_else(|| rest.next().cloned()),
+                _ => {}
+            }
+            continue;
+        }
+        let Some(letters) = word.text.strip_prefix('-') else {
+            operand.get_or_insert_with(|| word.clone());
+            continue;
+        };
+        for (at, letter) in letters.char_indices() {
+            match letter {
+                'i' => unpacks = true,
+                'p' => passes = true,
+                't' => lists = true,
+                'C' | 'D' | 'E' | 'F' | 'H' | 'I' | 'M' | 'O' | 'R' => {
+                    let value = letters.get(at + 1..).filter(|rest| !rest.is_empty());
+                    let value = match value {
+                        Some(value) => Some(shell::Word::spelled(value)),
+                        None => rest.next().cloned(),
+                    };
+                    match letter {
+                        'F' | 'I' => archive = value,
+                        'D' => into = value,
+                        _ => {}
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let here = || shell::Word::spelled(".");
+    match (lists, passes, unpacks) {
+        (true, _, _) | (_, false, false) => None,
+        (_, true, _) => Some((None, operand?)),
+        (_, _, true) => Some((archive, into.unwrap_or_else(here))),
+    }
 }
 
 /// The archives a `ditto` with the arguments `args` unpacks as zips, and where to:
@@ -919,8 +1401,8 @@ mod tests {
         header
     }
 
-    /// A zip made on Unix of `entries` (name, content, a link, deflated).
-    fn zip(entries: &[(&str, &str, bool, bool)]) -> Vec<u8> {
+    /// A zip made on the system `host` of `entries` (name, content, a link, deflated).
+    fn zip(host: usize, entries: &[(&str, &str, bool, bool)]) -> Vec<u8> {
         let le16 = |v: usize| (v as u16).to_le_bytes();
         let le32 = |v: usize| (v as u32).to_le_bytes();
         let (mut out, mut central) = (Vec::new(), Vec::new());
@@ -944,7 +1426,7 @@ mod tests {
             out.extend(name.as_bytes());
             out.extend(&data);
             central.extend(0x0201_4b50u32.to_le_bytes());
-            central.extend(le16((3 << 8) | 30));
+            central.extend(le16((host << 8) | 30));
             central.extend(le16(20));
             central.extend(le16(0));
             central.extend(le16(method));
@@ -969,70 +1451,220 @@ mod tests {
         out
     }
 
-    /// A tar's link entries are read from its headers, plain or gzip; one past the entries cap, or
-    /// malformed, is not known; another compression (issue #100), or an archive that is not there,
-    /// holds none the hook knows of.
+    /// The link entries that `by` restores of an archive of the bytes `data`, and whether those are all.
+    fn read(name: &str, data: &[u8], by: Unpacker) -> (Vec<LinkEntry>, bool) {
+        let file = format!("sas-unpack-{name}-{}", std::process::id());
+        let file = std::env::temp_dir().join(file);
+        std::fs::write(&file, data).unwrap();
+        let read = link_entries(&file, by, &mut Budget::default());
+        std::fs::remove_file(&file).unwrap();
+        match read {
+            Entries::Links { links, all } => (links, all),
+            Entries::Absent => panic!("{name} is there"),
+        }
+    }
+
+    fn links(entries: &[(&str, &str)]) -> Vec<LinkEntry> {
+        let owned = entries
+            .iter()
+            .map(|(name, to)| (name.to_string(), to.to_string()));
+        owned.collect()
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        out.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
+        out.extend([0u8; 8]);
+        out
+    }
+
+    /// A tar's link entries are read from its headers, plain or gzip, whatever its files hold; those
+    /// before a cap or a malformed header count, and the reader says that they are not all. Another
+    /// compression (issue #100) holds none the hook knows of.
     #[test]
     fn a_tars_link_entries_are_read_from_its_headers() {
         let mut tar = tar_header("./k", b'2', "/h/.ssh/id_ed25519", 0);
         tar.extend(tar_header("a.txt", b'0', "", 3));
         tar.extend(b"abc".iter().copied().chain([0u8; 509]));
+        let first = tar.len();
         tar.extend(tar_header("rel", b'2', "../x", 0));
+        let ends = tar.len();
         tar.extend([0u8; 1024]);
-        let links = vec![
-            ("k".to_string(), "/h/.ssh/id_ed25519".to_string()),
-            ("rel".to_string(), "../x".to_string()),
-        ];
-        assert_eq!(tar_links_in(&tar), Some(links.clone()));
+        let known = links(&[("k", "/h/.ssh/id_ed25519"), ("rel", "../x")]);
+        let one = links(&[("k", "/h/.ssh/id_ed25519")]);
         let mut broken = tar.clone();
-        broken[5] = b'z';
-        assert_eq!(tar_links_in(&broken), None);
-        let many: Vec<u8> = (0..=MAX_ENTRIES)
-            .flat_map(|i| tar_header(&format!("f{i}"), b'0', "", 0))
+        broken[first] = b'z';
+        let many: Vec<u8> = tar_header("k", b'2', "/h/.ssh/id_ed25519", 0)
+            .into_iter()
+            .chain((0..MAX_ARCHIVE_BYTES / 512).flat_map(|_| tar_header("f", b'0', "", 0)))
             .collect();
-        assert_eq!(tar_links_in(&many), None);
-        let dir = std::env::temp_dir().join(format!("sas-unpack-links-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut gzip = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
-        gzip.extend(miniz_oxide::deflate::compress_to_vec(&tar, 6));
-        gzip.extend([0u8; 8]);
+        // A file larger than what is read of a compressed archive, before a link.
+        let mut large = tar_header("data.bin", b'0', "", MAX_ARCHIVE_BYTES + 512);
+        large.extend(vec![b'7'; MAX_ARCHIVE_BYTES + 512]);
+        large.extend(tar_header("k", b'2', "/h/.ssh/id_ed25519", 0));
+        let zipped = gzip(&large);
+        large.extend([0u8; 1024]);
         for (name, data, want) in [
-            ("links.tar", tar.clone(), Some(links.clone())),
-            ("links.tgz", gzip, Some(links)),
-            ("links.txz", b"\xfd7zXZ\0rest".to_vec(), Some(Vec::new())),
-            ("other.bin", b"not a tar at all".to_vec(), None),
+            ("links.tar", tar.clone(), (known.clone(), true)),
+            ("unended.tar", tar[..ends].to_vec(), (known.clone(), true)),
+            ("empty.tar", Vec::new(), (Vec::new(), true)),
+            ("large.tar", large, (one.clone(), true)),
+            ("links.tgz", gzip(&tar), (known, true)),
+            ("broken.tar", broken.clone(), (one.clone(), false)),
+            ("broken.tgz", gzip(&broken), (one.clone(), false)),
+            ("many.tar", many, (one, false)),
+            ("large.tgz", zipped, (Vec::new(), false)),
+            ("links.txz", b"\xfd7zXZ\0rest".to_vec(), (Vec::new(), true)),
+            (
+                "other.bin",
+                b"not a tar at all".to_vec(),
+                (Vec::new(), false),
+            ),
         ] {
-            std::fs::write(dir.join(name), data).unwrap();
-            let want = want.map_or(Entries::Unread, Entries::Links);
-            assert_eq!(link_entries(&dir.join(name)), want, "{name}");
+            assert_eq!(read(name, &data, Unpacker::Tar), want, "{name}");
         }
-        assert_eq!(link_entries(&dir.join("missing.tar")), Entries::Absent);
+        let missing = std::env::temp_dir().join("sas-unpack-missing.tar");
+        let mut budget = Budget::default();
+        assert_eq!(
+            link_entries(&missing, Unpacker::Tar, &mut budget),
+            Entries::Absent
+        );
+    }
+
+    /// Past what one line may read of its archives, one is read in no part; one it has read before
+    /// costs nothing.
+    #[test]
+    fn a_line_has_one_budget_for_its_archives() {
+        let dir = std::env::temp_dir().join(format!("sas-unpack-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tar = tar_header("k", b'2', "../x", 0);
+        tar.extend([0u8; 1024]);
+        for name in ["a.tar", "b.tar"] {
+            std::fs::write(dir.join(name), &tar).unwrap();
+        }
+        let read =
+            |name: &str, budget: &mut Budget| link_entries(&dir.join(name), Unpacker::Tar, budget);
+        let all = Entries::Links {
+            links: links(&[("k", "../x")]),
+            all: true,
+        };
+        let mut budget = Budget::default();
+        assert_eq!(read("a.tar", &mut budget), all);
+        assert!(budget.bytes > 0);
+        budget.bytes = MAX_LINE_BYTES;
+        assert_eq!(read("a.tar", &mut budget), all);
+        let part = Entries::Links {
+            links: Vec::new(),
+            all: false,
+        };
+        assert_eq!(read("b.tar", &mut budget), part);
+        assert_eq!(read("b.tar", &mut Budget::default()), all);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A zip is read from its end record and central directory, whatever stands before its first
+    /// entry, and gives the links that the unpacker takes from the system it was made on.
     #[test]
     fn a_zips_link_entries_are_read_from_its_central_directory() {
-        let data = zip(&[
+        let entries = [
             ("k", "/h/.ssh", true, false),
             ("d/kd", "/h/.aws", true, true),
             ("a.txt", "a\n", false, false),
-        ]);
-        let want = vec![
-            ("k".to_string(), "/h/.ssh".to_string()),
-            ("d/kd".to_string(), "/h/.aws".to_string()),
         ];
-        assert_eq!(link_entries_in(data.clone()), Some(want));
+        let unix = zip(3, &entries);
+        let known = links(&[("k", "/h/.ssh"), ("d/kd", "/h/.aws")]);
+        let led: Vec<u8> = b"#!/bin/sh\nexit 0\n"
+            .iter()
+            .chain(&unix)
+            .copied()
+            .collect();
+        let central = |nth: usize| {
+            let mut found = unix.windows(4).enumerate();
+            let mut found = found.by_ref().filter(|(_, w)| *w == [0x50, 0x4b, 1, 2]);
+            found.nth(nth).unwrap().0
+        };
+        // The second entry of the directory malformed: the first one counts.
+        let mut broken = unix.clone();
+        broken[central(1)] = 0;
+        // The second link encrypted: its target is not known.
+        let mut encrypted = unix.clone();
+        encrypted[central(1) + 8] = 1;
+        let one = links(&[("k", "/h/.ssh")]);
+        let plain = zip(3, &[("a.txt", "a\n", false, false)]);
+        for by in [Unpacker::Unzip, Unpacker::Tar, Unpacker::Ditto] {
+            for (name, data, want) in [
+                ("unix.zip", &unix, (known.clone(), true)),
+                ("led.zip", &led, (known.clone(), true)),
+                ("broken.zip", &broken, (one.clone(), false)),
+                ("encrypted.zip", &encrypted, (one.clone(), false)),
+                ("plain.zip", &plain, (Vec::new(), true)),
+            ] {
+                assert_eq!(read(name, data, by), want, "{name} {by:?}");
+            }
+            for (host, takes) in [(0, by == Unpacker::Ditto), (5, by != Unpacker::Tar)] {
+                let want = match takes {
+                    true => known.clone(),
+                    false => Vec::new(),
+                };
+                let data = zip(host, &entries);
+                assert_eq!(read("host.zip", &data, by), (want, true), "{host} {by:?}");
+            }
+        }
         assert_eq!(
-            link_entries_in(zip(&[("a.txt", "a\n", false, false)])),
-            Some(Vec::new())
+            read("other.zip", b"no zip", Unpacker::Unzip),
+            (Vec::new(), false)
         );
-        let mut broken = data;
-        let central = broken
-            .windows(4)
-            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
-            .unwrap();
-        broken[central] = 0;
-        assert_eq!(link_entries_in(broken), None);
+    }
+
+    #[test]
+    fn an_unzips_clusters_give_its_archive_and_folder() {
+        for (line, want) in [
+            ("-oq a.zip -d d", "a.zip d"),
+            ("-oqd d a.zip", "a.zip d"),
+            ("-oqdd a.zip", "a.zip d"),
+            ("-Ptest -oq a.zip -d d", "a.zip d"),
+            ("-P test a.zip", "a.zip -"),
+            ("a.zip k -x l -d d", "a.zip d"),
+            ("-dout a.zip", "a.zip out"),
+            ("-l a.zip", "lists"),
+            ("-p a.zip k", "lists"),
+        ] {
+            let words: Vec<shell::Word> = line.split(' ').map(shell::Word::spelled).collect();
+            let read = unzip_line(&words);
+            let text = |word: Option<shell::Word>| word.map_or("-".to_string(), |w| w.text);
+            let got = match read.extracts {
+                true => format!("{} {}", text(read.archive), text(read.into)),
+                false => "lists".to_string(),
+            };
+            assert_eq!(got, want, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_tars_options_give_their_values_in_any_spelling() {
+        let args = |line: &str| {
+            let words: Vec<&str> = line.split(' ').collect();
+            let args = tar_args(&words).into_iter();
+            let shown = args.map(|arg| match arg {
+                TarArg::Short(letter, value) => format!("{letter}={}", value.unwrap_or("")),
+                TarArg::Long(name, value) => format!("{name}={}", value.unwrap_or("")),
+                TarArg::Operand(word) => word.to_string(),
+            });
+            shown.collect::<Vec<_>>().join(" ")
+        };
+        for (line, want) in [
+            ("-xzf a.tgz -C d k", "x= z= f=a.tgz C=d k"),
+            ("xfC a.tar d k", "x= f=a.tar C=d k"),
+            ("-xvfa.tar -Cd", "x= v= f=a.tar C=d"),
+            ("-xvs ,^k,m, -f a.tar", "x= v= s=,^k,m, f=a.tar"),
+            ("-xf a.tar -s,^k,m,", "x= f=a.tar s=,^k,m,"),
+            // GNU tar's `-s` and bsdtar's `-H` have no value.
+            ("-xsf a.tar k", "x= s= f=a.tar k"),
+            ("-cHf a.tar d", "c= H= f=a.tar d"),
+            ("--file a.tar --cd=d -- -x", "file=a.tar cd=d -x"),
+        ] {
+            assert_eq!(args(line), want, "{line}");
+        }
     }
 
     #[test]
@@ -1102,14 +1734,30 @@ mod tests {
         assert_eq!(place(&strip, "k", "/h/.ssh"), None);
         let strip = tar(&["--strip-components=2"]);
         assert_eq!(place(&strip, "top/k", "t"), None);
-        let junk = Unpack::of_unzip(&["-oqj", "a.zip"]);
+        let junk = ["-oqj", "a.zip"].map(shell::Word::spelled);
+        let junk = Unpack::of_unzip(&unzip_line(&junk));
         assert_eq!(place(&junk, "d/e/k", "t").unwrap().0, "k");
+        // Attached, and in a cluster.
+        for words in [&["-xf", "a", "-s,^k,m,"][..], &["-xvs", ",^k,m,"]] {
+            assert_eq!(place(&tar(words), "k", "t").unwrap().0, "m", "{words:?}");
+        }
+        // An extended expression spells a brace's literal with a `\`, and has no other meaning here.
+        let extended = tar(&["--transform", r"s,^k\+,m,x"]);
+        assert_eq!(place(&extended, "k+", "t").unwrap().0, "m");
+        for (words, name, want) in [
+            (&["--one-top-level=n", "-xf", "a.tar"][..], "k", "n/k"),
+            (&["--one-top-level=n"], "n/k", "n/k"),
+            (&["-xf", "dl/pkg.tar.gz", "--one-top-level"], "k", "pkg/k"),
+        ] {
+            assert_eq!(place(&tar(words), name, "t").unwrap().0, want, "{words:?}");
+        }
         for words in [
             &["-s", r",\(a\),\1,"][..],
             &["-s", ",a,\\1,"],
             &["-s", ",[[:alpha:]],x,"],
             &["--transform", "s,a,b,i"],
-            &["-s", ",a,b"],
+            &["--transform", "s,^(k)$,m,x"],
+            &["--transform", r"s,k,\U&,"],
         ] {
             assert!(Unpack::of_tar(words).is_none(), "{words:?}");
         }
@@ -1138,6 +1786,20 @@ mod tests {
         );
         assert_eq!(feeds("cat a.tar | tar -xf - -C d")[1], Some(0));
         assert_eq!(feeds("gunzip -c a.tgz | tar -xf - -C d")[1], Some(0));
+        // A pack in a subshell or a group, with the unpack in one too or not.
+        for (line, writer, reader) in [
+            ("(cd s && tar -cf - x) | tar -xf - -C d", 1, 2),
+            ("(cd s && tar -cf - x) | (cd d && tar -xf -)", 1, 3),
+            ("(cd s; tar -cf - x; echo done) | (cd d; tar -xf -)", 1, 4),
+            ("{ tar -cf - x; } | tar -xf - -C d", 0, 1),
+            ("{ cd s && tar -cf - x; } | (cd d && tar -xf -)", 1, 3),
+            ("(tar -cf - x) | gzip | tar -xzf - -C d", 0, 2),
+            ("(tar -cf - x | gzip) | (cd d && tar -xzf -)", 0, 3),
+        ] {
+            assert_eq!(feeds(line)[reader], Some(writer), "{line}");
+        }
+        assert_eq!(feeds("(tar -cf - x > a.tar); (tar -xf -)")[1], None);
+        assert_eq!(feeds("(cd s && make) && tar -xf - -C d")[2], None);
         // Not fed: a command between that reads the pipe, a subshell left, another pipe's reader.
         assert_eq!(feeds(&format!("{pack} | (grep x; tar -xf -)"))[2], None);
         assert_eq!(feeds(&format!("{pack} | (cd d); tar -xf -"))[2], None);

@@ -264,6 +264,18 @@ pub fn build(
     end_reason: &str,
     now: u64,
 ) -> SessionReport {
+    build_within(dir, session_id, cwd, end_reason, now, SCAN_BUDGET)
+}
+
+/// [`build`], the audit log scanned for at most `budget` ([`scan_log`]).
+fn build_within(
+    dir: &DataDir,
+    session_id: &str,
+    cwd: &Path,
+    end_reason: &str,
+    now: u64,
+    budget: Duration,
+) -> SessionReport {
     let sid = safe_id(session_id);
     let marker: Option<StartMarker> =
         read_small(&dir.path.join(REPORTS_DIR).join(format!("{sid}.start.json")))
@@ -293,7 +305,7 @@ pub fn build(
     let mut draws: BTreeMap<(String, String), f64> = BTreeMap::new();
     let mine = format!("\"session_id\":{}", json_str(session_id));
     let window = started_at.map(|s| (s, now));
-    let scan = scan_log(&dir.path, |line| {
+    let scan = scan_log(&dir.path, budget, |line| {
         let Some(ts) = leading_ts(line) else {
             return true;
         };
@@ -567,9 +579,10 @@ struct AuditScan {
 
 /// Walk the audit log from the end, one complete line at a time (newest first): `audit.jsonl`,
 /// then the generation its last rotation kept, until `visit` returns false. The two share one
-/// byte and time cap. Keep any readable counts even if one generation fails.
-fn scan_log(dir: &Path, mut visit: impl FnMut(&[u8]) -> bool) -> AuditScan {
-    let deadline = Instant::now() + SCAN_BUDGET;
+/// byte cap, and `time` ([`SCAN_BUDGET`] in a hook). Keep any readable counts even if one
+/// generation fails.
+fn scan_log(dir: &Path, time: Duration, mut visit: impl FnMut(&[u8]) -> bool) -> AuditScan {
+    let deadline = Instant::now() + time;
     let mut budget = MAX_SCAN_BYTES;
     let mut result = AuditScan::default();
     // Both are opened before either is read, so a rotation during the walk cannot hand the
@@ -817,6 +830,9 @@ fn ago(secs: u64) -> String {
 mod tests {
     use super::*;
 
+    /// A time cap no scan here reaches, so what a test counts does not depend on the machine's load.
+    const ROOMY: Duration = Duration::from_secs(3_600);
+
     #[test]
     fn an_unreadable_audit_file_is_not_a_quiet_session() {
         let dir = crate::grants::tests::tmp_data("audit-dir");
@@ -884,7 +900,7 @@ mod tests {
         std::fs::write(&live, bytes).unwrap();
         std::fs::hard_link(&live, &previous).unwrap();
         let mut next = MAX_SCAN_BYTES / 4096;
-        let capped = scan_log(&dir.path, |line| {
+        let capped = scan_log(&dir.path, ROOMY, |line| {
             next -= 1;
             assert_eq!(&line[line.len() - 8..], format!("{next:08}").as_bytes());
             true
@@ -901,10 +917,32 @@ mod tests {
             br#"{"ts":99,"session_id":"s","decision":"deny","classification":"tamper"}"#,
         )
         .unwrap();
-        let r = build(&dir, "s", &dir.path, "", 100);
+        let r = build_within(&dir, "s", &dir.path, "", 100, ROOMY);
         assert_eq!(r.flagged(), 1);
         assert!(r.summary.contains("counts incomplete"), "{}", r.summary);
         assert!(r.summary.contains("1 denied"));
+        std::fs::remove_dir_all(dir.path).unwrap();
+    }
+
+    /// The time cap ends a scan as the byte cap does: the report is capped, and says so.
+    #[test]
+    fn a_scan_out_of_time_is_capped_and_says_so() {
+        let dir = crate::grants::tests::tmp_data("audit-time");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        std::fs::write(
+            dir.path.join(audit::AUDIT_FILE),
+            br#"{"ts":99,"session_id":"s","decision":"deny","classification":"tamper"}"#,
+        )
+        .unwrap();
+        let mut seen = 0;
+        let scan = scan_log(&dir.path, Duration::ZERO, |_| {
+            seen += 1;
+            true
+        });
+        assert_eq!((seen, scan.truncated, scan.error), (0, true, None));
+        let r = build_within(&dir, "s", &dir.path, "", 100, Duration::ZERO);
+        assert!(r.truncated && !r.incomplete);
+        assert!(r.summary.contains("audit scan capped"), "{}", r.summary);
         std::fs::remove_dir_all(dir.path).unwrap();
     }
 

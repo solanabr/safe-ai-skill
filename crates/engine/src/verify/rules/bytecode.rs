@@ -289,7 +289,9 @@ fn names_source(pyc: &Path, source: &Path) -> bool {
     fixed && crate::localfs::canonicalize(path).is_ok_and(|p| p == real)
 }
 
-/// Strings of the marshalled code that end in a path separator and `name`.
+/// Strings of the marshalled code that end in a path separator and `name`. Each is read from the
+/// farthest start that is one ([`marshalled`]) and gives text: a `z` inside a path, followed by a
+/// byte that counts the rest, looks like the start of a short string too, and would cut it.
 fn recorded_paths(bytes: &[u8], name: &[u8]) -> Vec<String> {
     let mut found = Vec::new();
     let (mut from, mut mentions) = (0, 0);
@@ -308,8 +310,10 @@ fn recorded_paths(bytes: &[u8], name: &[u8]) -> Vec<String> {
             return Vec::new();
         }
         let first = at.saturating_sub(MAX_PATH);
-        let start = (first..at).rev().find(|&s| marshalled(bytes, s, end));
-        if let Some(text) = start.and_then(|s| std::str::from_utf8(&bytes[s..end]).ok()) {
+        let text = (first..at)
+            .filter(|&s| marshalled(bytes, s, end))
+            .find_map(|s| std::str::from_utf8(&bytes[s..end]).ok());
+        if let Some(text) = text {
             found.push(text.to_string());
         }
     }

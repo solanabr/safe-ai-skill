@@ -118,18 +118,24 @@ impl Places {
         }
     }
 
-    /// `ask` with how these places are read: a program that shows only names and modes
-    /// ([`only_shows`]) reads nothing, and a start that a variable nothing in sight sets names is
-    /// nowhere.
+    /// `ask` with how these places are read: a program that shows only names and modes ([`only_shows`])
+    /// reads nothing, and a start that a variable nothing in sight sets names is nowhere. A walk of the
+    /// links a finder follows that runs out asks for the line, as an archive's does.
     fn ask<T>(&self, ask: impl FnOnce(&[Target], &Reading) -> T) -> T {
         let counts = |at: usize, path: &Path| self.counts(at, path);
+        let unfinished = std::cell::Cell::new(false);
         let reading = Reading {
             counts: &counts,
             most: MAX_LISTED,
             shows: &only_shows,
             unset_anywhere: false,
+            unfinished: Some(&unfinished),
         };
-        ask(&self.targets, &reading)
+        let answer = ask(&self.targets, &reading);
+        if unfinished.get() {
+            super::follower_unfinished("find -L");
+        }
+        answer
     }
 
     fn what(&self, reach: &finddelete::Reach) -> Option<(String, Matched)> {
@@ -220,10 +226,11 @@ pub(super) fn reads_stores(command: &str, cwd: &Path) -> Option<(String, Matched
 }
 
 /// What the finder `cmd` prints of a guarded place, for a reader of the names to open, run in each
-/// of `cwds`. Only where it starts at or above one: `None` says it prints none there, whatever its
-/// start.
+/// of `cwds`. Only where it starts at or above one, or goes through the links inside its starts:
+/// `None` says it prints none there, whatever its start.
 pub(super) fn prints_stores(cmd: &SimpleCommand, cwds: &[PathBuf]) -> Option<(String, Matched)> {
-    if !starts_above(cmd, cwds) {
+    let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    if !starts_above(cmd, cwds) && !super::lister_follows(&cmd.program(), &words) {
         return None;
     }
     let places = Places::read(true);

@@ -17,6 +17,22 @@ fn tempdir(tag: &str) -> PathBuf {
     base.canonicalize().unwrap()
 }
 
+/// `text` as Python's marshal writes a string it refers to again: an ASCII one under 256 bytes
+/// with its length in one byte, a longer one or one with other letters in four.
+fn marshal_text(text: &str) -> Vec<u8> {
+    const REF: u8 = 0x80;
+    let mut out = match (text.is_ascii(), u8::try_from(text.len())) {
+        (true, Ok(len)) => vec![b'z' | REF, len],
+        (ascii, _) => {
+            let kind = if ascii { b'a' } else { b'u' };
+            let len = u32::try_from(text.len()).unwrap();
+            [&[kind | REF][..], &len.to_le_bytes()].concat()
+        }
+    };
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
 struct World {
     data: DataDir,
     project: PathBuf,
@@ -26,7 +42,11 @@ struct World {
 impl World {
     /// A project with the pack `.claude/skills/forms`: a script and the module it imports.
     fn new(tag: &str) -> World {
-        let project = tempdir(tag);
+        World::at(tempdir(tag), tag)
+    }
+
+    /// [`World::new`] with the project in `project`, which is made.
+    fn at(project: PathBuf, tag: &str) -> World {
         let data = DataDir {
             path: tempdir(&format!("{tag}-data")),
             trusted: true,
@@ -80,21 +100,32 @@ impl World {
 
     /// The bytecode of `helpers.py`, as a Python that compiled it under `path` writes it.
     fn cache(&self, path: &str) {
+        self.cache_recording(&[path]);
+    }
+
+    /// [`World::cache`], with each of `paths` recorded as a file the code came from.
+    fn cache_recording(&self, paths: &[&str]) {
         let source = self.pack.join("scripts/helpers.py");
         let meta = fs::metadata(&source).unwrap();
         let mtime = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
-        self.cache_for(mtime.as_secs() as u32, path);
+        self.write_cache(mtime.as_secs() as u32, paths);
     }
 
     fn cache_for(&self, mtime: u32, path: &str) {
+        self.write_cache(mtime, &[path]);
+    }
+
+    fn write_cache(&self, mtime: u32, paths: &[&str]) {
         let size = fs::metadata(self.pack.join("scripts/helpers.py"))
             .unwrap()
             .len() as u32;
         let mut bytes = b"\xa7\x0d\x0d\x0a\0\0\0\0".to_vec();
         bytes.extend_from_slice(&mtime.to_le_bytes());
         bytes.extend_from_slice(&size.to_le_bytes());
-        bytes.extend_from_slice(&[0xe3, 0xfa, path.len() as u8]);
-        bytes.extend_from_slice(path.as_bytes());
+        for path in paths {
+            bytes.push(0xe3);
+            bytes.extend_from_slice(&marshal_text(path));
+        }
         let dir = self.pack.join("scripts/__pycache__");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("helpers.cpython-311.pyc"), bytes).unwrap();
@@ -141,6 +172,72 @@ fn a_pack_first_seen_with_its_caches_is_clean() {
     assert_eq!(w.skill(Tier::Relaxed), Verdict::NoOpinion);
     assert!(w.sweep(Tier::Relaxed).reported.is_empty());
     assert_eq!(w.entry().state, state::PackStatus::Clean);
+}
+
+/// The source's path as the cache records it, whatever its letters: a `z` followed by a byte that
+/// counts the rest of the path looks like the start of a string too, and a path of 256 bytes or
+/// more has its length in four bytes. Each pack is first seen with its cache, which is clean.
+#[test]
+fn a_cache_recording_its_sources_path_is_clean_whatever_the_path() {
+    let cases = [
+        // 97 bytes after `za`, as many as `a` counts.
+        ("za", "za/".to_string() + &"p".repeat(56), Some("/za/")),
+        // 195 bytes after `z` and the first byte of `é`: from there the text is no UTF-8.
+        ("zutf", "zé/".to_string() + &"p".repeat(153), Some("/zé/")),
+        ("long", "q".repeat(200), None),
+    ];
+    let mut wrong = Vec::new();
+    for (tag, below, marked) in cases {
+        let w = World::at(tempdir(tag).join(below), tag);
+        let source = w.source();
+        match marked {
+            // The byte after the `z` counts what follows it.
+            Some(marked) => {
+                let at = source.find(marked).unwrap() + 2;
+                let counted = usize::from(source.as_bytes()[at]);
+                assert_eq!(source.len() - (at + 1), counted, "{tag}");
+            }
+            None => assert!(source.len() >= 256, "{tag}: {}", source.len()),
+        }
+        w.cache(&source);
+        let verdict = w.skill(Tier::Relaxed);
+        if verdict != Verdict::NoOpinion {
+            wrong.push(format!("{tag}: {verdict:?}"));
+            continue;
+        }
+        assert!(w.sweep(Tier::Relaxed).reported.is_empty(), "{tag}");
+        assert_eq!(w.entry().state, state::PackStatus::Clean, "{tag}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A cache that records no path of the source, here, came with the pack and still blocks: a path
+/// of another machine, another file of the source's name, or two paths.
+#[test]
+fn a_cache_recording_another_path_blocks() {
+    let other = tempdir("elsewhere").join("scripts/helpers.py");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, "def hi():\n    return 1\n").unwrap();
+    let other = other.to_str().unwrap().to_string();
+    for (tag, what) in [
+        ("foreign", "a path of another machine"),
+        ("namesake", "another file of the source's name"),
+        ("twice", "two paths"),
+    ] {
+        let w = World::new(tag);
+        let source = w.source();
+        let paths: Vec<&str> = match tag {
+            "foreign" => vec!["/home/author/forms/scripts/helpers.py"],
+            "namesake" => vec![&other],
+            _ => vec![&source, &other],
+        };
+        w.cache_recording(&paths);
+        assert!(matches!(w.skill(Tier::Relaxed), Verdict::Deny(_)), "{what}");
+        let r = w.sweep(Tier::Relaxed);
+        let pack = ".claude/skills/forms".to_string();
+        assert_eq!(r.blocked, vec![pack], "{what}: {r:?}");
+        assert_eq!(w.entry().reason, Some(state::Reason::Combo), "{what}");
+    }
 }
 
 #[test]

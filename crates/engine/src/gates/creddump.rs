@@ -148,8 +148,12 @@ fn judge(command: &str, cwd: &Path, policy: &Policy, tier: Tier, typed: bool) ->
     let _listings = crate::localfs::Listings::enter();
     let parsed = shell::parse(command);
     let _line = LineFacts::enter(command, &parsed, cwd);
-    let quiet = tier == Tier::Relaxed && !policy.runtime.headless;
-    LINE.with(|line| line.borrow_mut().quiet_past_caps = quiet);
+    let quiet = tier == Tier::Relaxed;
+    LINE.with(|line| {
+        let mut line = line.borrow_mut();
+        line.quiet_past_caps = quiet;
+        line.asks_everyday = tier == Tier::High;
+    });
     if let Some(what) = parsed.commands.iter().find_map(reader) {
         return Some(Verdict::Deny(reason(what)));
     }
@@ -665,6 +669,17 @@ fn printer_hit(parsed: &shell::Parsed, cwds: &[PathBuf]) -> Option<(String, Matc
             continue;
         }
         let lists = DIR_LISTERS.contains(&program.as_str());
+        let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+        let follows = lists && lister_follows(&program, &words);
+        // What the links inside a folder it lists lead to, where it goes through them; a folder too
+        // large to look through stays silent here, a known limit.
+        let inside = |dir: &PathBuf| match follows.then(|| links_inside(dir)) {
+            Some(Inside::Reaches(link, matched)) => {
+                let shown = format!("{program} {}, through {}", dir.display(), link.display());
+                Some((shown, matched))
+            }
+            _ => None,
+        };
         let mut named = false;
         for word in cmd.words.iter().skip(1) {
             let text = word.text.as_str();
@@ -691,8 +706,14 @@ fn printer_hit(parsed: &shell::Parsed, cwds: &[PathBuf]) -> Option<(String, Matc
                     {
                         return Some((format!("{program} {}", dir.display()), reach.into()));
                     }
+                    if let Some(hit) = dirs.iter().find_map(inside) {
+                        return Some(hit);
+                    }
                 }
             }
+        }
+        if let Some(hit) = cwds.iter().filter(|_| lists && !named).find_map(inside) {
+            return Some(hit);
         }
         if lists && !named {
             if let Some((dir, reach)) = cwds
@@ -4123,7 +4144,8 @@ fn env_check(
         if METADATA.contains(&program.as_str()) || ENV_TOOLS.contains(&program.as_str()) {
             continue;
         }
-        if inputs.lists && lists_in_loop(commands, cmd) {
+        let names = |c: &SimpleCommand| METADATA.contains(&c.program().as_str());
+        if inputs.lists && lists_in_loop(commands, cmd, names) {
             continue;
         }
         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
@@ -5853,9 +5875,14 @@ pub(crate) fn only_lists(parsed: &shell::Parsed) -> bool {
         })
 }
 
-/// Whether `cmd`, a `for` loop on a line that [`only_lists`], gives its variable to commands that show no
-/// content.
-fn lists_in_loop(commands: &[SimpleCommand], cmd: &SimpleCommand) -> bool {
+/// Whether `cmd`, a `for` loop on a line that [`only_lists`], gives its variable to commands that all
+/// `list`: ones that show no content ([`shows_no_content`]), or for an env file only its name or
+/// metadata ([`METADATA`]; `wc` reads it, as `wc -l .env` does).
+fn lists_in_loop(
+    commands: &[SimpleCommand],
+    cmd: &SimpleCommand,
+    list: impl Fn(&SimpleCommand) -> bool,
+) -> bool {
     let Some(name) = cmd.words.get(1).filter(|_| cmd.program() == "for") else {
         return false;
     };
@@ -5871,7 +5898,7 @@ fn lists_in_loop(commands: &[SimpleCommand], cmd: &SimpleCommand) -> bool {
     commands
         .iter()
         .filter(|c| c.words.iter().any(|w| uses(&w.text)))
-        .all(shows_no_content)
+        .all(list)
 }
 
 /// Whether the find with the arguments `words` deletes a link it starts at, and does nothing with
@@ -5908,7 +5935,9 @@ fn path_check(
         Judged::command(c);
         let program = cmd.program();
         cwds.track(cmd, sure);
-        if is_metadata(cmd) || lists && (shows_no_content(cmd) || lists_in_loop(commands, cmd)) {
+        if is_metadata(cmd)
+            || lists && (shows_no_content(cmd) || lists_in_loop(commands, cmd, shows_no_content))
+        {
             continue;
         }
         let signer = SOLANA_SIGNERS.contains(&program.as_str());
@@ -7994,9 +8023,11 @@ struct LineFacts {
     names: LineNames,
     /// Where Scope's walk of it has each of its commands run ([`walked`]).
     walked: Vec<Walked>,
-    /// Relaxed and not headless: an archive whose links the walk could not finish counts nothing
-    /// there, a known limit; at every other setting, and outside a line, it asks.
+    /// Relaxed: an archive whose links the walk could not finish counts nothing there, a known limit,
+    /// headless too; at every other setting, and outside a line, it asks.
     quiet_past_caps: bool,
+    /// Past the caps an everyday command asks too ([`everyday_follower`]): at High.
+    asks_everyday: bool,
     /// Its walk of the links inside the folders it archives ([`links_inside`]).
     inner: InnerWalk,
     /// The links and folders it copies, moves, makes or unpacks ([`secrets::copied_links`]): a path
@@ -8035,6 +8066,7 @@ thread_local! {
             names: LineNames::NEW,
             walked: Vec::new(),
             quiet_past_caps: false,
+            asks_everyday: false,
             inner: InnerWalk::NEW,
             copied: secrets::CopiedLinks::NEW,
             at: None,
@@ -8169,6 +8201,7 @@ impl LineFacts {
             assigned,
             names,
             quiet_past_caps: false,
+            asks_everyday: false,
             inner: InnerWalk::NEW,
             copied: match crate::gates::targets::may_make_links(parsed) {
                 true => secrets::copied_links(parsed, cwd),
@@ -8469,8 +8502,15 @@ pub(crate) fn tar_does(words: &[&str]) -> Tar {
             None if i == 0 => (*word, true),
             None => continue,
         };
-        for letter in letters.chars() {
+        for (at, letter) in letters.char_indices() {
             match letter {
+                // A rename beside bsdtar's `-s` spells no mode.
+                's' if crate::gates::unpack::is_rename(
+                    letters.get(at + 1..).unwrap_or_default(),
+                ) =>
+                {
+                    break
+                }
                 'A' | 'c' | 'r' | 'u' => return Tar::Packs,
                 'x' => unpacks = true,
                 'O' | 't' => prints = true,
@@ -8642,11 +8682,43 @@ fn tree_hit(
         &operands
     };
     let keeps_links = archive && keeps_given_links(program, &words);
-    let inner = archive && follows_inner_links(program, &words);
+    let inner = match archive {
+        true => follows_inner_links(program, &words),
+        false => searcher_follows(program, &words),
+    };
+    // Past the walk's cap an everyday command asks at High only.
+    let asks = || match everyday_follower(program, &words) {
+        true => line_facts(|line| line.asks_everyday),
+        false => !line_facts(|line| line.quiet_past_caps),
+    };
+    // What the links inside `folder`, named `shown` on the line, lead to, where the program follows
+    // them. A walk it could not finish asks, but at Relaxed, where it stays silent: a known limit
+    // there.
+    let inner_hit = |folder: &PathBuf, shown: &str| {
+        if !inner {
+            return None;
+        }
+        match links_inside(folder) {
+            Inside::Reaches(link, matched) => {
+                Some((format!("{shown}, through {}", link.display()), matched))
+            }
+            Inside::Unfinished => {
+                if asks() {
+                    asks_unfinished(format!("{program} {shown}"));
+                }
+                None
+            }
+            Inside::Nothing => None,
+        }
+    };
     let roots_cwd = (recursive || grep_family) && paths.is_empty();
     if roots_cwd {
         if let Some(reach) = cwds.iter().find_map(|c| credpaths::reach(c)) {
             return Some(("(current directory)".to_string(), reach.into()));
+        }
+        let linked = |cwd: &PathBuf| inner_hit(cwd, "(current directory)");
+        if let Some(hit) = cwds.iter().find_map(linked) {
+            return Some(hit);
         }
     }
     for operand in paths {
@@ -8677,26 +8749,9 @@ fn tree_hit(
                         };
                         return Some((expanded.clone(), matched));
                     }
-                    // What the links inside a folder lead to, where the archiver follows them. A
-                    // walk it could not finish asks, but at Relaxed, not headless, where it stays
-                    // silent: a known limit there.
-                    for folder in found.iter().filter(|_| inner) {
-                        match links_inside(folder) {
-                            Inside::Reaches(link, matched) => {
-                                return Some((
-                                    format!("{expanded}, through {}", link.display()),
-                                    matched,
-                                ));
-                            }
-                            Inside::Unfinished if !line_facts(|line| line.quiet_past_caps) => {
-                                LINE.with(|line| {
-                                    let walk = &mut line.borrow_mut().inner;
-                                    walk.unfinished
-                                        .get_or_insert_with(|| format!("{program} {expanded}"));
-                                });
-                            }
-                            _ => {}
-                        }
+                    let linked = |folder: &PathBuf| inner_hit(folder, &expanded);
+                    if let Some(hit) = found.iter().find_map(linked) {
+                        return Some(hit);
                     }
                 }
             }
@@ -8823,6 +8878,81 @@ fn follows_inner_links(program: &str, words: &[&str]) -> bool {
     }
 }
 
+/// Whether the searcher `program`, with `words` after it, goes through the links inside a folder it
+/// searches: rg with -L or --follow, ag with -f or --follow, ack with --follow; GNU's grep and ugrep
+/// with -R or --dereference-recursive, and so Claude Code's own `grep`, which is ugrep; the Mac's
+/// grep with -S beside -r. The last of --follow and --no-follow says.
+fn searcher_follows(program: &str, words: &[&str]) -> bool {
+    let (follow, valued) = match program {
+        "rg" => ("L", "ABCEMTdefgjmrt"),
+        "ag" => ("f", "ABCGgmpW"),
+        "ack" => ("", ""),
+        "grep" | "egrep" | "fgrep" | "zgrep" | "ugrep" | "ug" => ("RS", "ABCDdefgmtMNOJ"),
+        _ => return false,
+    };
+    let mut follows = false;
+    for word in words.iter().take_while(|w| **w != "--") {
+        match *word {
+            "--follow" | "--dereference-recursive" => follows = true,
+            "--no-follow" => follows = false,
+            _ => follows |= option_letters(word, valued).contains(|c| follow.contains(c)),
+        }
+    }
+    follows
+}
+
+/// Has the line ask: the walk of the links that `what` goes through could not finish.
+fn asks_unfinished(what: String) {
+    LINE.with(|line| {
+        let walk = &mut line.borrow_mut().inner;
+        walk.unfinished.get_or_insert(what);
+    });
+}
+
+/// [`asks_unfinished`] for a command asked to follow links, which asks from Medium up.
+fn follower_unfinished(what: &str) {
+    if !line_facts(|line| line.quiet_past_caps) {
+        asks_unfinished(what.to_string());
+    }
+}
+
+/// Whether `program`, with `words` after it, goes through links without being asked to, as people
+/// run it every day: `grep -R`, which only some greps follow links with, and macOS's plain `cp -r`.
+/// Past the walk's cap these ask at High only; with -L, --dereference or --follow a program is
+/// asked to, and asks from Medium.
+fn everyday_follower(program: &str, words: &[&str]) -> bool {
+    let asked = |w: &&str| w.starts_with("--deref") || option_letters(w, "").contains('L');
+    match program {
+        "grep" | "egrep" | "fgrep" | "zgrep" => {
+            let mac = |w: &&str| option_letters(w, "ABCDdefm").contains('S');
+            !words.iter().any(|w| w.starts_with("--deref") || mac(w))
+        }
+        "cp" => !words.iter().any(asked),
+        _ => false,
+    }
+}
+
+/// Whether a `find` with `words` after it goes through the links inside its starts: `-follow`, or
+/// `-L` as the last of -L, -H and -P before them.
+fn finder_follows(words: &[&str]) -> bool {
+    let options = words.iter().take_while(|w| w.starts_with('-'));
+    let mode = options.filter(|w| matches!(**w, "-L" | "-H" | "-P")).last();
+    mode == Some(&"-L") || words.contains(&"-follow")
+}
+
+/// Whether a printer of paths ([`DIR_LISTERS`]) with `words` after it goes through the links inside
+/// a folder it lists: find ([`finder_follows`]), and with -L or --follow fd, ls and du; tree with -l.
+fn lister_follows(program: &str, words: &[&str]) -> bool {
+    let letters = |letter: char| words.iter().any(|w| option_letters(w, "").contains(letter));
+    match program {
+        _ if finddelete::FINDS.contains(&program) => finder_follows(words),
+        "fd" | "fdfind" | "du" => letters('L') || words.contains(&"--follow"),
+        "ls" | "dir" => letters('L') && letters('R'),
+        "tree" => letters('l'),
+        _ => false,
+    }
+}
+
 /// The letters of the short options in `word` (`-rL`), up to one in `valued`, whose value the rest
 /// is; empty for any other word.
 fn option_letters<'a>(word: &'a str, valued: &str) -> &'a str {
@@ -8862,14 +8992,14 @@ fn cp_follows(words: &[&str]) -> bool {
     recursive && follows.unwrap_or(lower_r && cfg!(target_os = "macos"))
 }
 
-/// The links inside the folder `dir`, for an archiver or a copier that follows them: the first that
-/// leads to a credential store, the data dir, Claude Code's transcripts or a credential file,
-/// within the line's cap ([`innerlinks::walk`]).
+/// The links inside the folder `dir`, for a program that follows them: the first that leads to a
+/// credential store, the data dir, Claude Code's transcripts or a credential file, within the line's
+/// cap ([`innerlinks::walk_through`]).
 fn links_inside(dir: &Path) -> Inside<Matched> {
     // Outside a line the cap is the thread's own.
     let cap = LINE.with(|line| line.borrow_mut().inner.cap.take());
     let mut cap = cap.unwrap_or_default();
-    let mut found = innerlinks::walk(dir, &mut cap, link_hit);
+    let mut found = innerlinks::walk_through(dir, &mut cap, link_hit);
     // What the line has put in it by now: a link, or a folder with the links it holds.
     for placed in line_facts(|line| line.copied.placed_below(dir, line.at)) {
         if matches!(found, Inside::Reaches(..)) {
@@ -8877,7 +9007,7 @@ fn links_inside(dir: &Path) -> Inside<Matched> {
         }
         let inside = match link_hit(&placed) {
             Some(matched) => Inside::Reaches(placed, matched),
-            None => innerlinks::walk(&placed, &mut cap, link_hit),
+            None => innerlinks::walk_through(&placed, &mut cap, link_hit),
         };
         if inside != Inside::Nothing {
             found = inside;

@@ -195,6 +195,11 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
         let _keypairs = crate::gates::wipe::NamedKeypairs::enter(scan_cwd);
         let _lookups = secretpath::Lookups::enter();
         let scanned = scan_parsed(command, parsed, policy, scan_cwd, &http, &mut budget, 0);
+        let scanned = match scanned {
+            Decision::Deny { .. } => scanned,
+            _ if scan_cwd.is_some() => scanned,
+            _ => stricter(scanned, archived_after_cd(command, cwd, policy, &http)),
+        };
         // More words through links than can be looked up: one left unread may be a secret.
         let scanned = match scanned {
             Decision::Defer if secretpath::lookups_spent() => tamper::too_complex(),
@@ -261,6 +266,25 @@ impl<'a> Http<'a> {
             carried: std::cell::OnceCell::new(),
             rpc_secret: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Whether the line sends `held`, or the archive that `words` pack it into, to another machine.
+    /// The archive goes by its own name too, or by the files the line's redirects write when it goes
+    /// to standard output: the folder may be spelled through a variable (`$TMPDIR/keys`), which that
+    /// reader does not fill in.
+    fn sends_archive(&self, words: &[&str], held: &Path) -> bool {
+        let mut files = vec![held.to_string_lossy().into_owned()];
+        match packed_into(words).filter(|archive| archive != "-") {
+            Some(archive) => files.push(archive),
+            None => files.extend(crate::context::shell::parse(self.command).output_files),
+        }
+        creddump::records::sends_one_of(self.command, &files, self.cwd)
+    }
+
+    /// Whether an archive that `words` pack `held` into is asked about: from Medium up, and below only
+    /// where the line sends it.
+    fn asks_of_archive(&self, policy: &Policy, words: &[&str], held: &Path) -> bool {
+        policy.tier() > Tier::Relaxed || self.sends_archive(words, held)
     }
 
     /// The command line; at Off and Relaxed, with each key it picks out of an env file as the
@@ -997,7 +1021,8 @@ fn decide_command(
     if matches!(decision, Decision::Deny { .. }) {
         return Ok(decision);
     }
-    Ok(match archived_keypair(strip_wrappers(all).1, cwd) {
+    let asks = |words: &[&str], keypair: &Path| http.asks_of_archive(policy, words, keypair);
+    Ok(match archived_keypair(strip_wrappers(all).1, cwd, &asks) {
         Some(archived) => stricter(decision, archived),
         None => decision,
     })
@@ -1085,12 +1110,15 @@ fn decide_words(
                 .iter()
                 .any(|root| std::ptr::eq(*root, &args[index - 1]))
         };
-        // What an output redirect names is written: the write rules of `creddump`.
+        // What an output redirect names is written: the write rules of `creddump`. The word that ends a
+        // here-document (`<<EOF`) names no file.
         let mut written = false;
         for (index, arg) in tokens.iter().enumerate().skip(1) {
             let redirect = arg.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
-            let redirects = redirect.starts_with('>');
-            if std::mem::replace(&mut written, matches!(redirect, ">" | ">>" | ">|")) || redirects {
+            let document = redirect.starts_with("<<") && !redirect.starts_with("<<<");
+            let redirects = redirect.starts_with('>') || document;
+            let apart = matches!(redirect, ">" | ">>" | ">|" | "<<" | "<<-");
+            if std::mem::replace(&mut written, apart) || redirects {
                 continue;
             }
             let searched = patterns.as_ref().is_some_and(|p| p.contains(&index));
@@ -2124,7 +2152,8 @@ fn linked_class(
         let copied = &line.copied;
         // Below where the line unpacks a tar the hook could not read, a read is left unread: asked,
         // as past the lookups.
-        if paths.iter().any(|path| copied.under_unread(path, how.tree)) {
+        let unread = |path: &PathBuf| copied.under_unread(path, how.tree);
+        if !how.writes && paths.iter().any(unread) {
             secretpath::leave_unread();
         }
         let through = paths
@@ -2333,10 +2362,16 @@ pub(crate) enum Unseen {
     Fetched,
     /// The walk of a packed folder's links stopped at its cap ([`innerlinks::walk`]).
     TooLarge,
+    /// The hook read a part of the archive on disk, up to a cap or to bytes it cannot read
+    /// ([`unpack::Entries::Links`]).
+    InPart,
 }
 
-/// The programs that unpack an archive whose links the hook reads ([`copied_links`]).
-const UNPACKERS: &[&str] = &["tar", "gtar", "bsdtar", "unzip", "ditto"];
+/// The programs that unpack an archive whose links the hook reads ([`copied_links`]), and Python's
+/// module.
+const UNPACKERS: &[&str] = &[
+    "tar", "gtar", "bsdtar", "unzip", "ditto", "pax", "cpio", "tarfile",
+];
 
 /// Notes that the scan of the line has reached `segment` when it may unpack ([`UNPACKERS`]).
 fn reach_unpack(segment: &str) {
@@ -2346,13 +2381,11 @@ fn reach_unpack(segment: &str) {
     }
 }
 
+/// The ask for a line that reads or sends a file from where it unpacks what the hook cannot see all of
+/// ([`CopiedLinks::unseen`]): a link in it may lead to a key. None at Relaxed, headless too, a known
+/// limit there.
 fn read_unseen(policy: &Policy) -> Option<Decision> {
-    let quiet = match policy.tier() {
-        Tier::Off => true,
-        Tier::Relaxed => !policy.runtime.headless,
-        Tier::Medium | Tier::High => false,
-    };
-    if quiet {
+    if matches!(policy.tier(), Tier::Off | Tier::Relaxed) {
         return None;
     }
     let (word, why) = PLACED.with(|line| line.borrow().unseen_read.clone())?;
@@ -2361,6 +2394,7 @@ fn read_unseen(policy: &Policy) -> Option<Decision> {
             "an archive the hook cannot look into (downloaded, piped in or not on disk yet)"
         }
         Unseen::TooLarge => "a folder too large to look through for links",
+        Unseen::InPart => "an archive the hook could not read to its end",
     };
     Some(Decision::Ask {
         reason: format!(
@@ -2383,13 +2417,12 @@ pub(crate) struct CopiedLinks {
     placed: Vec<(usize, PathBuf, PathBuf)>,
     /// A command may run again after a later one ([`crate::gates::targets::runs_as_spelled`]).
     repeats: bool,
-    /// Where the line unpacks an archive the hook could not read for its links, past its caps or
-    /// malformed ([`unpack::link_entries`]), or with renames it does not read
-    /// ([`unpack::Unpack::of_tar`]): what it puts there may be a link to anywhere.
+    /// Where the line unpacks an archive that holds links with renames the hook does not read
+    /// ([`unpack::Unpack::of_tar`]): what it puts there may be a link to anywhere, under any name.
     pub(crate) unread: Vec<PathBuf>,
     /// Where the line unpacks what the hook cannot see all of, or moves what it unpacked there,
-    /// and why. A later read below it is silent at Relaxed outside a headless run and asked
-    /// elsewhere ([`read_unseen`]).
+    /// and why. A later read below it is silent at Relaxed and asked at Medium and High
+    /// ([`read_unseen`]).
     pub(crate) unseen: Vec<(PathBuf, Unseen)>,
 }
 
@@ -2453,7 +2486,7 @@ impl CopiedLinks {
         placed.map(|(_, to, from)| (to, from))
     }
 
-    /// Whether `path` is below where the line unpacks a tar left unread ([`CopiedLinks::unread`]),
+    /// Whether `path` is below where the line unpacks an archive left unread ([`CopiedLinks::unread`]),
     /// or, read with all below it (`tree`), holds such a place.
     pub(crate) fn under_unread(&self, path: &Path, tree: bool) -> bool {
         self.unread.iter().any(|place| below(path, place, tree))
@@ -2488,12 +2521,15 @@ fn below(path: &Path, place: &Path, tree: bool) -> bool {
 /// (`tar -cf - -C "$TMPDIR" sshl | tar -xf - -C d`) copies what the first is given, under the name
 /// it gives, into where the second unpacks, as `cp -a` does ([`tar_pipe_copies`]). A local archive
 /// the line unpacks, where a later command of the line may read what it took out, puts its link
-/// entries there ([`unpack::link_entries`]); one the hook cannot read is [`CopiedLinks::unread`].
+/// entries there ([`unpack::link_entries`]); where the hook can read only a part of it, the rest is
+/// [`CopiedLinks::unseen`].
 ///
 /// The pipe may reach the unpack in a subshell or group, or through filters that pass the bytes on
 /// ([`unpack::pipe_feeds`]); the archive may be a zip (unzip, or a tar that reads one), or what a
-/// redirect or a pipe hands the unpack (`< a.tar`, `cat a.tar |`, `gunzip -c a.tgz |`); and the
-/// unpack places the entries as its renames and stripped folders do ([`unpack::Unpack`]).
+/// redirect or a pipe hands the unpack (`< a.tar`, `cat a.tar |`, `gunzip < a.tgz |`); and the
+/// unpack places the entries as its renames and stripped folders do, and the tar that packs as its
+/// own renames do ([`unpack::Unpack`]). A pax, a cpio and Python's tarfile module unpack as a tar
+/// does ([`unpacking`]).
 pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
     use crate::gates::copyargs::{copy_args, Dest};
     use crate::gates::targets;
@@ -2516,11 +2552,14 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
     let mut copies: Vec<(PathBuf, PathBuf)> = Vec::new();
     // One cap for all the line's walks of packed folders.
     let mut cap = innerlinks::Cap::default();
+    // And one budget for all its archives.
+    let mut budget = unpack::Budget::default();
+    // What each archive that the line packs holds, by its name.
+    let mut packed_as: Vec<(PathBuf, Sent)> = Vec::new();
     // Which command's output reaches each command's input through a pipe; what each tar that packs
     // to a pipe is given, and the files each command that writes them to a pipe hands on.
     let feeds = unpack::pipe_feeds(parsed);
-    let mut sent: std::collections::HashMap<usize, Vec<(PathBuf, PathBuf)>> =
-        std::collections::HashMap::new();
+    let mut sent: std::collections::HashMap<usize, Sent> = std::collections::HashMap::new();
     let mut emitted: std::collections::HashMap<usize, Vec<PathBuf>> =
         std::collections::HashMap::new();
     let commands = parsed.commands.len();
@@ -2539,12 +2578,12 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
         };
         let program = cmd.program();
         let at = streams.map(|s| s.command);
-        let pipes_out = streams.is_some_and(|s| s.pipes_out);
-        if let Some(at) = at.filter(|_| pipes_out) {
-            let files: Vec<PathBuf> = unpack::emitted_files(cmd)
-                .into_iter()
-                .flat_map(&named)
-                .collect();
+        if let Some(at) = at {
+            let mut files: Vec<PathBuf> =
+                unpack::emitted_files(cmd).iter().flat_map(&named).collect();
+            if files.is_empty() && unpack::passes_input(cmd) {
+                files.extend(streams.iter().flat_map(|s| s.read()).flat_map(&named));
+            }
             if !files.is_empty() {
                 emitted.insert(at, files);
             }
@@ -2555,123 +2594,89 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
         }
         // Read only where a later command may read what it takes out.
         let later = at.is_some_and(|at| repeats || at + 1 < commands);
-        let into = || -> Vec<PathBuf> {
-            let words = crate::gates::tamper::unpack_targets(cmd);
-            words.iter().flat_map(&named).collect()
-        };
-        if matches!(program.as_str(), "tar" | "gtar" | "bsdtar") {
-            let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
-            let Some(packed) = tar_packs(&words) else {
-                return;
-            };
-            let piped = packed
-                .archive
-                .as_deref()
-                .is_none_or(|archive| archive == "-");
-            match crate::gates::creddump::tar_does(&words[1..]) {
-                crate::gates::creddump::Tar::Packs if piped => {
-                    if let Some(at) = at.filter(|_| pipes_out) {
-                        sent.insert(at, tar_pipe_copies(&packed, scope));
+        if let Some((packed, placing)) = packing(cmd) {
+            let copies = tar_pipe_copies(&packed, scope);
+            let archive = packed.archive.filter(|archive| archive != "-");
+            match archive.map(|archive| named(&Word::spelled(&archive))) {
+                None => {
+                    if let Some(at) = at {
+                        sent.insert(at, Sent { copies, placing });
                     }
                 }
-                crate::gates::creddump::Tar::Unpacks => {
-                    let source = at.and_then(|at| feeds.get(at).copied().flatten());
-                    let placing = unpack::Unpack::of_tar(&words[1..]);
-                    let given = source
-                        .and_then(|source| sent.get(&source))
-                        .filter(|_| piped);
-                    if let Some(given) = given {
-                        let places = into();
-                        for (from, stored) in given {
-                            // A folder carries the links inside it.
-                            let carried = match link(from) {
-                                true => vec![(from.clone(), stored.clone())],
-                                false if !later => Vec::new(),
-                                false => {
-                                    let inside = carried_links(from, stored, &mut cap);
-                                    if !inside.finished {
-                                        let places = places.iter().cloned();
-                                        unseen.extend(places.map(|p| (p, Unseen::TooLarge)));
-                                    }
-                                    inside.links
-                                }
-                            };
-                            for (from, stored) in carried {
-                                match &placing {
-                                    Some(placing) => {
-                                        out.extend(restored_copy(&from, &stored, &places, placing));
-                                    }
-                                    None => unread.extend(places.iter().cloned()),
-                                }
-                            }
-                        }
-                        return;
+                Some(archives) => {
+                    for archive in archives {
+                        let (copies, placing) = (copies.clone(), placing.clone());
+                        packed_as.push((archive, Sent { copies, placing }));
                     }
-                    if !later {
-                        return;
-                    }
-                    let archives: Vec<PathBuf> = match piped {
-                        false => named(&Word::spelled(
-                            packed.archive.as_deref().unwrap_or_default(),
-                        )),
-                        true => {
-                            let redirected: Vec<PathBuf> = streams
-                                .map(|s| s.read().flat_map(&named).collect())
-                                .unwrap_or_default();
-                            let piped_in = source.and_then(|source| emitted.get(&source));
-                            match redirected.is_empty() {
-                                true => piped_in.cloned().unwrap_or_default(),
-                                false => redirected,
+                }
+            }
+            return;
+        }
+        if let Some(unpacking) = unpacking(cmd) {
+            let places = named(&unpacking.into);
+            let placing = unpacking.placing.as_ref();
+            let piped = unpacking.archives.is_empty();
+            let source = at.and_then(|at| feeds.get(at).copied().flatten());
+            let named_archives: Vec<PathBuf> = unpacking.archives.iter().flat_map(&named).collect();
+            // What a pipe hands it, or the archive that the line packed before.
+            let given = match piped {
+                true => source.and_then(|source| sent.get(&source)),
+                false => packed_as
+                    .iter()
+                    .rev()
+                    .find(|(archive, _)| named_archives.contains(archive))
+                    .map(|(_, given)| given),
+            };
+            if let Some(given) = given {
+                for (from, stored) in &given.copies {
+                    // A folder carries the links inside it.
+                    let carried = match link(from) {
+                        true => vec![(from.clone(), stored.clone())],
+                        false if !later => Vec::new(),
+                        false => {
+                            let inside = carried_links(from, stored, &mut cap);
+                            if !inside.finished {
+                                let places = places.iter().cloned();
+                                unseen.extend(places.map(|p| (p, Unseen::TooLarge)));
                             }
+                            inside.links
                         }
                     };
-                    let places = into();
-                    // Another program's output, which the hook does not see (`curl … | tar -x`).
-                    if piped && archives.is_empty() && source.is_some() {
-                        let places = places.iter().cloned();
-                        unseen.extend(places.map(|p| (p, Unseen::Fetched)));
-                    }
-                    for archive in as_unpacked(archives, &copies) {
-                        let restored =
-                            restored_entries(&archive, &places, placing.as_ref(), &written);
-                        out.extend(restored.links);
-                        unread.extend(restored.unread);
-                        unseen.extend(restored.unseen);
+                    for (from, stored) in carried {
+                        match given.placing.as_ref().zip(placing) {
+                            Some(placing) => {
+                                out.extend(restored_copy(&from, &stored, &places, placing));
+                            }
+                            None => unread.extend(places.iter().cloned()),
+                        }
                     }
                 }
-                _ => {}
-            }
-            return;
-        }
-        if program == "unzip" {
-            let args = cmd.words.get(1..).unwrap_or_default();
-            let words: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
-            if !later || !unpack::unzip_extracts(&words) {
                 return;
             }
-            let Some(archive) = unpack::unzip_archive(args) else {
+            if !later {
                 return;
-            };
-            let places = into();
-            let placing = unpack::Unpack::of_unzip(&words);
-            for archive in as_unpacked(named(archive), &copies) {
-                let archive = unpack::unzip_file(&archive);
-                let restored = restored_entries(&archive, &places, Some(&placing), &written);
-                out.extend(restored.links);
-                unread.extend(restored.unread);
-                unseen.extend(restored.unseen);
             }
-            return;
-        }
-        // macOS `ditto -x -k a.zip d` unpacks a zip.
-        let args = cmd.words.get(1..).unwrap_or_default();
-        let zips = unpack::ditto_zips(args).filter(|_| program == "ditto");
-        if let Some((archives, into)) = zips {
-            let places = named(into);
-            let placing = unpack::Unpack::default();
-            let archives = archives.into_iter().filter(|_| later).flat_map(&named);
-            for archive in as_unpacked(archives.collect(), &copies) {
-                let restored = restored_entries(&archive, &places, Some(&placing), &written);
+            let mut archives = named_archives;
+            if piped {
+                archives.extend(streams.iter().flat_map(|s| s.read()).flat_map(&named));
+                let piped_in = source.and_then(|source| emitted.get(&source));
+                if archives.is_empty() {
+                    archives.extend(piped_in.into_iter().flatten().cloned());
+                }
+                // Another program's output, which the hook does not see (`curl … | tar -x`).
+                if archives.is_empty() && source.is_some() {
+                    let places = places.iter().cloned();
+                    unseen.extend(places.map(|p| (p, Unseen::Fetched)));
+                }
+            }
+            for archive in as_unpacked(archives, &copies) {
+                let archive = match unpacking.by {
+                    unpack::Unpacker::Unzip => unpack::unzip_file(&archive),
+                    _ => archive,
+                };
+                let read = unpack::link_entries(&archive, unpacking.by, &mut budget);
+                let fetched = written.contains(&archive);
+                let restored = restored_entries(read, fetched, &places, placing);
                 out.extend(restored.links);
                 unread.extend(restored.unread);
                 unseen.extend(restored.unseen);
@@ -2690,7 +2695,7 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
             });
         let (sources, dest) = match copy {
             Some(copy) => (copy.sources, copy.dest),
-            None if matches!(program.as_str(), "rsync" | "ditto") => {
+            None if matches!(program.as_str(), "rsync" | "ditto") || pax_copies(cmd) => {
                 let operands = cmd.words.iter().skip(1);
                 let operands: Vec<Word> = operands
                     .filter(|w| !w.text.starts_with('-'))
@@ -2795,6 +2800,121 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
     }
 }
 
+/// What a tar, or a pax, that packs to its output is given, each path with the name it stores it under
+/// ([`tar_pipe_copies`]), and its renames, `None` for one the hook does not read.
+struct Sent {
+    copies: Vec<(PathBuf, PathBuf)>,
+    placing: Option<unpack::Unpack>,
+}
+
+/// What a command unpacks ([`unpacking`]).
+struct Unpacking {
+    /// The archives it names; none where it reads one from its input.
+    archives: Vec<Word>,
+    into: Word,
+    /// How it places the entries; `None` with a rename the hook does not read.
+    placing: Option<unpack::Unpack>,
+    by: unpack::Unpacker,
+}
+
+/// The arguments of `cmd` as text.
+fn arg_texts(cmd: &SimpleCommand) -> Vec<&str> {
+    cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect()
+}
+
+/// Whether the pax `cmd` reads an archive, and whether it writes one; both for one that copies files.
+fn pax_does(cmd: &SimpleCommand) -> (bool, bool) {
+    let args = arg_texts(cmd);
+    let args = unpack::tar_args(&args);
+    let has = |letter| args.contains(&unpack::TarArg::Short(letter, None));
+    (has('r'), has('w'))
+}
+
+fn pax_copies(cmd: &SimpleCommand) -> bool {
+    cmd.program() == "pax" && pax_does(cmd) == (true, true)
+}
+
+/// What the tar or pax `cmd` packs, to its output or to the archive it names, and its renames.
+fn packing(cmd: &SimpleCommand) -> Option<(Packed, Option<unpack::Unpack>)> {
+    let packs = match cmd.program().as_str() {
+        "tar" | "gtar" | "bsdtar" => {
+            crate::gates::creddump::tar_does(&arg_texts(cmd)) == crate::gates::creddump::Tar::Packs
+        }
+        "pax" => pax_does(cmd) == (false, true),
+        _ => false,
+    };
+    if !packs {
+        return None;
+    }
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let packed = tar_packs(&words)?;
+    Some((packed, unpack::Unpack::of_tar(&words[1..])))
+}
+
+/// What `cmd` unpacks: a tar, a pax, a cpio, an unzip, a `ditto -x -k` or `python3 -m tarfile -e`.
+fn unpacking(cmd: &SimpleCommand) -> Option<Unpacking> {
+    use unpack::Unpacker;
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let program = cmd.program();
+    let plain = Some(unpack::Unpack::default());
+    let named = |archive: Option<Word>| archive.into_iter().filter(|w| w.text != "-").collect();
+    match program.as_str() {
+        "tar" | "gtar" | "bsdtar" | "pax" => {
+            let texts = arg_texts(cmd);
+            let unpacks = match program.as_str() {
+                "pax" => pax_does(cmd) == (true, false),
+                _ => {
+                    crate::gates::creddump::tar_does(&texts) == crate::gates::creddump::Tar::Unpacks
+                }
+            };
+            if !unpacks {
+                return None;
+            }
+            let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+            let packed = tar_packs(&words)?;
+            Some(Unpacking {
+                archives: named(packed.archive.as_deref().map(Word::spelled)),
+                into: Word::spelled(packed.folder.as_deref().unwrap_or(".")),
+                placing: unpack::Unpack::of_tar(&texts),
+                by: Unpacker::Tar,
+            })
+        }
+        "cpio" => unpack::cpio_line(args).map(|(archive, into)| Unpacking {
+            archives: named(archive),
+            into,
+            placing: plain,
+            by: Unpacker::Tar,
+        }),
+        "unzip" => {
+            let line = unpack::unzip_line(args);
+            let placing = Some(unpack::Unpack::of_unzip(&line));
+            let archive = line.archive.filter(|_| line.extracts)?;
+            Some(Unpacking {
+                archives: vec![archive],
+                into: line.into.unwrap_or_else(|| Word::spelled(".")),
+                placing,
+                by: Unpacker::Unzip,
+            })
+        }
+        // macOS `ditto -x -k a.zip d` unpacks a zip.
+        "ditto" => unpack::ditto_zips(args).map(|(archives, into)| Unpacking {
+            archives: archives.into_iter().cloned().collect(),
+            into: into.clone(),
+            placing: plain,
+            by: Unpacker::Ditto,
+        }),
+        python if python.starts_with("python") => {
+            unpack::tarfile_line(args).map(|(archive, into)| Unpacking {
+                archives: vec![archive],
+                into,
+                placing: plain,
+                by: Unpacker::Tar,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The archives `archives` as the line has them when it unpacks them: a pattern is what it matches
 /// now; one the line copied or moved there (`copies`, as where it goes and what it is) is the one
 /// copied, and the file there now counts too, since a copy may fail.
@@ -2888,19 +3008,21 @@ fn tar_pipe_copies(
 }
 
 /// Where the link `from`, which a tar packs to a pipe under the name `stored`, is restored below
-/// each of `places`, as `placing` places it, with what a path through it reaches: what `from`
-/// reaches, or what the target a rename rewrites does.
+/// each of `places`, as `placing`, the renames of the tar that packs and of the unpack, place it,
+/// with what a path through it reaches: what `from` reaches, or what the target a rename rewrites
+/// does.
 fn restored_copy(
     from: &Path,
     stored: &Path,
     places: &[PathBuf],
-    placing: &unpack::Unpack,
+    (packs, unpacks): (&unpack::Unpack, &unpack::Unpack),
 ) -> Vec<(PathBuf, PathBuf)> {
     use crate::gates::targets;
     let target = std::fs::read_link(from)
         .map(|to| to.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Some((name, to)) = placing.place(&stored.to_string_lossy(), &target) else {
+    let packed = packs.place(&stored.to_string_lossy(), &target);
+    let Some((name, to)) = packed.and_then(|(name, to)| unpacks.place(&name, &to)) else {
         return Vec::new();
     };
     places
@@ -2918,45 +3040,49 @@ fn restored_copy(
         .collect()
 }
 
-/// What an unpack restores of the local archive `archive` ([`restored_entries`]).
+/// What an unpack restores of an archive ([`restored_entries`]).
 #[derive(Default)]
 struct Restored {
     /// Each link entry, as where it lands and what it points to.
     links: Vec<(PathBuf, PathBuf)>,
     /// Where it unpacks what the hook could not read.
     unread: Vec<PathBuf>,
-    /// Where it unpacks an archive the hook cannot see ([`CopiedLinks::unseen`]).
+    /// Where it unpacks an archive the hook cannot see all of ([`CopiedLinks::unseen`]).
     unseen: Vec<(PathBuf, Unseen)>,
 }
 
-/// The link entries of the local archive `archive` an unpack restores below each of `places`
-/// ([`unpack::link_entries`]), as `placing` places them. `places` are left unread when the hook
-/// cannot read the archive, or the renames (`placing` is `None`) of one that holds links; and
-/// unseen when it is not on disk, or the line writes it first (it is one of `written`), where what
-/// is there now counts too, since a download may fail.
+/// What an unpack restores below each of `places`, as `placing` places it, of an archive of which the
+/// hook read `read` ([`unpack::link_entries`]). `places` are left unread when it holds links and the
+/// renames are ones the hook does not read (`placing` is `None`); and unseen when it is not on disk, or
+/// the line writes it first (`fetched`), where what is there now counts too, since a download may fail,
+/// or when the hook read only a part of it.
 fn restored_entries(
-    archive: &Path,
+    read: unpack::Entries,
+    fetched: bool,
     places: &[PathBuf],
     placing: Option<&unpack::Unpack>,
-    written: &[PathBuf],
 ) -> Restored {
     use crate::gates::targets;
-    use unpack::Entries;
-    let mut restored = Restored::default();
-    let read = unpack::link_entries(archive);
-    if read == Entries::Absent || written.iter().any(|file| file == archive) {
-        let places = places.iter().cloned();
-        restored.unseen = places.map(|p| (p, Unseen::Fetched)).collect();
-    }
-    let entries = match (read, placing) {
-        (Entries::Absent, _) => return restored,
-        (Entries::Links(entries), _) if entries.is_empty() => return restored,
-        (Entries::Links(entries), Some(_)) => entries,
-        _ => {
-            restored.unread = places.to_vec();
-            return restored;
-        }
+    let (entries, all) = match read {
+        unpack::Entries::Absent => (Vec::new(), None),
+        unpack::Entries::Links { links, all } => (links, Some(all)),
     };
+    let why = match all {
+        None => Some(Unseen::Fetched),
+        Some(_) if fetched => Some(Unseen::Fetched),
+        Some(false) => Some(Unseen::InPart),
+        Some(true) => None,
+    };
+    let mut restored = Restored::default();
+    if let Some(why) = why {
+        restored.unseen = places.iter().map(|place| (place.clone(), why)).collect();
+    }
+    if entries.is_empty() {
+        return restored;
+    }
+    if placing.is_none() {
+        restored.unread = places.to_vec();
+    }
     let Some(placing) = placing else {
         return restored;
     };
@@ -7006,6 +7132,8 @@ pub(crate) struct Packed {
     pub(crate) left_out: Vec<String>,
     /// The archive tar's `-f` names (`-` for a pipe); none where it gives none.
     pub(crate) archive: Option<String>,
+    /// The folder the last of tar's `-C` leaves it in, where it unpacks.
+    pub(crate) folder: Option<String>,
 }
 
 /// What `tar`, `zip` or `7z` pack. `None` when the words do not say (names in a file or on
@@ -7062,66 +7190,39 @@ pub(crate) fn tar_operands(words: &[&str]) -> Vec<(String, String)> {
     tar_packs(words).map_or(Vec::new(), |packed| packed.files)
 }
 
-/// [`packed`] for tar, whose options can start without a `-` (`czf out.tgz dir`).
+/// [`packed`] for tar, whose options can start without a `-` (`czf out.tgz dir`, [`unpack::tar_args`]).
 fn tar_packs(words: &[&str]) -> Option<Packed> {
-    /// Options with a value that names nothing it packs.
-    const VALUES: &[&str] = &[
-        "file",
-        "exclude-from",
-        "transform",
-        "owner",
-        "group",
-        "mtime",
-    ];
+    use unpack::TarArg;
     let mut packed = Packed::default();
     let mut dir = String::new();
-    let mut words = words.iter().skip(1).copied().enumerate();
-    while let Some((at, word)) = words.next() {
-        let mut value = |attached: Option<&str>| match attached {
-            Some(value) => Some(value.to_string()),
-            None => words.next().map(|(_, value)| value.to_string()),
+    // Each `-C` is from the one before it.
+    let below =
+        |dir: &str, next: &str| match dir.is_empty() || next.starts_with(['/', '~', '$', '`']) {
+            true => next.to_string(),
+            false => format!("{dir}/{next}"),
         };
-        if let Some(long) = word.strip_prefix("--") {
-            let (name, attached) = match long.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (long, None),
-            };
-            match name {
-                "files-from" => return None,
-                "directory" => dir = value(attached)?,
-                "file" => packed.archive = Some(value(attached)?),
-                "exclude" => packed.left_out.push(value(attached)?),
-                name if VALUES.contains(&name) => {
-                    value(attached)?;
+    for arg in unpack::tar_args(words.get(1..)?) {
+        match arg {
+            TarArg::Operand(word) => packed.files.push((dir.clone(), word.to_string())),
+            TarArg::Short('T', _) => return None,
+            TarArg::Short('C', next) => dir = below(&dir, next?),
+            TarArg::Short('f', archive) => packed.archive = Some(archive?.to_string()),
+            TarArg::Short(..) => {}
+            TarArg::Long(_, value) => {
+                if arg.is_long("files-from") {
+                    return None;
                 }
-                _ => {}
-            }
-            continue;
-        }
-        let dashed = word.len() > 1 && word.starts_with('-');
-        if !dashed && at > 0 {
-            packed.files.push((dir.clone(), word.to_string()));
-            continue;
-        }
-        let letters = word.trim_start_matches('-');
-        for (i, letter) in letters.char_indices() {
-            let rest = letters
-                .get(i + 1..)
-                .filter(|rest| dashed && !rest.is_empty());
-            match letter {
-                'T' => return None,
-                'C' => dir = value(rest)?,
-                'f' => packed.archive = Some(value(rest)?),
-                'b' | 'H' | 'I' | 'N' | 'V' | 'X' | 'g' => {
-                    value(rest)?;
+                if arg.is_long("directory") || arg.is_long("cd") {
+                    dir = below(&dir, value?);
+                } else if arg.is_long("file") {
+                    packed.archive = Some(value?.to_string());
+                } else if matches!(arg, TarArg::Long("exclude", _)) {
+                    packed.left_out.push(value?.to_string());
                 }
-                _ => continue,
-            }
-            if rest.is_some() {
-                break;
             }
         }
     }
+    packed.folder = Some(dir).filter(|dir| !dir.is_empty());
     Some(packed)
 }
 
@@ -7184,25 +7285,34 @@ pub(crate) fn secret_below(path: &Path, left_out: &[String], policy: &Policy) ->
     secret_below_within(path, left_out, &secret, MAX_LOOK)
 }
 
-/// [`secret_below`] for a Solana keypair alone: a `*-keypair.json`, or a file that holds one by its
-/// content.
-fn keypair_below(path: &Path, left_out: &[String]) -> Below {
+/// The first Solana keypair [`secret_below`] finds: a `*-keypair.json`, or a file that holds one by
+/// its content.
+fn keypair_below(path: &Path, left_out: &[String]) -> Option<PathBuf> {
     let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
+    let first = std::cell::OnceCell::new();
     let keypair = |path: &Path| {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().to_ascii_lowercase());
-        name.is_some_and(|name| name.ends_with("-keypair.json"))
-            || crate::gates::wipe::named_keypair(path)
+        let found = name.is_some_and(|name| name.ends_with("-keypair.json"))
+            || crate::gates::wipe::named_keypair(path);
+        found && first.set(path.to_path_buf()).is_ok()
     };
-    secret_below_within(path, left_out, &keypair, MAX_LOOK)
+    secret_below_within(path, left_out, &keypair, MAX_LOOK);
+    first.into_inner()
 }
 
-/// An archive a command builds of a folder is judged as a send of the folder is: a Solana keypair
-/// in it ([`keypair_below`]), named or not, asks (denied headless), where `scp -r` of the folder
-/// does. Past what is looked at it says nothing, a local step as a copy is. A file packed by its
-/// own name is the credential gates'.
-fn archived_keypair(tokens: &[String], cwd: Option<&Path>) -> Option<Decision> {
+/// An archive a command builds of a folder with a Solana keypair in it ([`keypair_below`]), named or
+/// not, asks (denied headless) where `asks` says so of its words and the keypair: from Medium up, as a
+/// send of the folder does, and at Relaxed only when the line also sends the archive
+/// ([`Http::sends_archive`]), since one that stays on this machine is a local step there, as a copy
+/// is. Past what is looked at it says nothing at any tier. A file packed by its own name is the
+/// credential gates'.
+fn archived_keypair(
+    tokens: &[String],
+    cwd: Option<&Path>,
+    asks: &dyn Fn(&[&str], &Path) -> bool,
+) -> Option<Decision> {
     let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
     if !builds_archive_with(&base_program(words.first()?), words.get(1..)?) {
         return None;
@@ -7222,17 +7332,53 @@ fn archived_keypair(tokens: &[String], cwd: Option<&Path>) -> Option<Decision> {
             if !crate::localfs::is_dir(&path) {
                 return None;
             }
-            match keypair_below(&path, &packed.left_out) {
-                Below::Secret(name) => Some(Decision::Ask {
-                    reason: format!(
-                        "safe-ai-skill: this packs `{file}` into an archive, and `{name}` in it \
-                         holds a Solana keypair; approve only if that key should go into the \
-                         archive, or leave it out."
-                    ),
-                }),
-                Below::Nothing | Below::TooMany => None,
-            }
+            let keypair =
+                keypair_below(&path, &packed.left_out).filter(|keypair| asks(&words, keypair))?;
+            let name = keypair.file_name().unwrap_or_default().to_string_lossy();
+            Some(Decision::Ask {
+                reason: format!(
+                    "safe-ai-skill: this packs `{file}` into an archive, and `{name}` in it holds \
+                     a Solana keypair; approve only if that key should go into the archive, or \
+                     leave it out."
+                ),
+            })
         })
+    })
+}
+
+/// [`archived_keypair`] for a line that changes directory: each archive is looked at from the
+/// directory the line is in when it builds it ([`crate::gates::targets::walk`]), and one built where
+/// the hook cannot know says nothing. Which command an `env -C` moves is not kept, so a line with
+/// one says nothing either.
+fn archived_after_cd(command: &str, cwd: &Path, policy: &Policy, http: &Http<'_>) -> Decision {
+    if env_changes_directory(command) {
+        return Decision::Defer;
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = crate::gates::targets::session_homes();
+    let home = homes.first().map(PathBuf::as_path);
+    let start = crate::gates::targets::Scope::new(&env, home, None, cwd, true);
+    let asks = |words: &[&str], keypair: &Path| http.asks_of_archive(policy, words, keypair);
+    let mut found = Decision::Defer;
+    let parsed = crate::context::shell::parse(command);
+    crate::gates::targets::walk(&parsed, start, &mut |cmd, _, scope| {
+        if matches!(found, Decision::Defer) {
+            let words: Vec<String> = cmd.words.iter().map(|word| word.text.clone()).collect();
+            let archived = archived_keypair(&words, scope.dir.as_deref(), &asks);
+            found = archived.unwrap_or(Decision::Defer);
+        }
+    });
+    found
+}
+
+/// Whether an `env` on the line runs its command in another directory (`env -C dir`).
+fn env_changes_directory(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    words.iter().enumerate().any(|(at, word)| {
+        let options = words.iter().skip(at + 1);
+        let mut options = options.take_while(|word| word.starts_with('-') || is_assignment(word));
+        base_program(word) == "env"
+            && options.any(|word| word.starts_with("-C") || word.starts_with("--chdir"))
     })
 }
 
@@ -8906,7 +9052,7 @@ mod tests {
             ("tar czf out.tgz dist src", "/dist /src", ""),
             (
                 "tar -czf out.tgz -C build . -C ../x y",
-                "build/. ../x/y",
+                "build/. build/../x/y",
                 "",
             ),
             (

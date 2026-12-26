@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{BashWorld, Tier, TEST_HOOKS};
+use common::{BashWorld, TempDir, Tier, TEST_HOOKS};
 
 const KEYPAIR: &str =
     "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,\
@@ -71,6 +71,63 @@ fn a_folder_with_an_env_or_key_file_asks_before_it_is_sent() {
             w.expect(tier, "ask", SENDS_FOLDER);
         }
     }
+}
+
+/// After a `cd` the folder that is sent is the one the line is in. One with an env file in it asks, in
+/// the project or beside it, and one without says nothing, whatever the project holds around it. Where
+/// the hook cannot know the folder it says nothing.
+#[test]
+fn a_folder_sent_after_a_cd_is_the_one_the_line_is_in() {
+    const ENV: &str = "API_KEY=sk-test-fake\n";
+    let page = ("dist/index.html", "<p>x</p>\n");
+    let w = project("fu-cd", &[(".env", ENV), ("app/.env", ENV), page]);
+    let other = TempDir::new("fu-cd-other");
+    std::fs::write(other.join(".env"), ENV).unwrap();
+    let beside = other.path().file_name().unwrap().to_string_lossy();
+    let asks = [
+        "cd app && rsync -av ./ host:/srv/app/",
+        "cd app && scp -r . host:/srv/app",
+        "cd app && tar czf - . | ssh host 'tar xzf -'",
+        "cd src && scp -r ../app host:/srv/",
+        "cd src && tar czf - ../app | ssh host 'tar xzf -'",
+        "cd src && ls && cd .. && scp -r . host:/srv/",
+        "(cd src && npm run build); rsync -av ./ host:/srv/app/",
+        "cd ../BESIDE && scp -r . host:/srv/",
+        "cd ../BESIDE && rsync -av ./ host:/srv/",
+        "cd ../BESIDE && tar czf - . | ssh host 'tar xzf -'",
+    ];
+    let quiet = [
+        "cd dist && rsync -av ./ host:/srv/",
+        "npm run build && cd dist && rsync -avz --delete ./ host:/srv/",
+        "cd dist && scp -r . host:/srv/app",
+        "(cd dist && scp -r . host:/srv/app)",
+        "cd dist && tar czf - . | ssh host 'tar xzf -'",
+        "cd app && ls && cd ../dist && scp -r . host:/srv/app",
+        "cd \"$DEPLOY_DIR\" && rsync -av ./ host:/srv/app/",
+        "cd \"$DEPLOY_DIR\" && tar czf - . | ssh host 'tar xzf -'",
+    ];
+    let mut wrong = Vec::new();
+    for tier in tiers() {
+        for (rows, want) in [(&asks[..], "ask"), (&quiet[..], "")] {
+            for row in rows {
+                let got = w.verdict(tier, &row.replace("BESIDE", &beside));
+                if got != want {
+                    wrong.push(format!("{tier:?}: want {want:?}, got {got:?}: {row}"));
+                }
+            }
+        }
+    }
+    // The same from a project that holds no such file itself.
+    let clean = project("fu-cd-clean", &[page]);
+    for row in asks.iter().filter(|row| row.contains("BESIDE")) {
+        let got = clean.verdict(Tier::Relaxed, &row.replace("BESIDE", &beside));
+        if got != "ask" {
+            wrong.push(format!(
+                "from a clean project: want \"ask\", got {got:?}: {row}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]

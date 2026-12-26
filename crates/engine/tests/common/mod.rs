@@ -240,6 +240,49 @@ fn temp_base() -> PathBuf {
 /// A self-cleaning temporary directory under `$TMPDIR`.
 pub struct TempDir {
     path: PathBuf,
+    /// Left in place at the end ([`kept`]).
+    kept: bool,
+}
+
+/// A folder of `count` files, `file(n)` giving the n-th one's path in it and its text, too big to be
+/// made and deleted by each test: the first test that wants it makes it, and it stays in the
+/// temporary folder for every later test and run. Nothing may change it. `name` stands for what is in
+/// it, so another content needs another name; one the system cleaned up in part is made again.
+pub fn kept(name: &str, count: usize, file: impl Fn(usize) -> (String, String) + Sync) -> TempDir {
+    let path = temp_base().join(format!("safe-ai-skill-it-kept-{name}"));
+    let lock = std::fs::File::create(path.with_extension("lock")).expect("create a lock");
+    lock.lock().expect("lock a kept folder");
+    if files_in(&path) != count {
+        let _ = std::fs::remove_dir_all(&path);
+        let next = AtomicU64::new(0);
+        let make = || loop {
+            let n = next.fetch_add(1, Ordering::Relaxed) as usize;
+            if n >= count {
+                return;
+            }
+            let (at, text) = file(n);
+            let at = path.join(at);
+            std::fs::create_dir_all(at.parent().expect("a parent")).expect("create a folder");
+            std::fs::write(at, text).expect("write a kept file");
+        };
+        std::thread::scope(|s| (0..16).for_each(|_| drop(s.spawn(make))));
+        assert_eq!(files_in(&path), count, "{name}: paths that repeat");
+    }
+    TempDir { path, kept: true }
+}
+
+/// The files in `dir` and the folders below it.
+fn files_in(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(kind) if kind.is_dir() => files_in(&e.path()),
+            _ => 1,
+        })
+        .sum()
 }
 
 impl TempDir {
@@ -247,7 +290,7 @@ impl TempDir {
     pub fn new(tag: &str) -> Self {
         let path = temp_base().join(format!("safe-ai-skill-it-{tag}-{}", unique()));
         std::fs::create_dir_all(&path).expect("create temp dir");
-        TempDir { path }
+        TempDir { path, kept: false }
     }
 
     /// [`TempDir::new`], but outside every home directory: on Windows the temp dir lies in the
@@ -262,7 +305,7 @@ impl TempDir {
         };
         let path = base.join(format!("safe-ai-skill-it-{tag}-{}", unique()));
         std::fs::create_dir_all(&path).expect("create temp dir");
-        TempDir { path }
+        TempDir { path, kept: false }
     }
 
     /// The directory path.
@@ -278,8 +321,26 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if !self.kept {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
+}
+
+/// Whether the global entry of `dir`'s tier.json already says what `change` would store.
+fn stands(
+    dir: &safe_ai_skill::datadir::DataDir,
+    change: &safe_ai_skill::tierstate::Change,
+) -> bool {
+    use safe_ai_skill::statefile::Loaded;
+    let Loaded::Valid(file) = safe_ai_skill::tierstate::load(dir) else {
+        return false;
+    };
+    file.global.is_some_and(|entry| {
+        Some(entry.tier) == change.tier
+            && (change.env_read.is_none() || entry.env_read == change.env_read)
+            && entry.set_at == 0
+    })
 }
 
 /// Output of a binary invocation.
@@ -413,7 +474,10 @@ impl<'a> Invocation<'a> {
                 env_read: self.env_read,
                 clear: false,
             };
-            safe_ai_skill::tierstate::apply(&dir, &change, 0).expect("write tier.json");
+            // The engine flushes the disk four times for each store: not for a choice that stands.
+            if !stands(&dir, &change) {
+                safe_ai_skill::tierstate::apply(&dir, &change, 0).expect("write tier.json");
+            }
             env.push((
                 safe_ai_skill::datadir::TEST_TRUST_ENV.to_string(),
                 "1".to_string(),
@@ -709,18 +773,30 @@ pub fn decision_label(run: &Run) -> String {
 pub struct BashWorld {
     pub home: TempDir,
     pub proj: TempDir,
+    /// One data folder for each tier, since the engine flushes the disk at every change of one.
     data: TempDir,
 }
 
 impl BashWorld {
     pub fn new(tag: &str) -> Self {
-        let world = BashWorld {
-            home: TempDir::new(&format!("{tag}-home")),
-            proj: TempDir::new(&format!("{tag}-proj")),
-            data: TempDir::new(&format!("{tag}-data")),
-        };
+        let world = Self::in_project(tag, TempDir::new(&format!("{tag}-proj")));
         std::fs::create_dir_all(world.proj.join(".git")).expect("create the repository");
         world
+    }
+
+    /// A new home and data folder, and `proj` as it is: a folder that is [`kept`], say.
+    pub fn in_project(tag: &str, proj: TempDir) -> Self {
+        BashWorld {
+            home: TempDir::new(&format!("{tag}-home")),
+            proj,
+            data: TempDir::new(&format!("{tag}-data")),
+        }
+    }
+
+    fn data(&self, tier: Tier) -> PathBuf {
+        let dir = self.data.join(tier.label());
+        std::fs::create_dir_all(&dir).expect("create a data folder");
+        dir
     }
 
     /// The stricter decision of the two Bash hooks on `command`: `deny`, `ask`, `allow` or empty.
@@ -736,9 +812,10 @@ impl BashWorld {
             "tool_name": "Bash",
             "tool_input": { "command": command },
         });
+        let data = self.data(tier);
         let hook = |sub: &str| {
             let mut inv = Invocation::new(&[sub])
-                .plugin_data(self.data.path())
+                .plugin_data(&data)
                 .home(self.home.path())
                 .tier(tier);
             for (key, value) in env {
@@ -746,7 +823,14 @@ impl BashWorld {
             }
             decision_label(&inv.stdin(input.to_string()).run())
         };
-        let decisions = [hook("gate-bash"), hook("gate-bash-secrets")];
+        // Both at once, as Claude Code runs them.
+        let decisions = std::thread::scope(|s| {
+            let secrets = s.spawn(|| hook("gate-bash-secrets"));
+            [
+                hook("gate-bash"),
+                secrets.join().expect("gate-bash-secrets"),
+            ]
+        });
         ["deny", "ask", "allow"]
             .into_iter()
             .find(|d| decisions.iter().any(|got| got == d))
@@ -763,9 +847,10 @@ impl BashWorld {
             "tool_name": "Bash",
             "tool_input": { "command": command },
         });
+        let data = self.data(tier);
         ["gate-bash", "gate-bash-secrets"].iter().any(|sub| {
             let run = Invocation::new(&[sub])
-                .plugin_data(self.data.path())
+                .plugin_data(&data)
                 .home(self.home.path())
                 .tier(tier)
                 .stdin(input.to_string())

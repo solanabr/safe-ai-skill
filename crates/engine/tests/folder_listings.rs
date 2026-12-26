@@ -7,39 +7,55 @@
 
 mod common;
 
-use common::{BashWorld, TempDir, Tier};
+use common::{kept, BashWorld, Tier};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// `count` empty files in `dir`, named as the replay found them in a busy temporary folder and in
-/// a build's `deps` folder.
+/// The name of the n-th file of a crowded folder, as the replay found them in a busy temporary
+/// folder and in a build's `deps` folder.
+fn crowd(n: usize) -> String {
+    match n % 100 {
+        0 => format!("kit94.{n:06}"),
+        1 => format!("p1313bash.{n:06}"),
+        2 => format!("stashwt.{n:06}"),
+        3 => format!("rf_mcpexec_wiring-{n:06}"),
+        _ => format!("tmp.{n:06}"),
+    }
+}
+
+/// `count` empty files in `dir`.
 fn crowded(dir: &Path, count: usize) {
     std::fs::create_dir_all(dir).unwrap();
     for n in 0..count {
-        let name = match n % 100 {
-            0 => format!("kit94.{n:06}"),
-            1 => format!("p1313bash.{n:06}"),
-            2 => format!("stashwt.{n:06}"),
-            3 => format!("rf_mcpexec_wiring-{n:06}"),
-            _ => format!("tmp.{n:06}"),
-        };
-        std::fs::File::create(dir.join(name)).unwrap();
+        std::fs::File::create(dir.join(crowd(n))).unwrap();
     }
 }
+
+/// A project with 70,000 files in [`DEPS`], and a keypair and notes among them.
+fn crowded_world(tag: &str) -> BashWorld {
+    let files = kept("crowded-1", 70_003, |n| match n.checked_sub(70_000) {
+        None => (format!("{DEPS}/{}", crowd(n)), String::new()),
+        Some(0) => (format!("{DEPS}/dev-keypair.json"), "[1,2,3]".into()),
+        Some(1) => (format!("{DEPS}/notes.txt"), "notes".into()),
+        Some(_) => (".git/HEAD".into(), "ref: refs/heads/main\n".into()),
+    });
+    BashWorld::in_project(tag, files)
+}
+
+const DEPS: &str = "target/debug/deps";
 
 /// The replay's slow rows say nothing, and each is answered within a second in a release build:
 /// a command that only names files lists nothing, nor does a delete of a pattern in a temporary
 /// folder outside the project.
 #[test]
 fn naming_or_clearing_a_crowded_folder_says_nothing_at_once() {
-    let w = BashWorld::new("crowded");
-    let temp = TempDir::new("crowded-temp");
-    crowded(temp.path(), 70_000);
-    crowded(&w.proj.join("target/debug/deps"), 70_000);
-    let tmp = temp.path().display().to_string();
+    let crowded = crowded_world("crowded");
+    // The same folder is the temporary one of another project.
+    let outside = BashWorld::new("crowded-outside");
+    let tmp = crowded.proj.join(DEPS).display().to_string();
     let env = [("TMPDIR", tmp.as_str())];
     // macOS scans a new binary at its first start.
-    w.verdict(Tier::Relaxed, "ls");
+    outside.verdict(Tier::Relaxed, "ls");
     for command in [
         format!("ls -dt {tmp}/kit94.* | head -1"),
         format!("W=$(ls -dt {tmp}/kit94.* | head -1); echo $W"),
@@ -53,9 +69,13 @@ fn naming_or_clearing_a_crowded_folder_says_nothing_at_once() {
         "stat target/debug/deps/rf_mcpexec_wiring-*".to_string(),
         format!("echo {tmp}/stashwt.*"),
     ] {
+        let (w, env) = match command.contains(&format!(" {DEPS}/")) {
+            true => (&crowded, &[][..]),
+            false => (&outside, &env[..]),
+        };
         let start = Instant::now();
         assert_eq!(
-            w.verdict_with(Tier::Relaxed, &command, &env),
+            w.verdict_with(Tier::Relaxed, &command, env),
             "",
             "{command}"
         );
@@ -89,39 +109,41 @@ fn naming_files_in_a_folder_of_507k_entries_is_answered_at_once() {
 /// that is listed all through it says nothing.
 #[test]
 fn a_read_of_a_pattern_past_the_listing_asks() {
-    let w = BashWorld::new("crowded-read");
-    crowded(&w.proj.join("big"), 70_000);
-    crowded(&w.proj.join("small"), 1_000);
-    for command in ["cat big/kit94.*", "scp big/kit94.* host:"] {
+    let w = crowded_world("crowded-read");
+    for command in [
+        "cat target/debug/deps/kit94.*",
+        "scp target/debug/deps/kit94.* host:",
+    ] {
         assert_eq!(w.verdict(Tier::Relaxed, command), "ask", "{command}");
     }
+    let w = BashWorld::new("crowded-small");
+    crowded(&w.proj.join("small"), 200);
     for command in ["cat small/kit94.*", "scp small/kit94.* host:"] {
         assert_eq!(w.verdict(Tier::Relaxed, command), "", "{command}");
     }
 }
 
 /// A credential store that a pattern matches keeps the credential-dump gate's deny, in a folder of
-/// a few files and in one of 60,000.
+/// a few files and in one of 70,000.
 #[test]
 fn a_credential_store_a_pattern_matches_keeps_its_deny() {
     let w = BashWorld::new("crowded-store");
-    for dir in ["keys", "many"] {
-        std::fs::create_dir_all(w.proj.join(dir)).unwrap();
-        std::fs::write(w.proj.join(dir).join("dev-keypair.json"), "[1,2,3]").unwrap();
-        std::fs::write(w.proj.join(dir).join("notes.txt"), "notes").unwrap();
-    }
-    crowded(&w.proj.join("many"), 60_000);
+    std::fs::create_dir_all(w.proj.join("keys")).unwrap();
+    std::fs::write(w.proj.join("keys/dev-keypair.json"), "[1,2,3]").unwrap();
+    std::fs::write(w.proj.join("keys/notes.txt"), "notes").unwrap();
     std::fs::create_dir_all(w.home.join(".ssh")).unwrap();
     std::fs::write(w.home.join(".ssh/id_rsa"), "k").unwrap();
     for command in [
         "base64 keys/*",
         "zip x.zip keys/*",
         "git add keys/*",
-        "base64 many/dev-*",
         "tar czf x.tgz ~/.ssh/id*",
     ] {
         assert_eq!(w.verdict(Tier::Relaxed, command), "deny", "{command}");
     }
+    let command = "base64 target/debug/deps/dev-*";
+    let crowded = crowded_world("crowded-store-many");
+    assert_eq!(crowded.verdict(Tier::Relaxed, command), "deny", "{command}");
 }
 
 /// Time the two Bash hooks together. The short retry covers a busy runner, and every

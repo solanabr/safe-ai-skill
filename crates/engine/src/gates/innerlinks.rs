@@ -68,9 +68,35 @@ pub(crate) enum Inside<T> {
 pub(crate) fn walk<T>(
     dir: &Path,
     cap: &mut Cap,
+    judge: impl FnMut(&Path) -> Option<T>,
+) -> Inside<T> {
+    walk_links(dir, cap, false, judge)
+}
+
+/// [`walk`] for a reader that follows links: it goes on through a link to another folder, whose own
+/// links such a reader follows too (`small/m` to a plain folder that holds a link to `~/.ssh`).
+/// Each folder links lead to is walked once, and none that is inside `dir` or inside one already
+/// walked, so a circle of links ends.
+pub(crate) fn walk_through<T>(
+    dir: &Path,
+    cap: &mut Cap,
+    judge: impl FnMut(&Path) -> Option<T>,
+) -> Inside<T> {
+    walk_links(dir, cap, true, judge)
+}
+
+fn walk_links<T>(
+    dir: &Path,
+    cap: &mut Cap,
+    through: bool,
     mut judge: impl FnMut(&Path) -> Option<T>,
 ) -> Inside<T> {
     let mut folders = vec![dir.to_path_buf()];
+    // Where the walk has been, as the disk has it.
+    let mut walked: Vec<PathBuf> = Vec::new();
+    if through {
+        walked.extend(crate::localfs::canonicalize(dir));
+    }
     while let Some(folder) = folders.pop() {
         if !cap.room() {
             return past_cap(dir, &mut judge);
@@ -102,6 +128,18 @@ pub(crate) fn walk<T>(
                 }
                 if let Some(found) = judge(&path) {
                     return Inside::Reaches(path, found);
+                }
+                if !through {
+                    continue;
+                }
+                if !crate::localfs::take_lookup() {
+                    return Inside::Unfinished;
+                }
+                let real = crate::localfs::canonicalize(&path).ok();
+                let real = real.filter(|real| crate::localfs::is_dir(real));
+                if let Some(real) = real.filter(|r| !walked.iter().any(|w| r.starts_with(w))) {
+                    walked.push(real);
+                    folders.push(path);
                 }
             }
         }
@@ -195,6 +233,56 @@ mod tests {
             walk(&dir.join("t"), &mut cap, |_| Some(())),
             Inside::Unfinished
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A follower goes on through a link to the links of the folder it leads to, once each, and a
+    /// circle of links ends.
+    #[test]
+    fn a_walk_through_links_goes_into_each_folder_once() {
+        let dir = std::env::temp_dir().join(format!("sas-throughlinks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["t/a/b", "t/c", "far/inner"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let far = dir.join("far");
+        for (link, to) in [
+            ("t/a/b/k", far.clone()),
+            ("t/c/again", far.clone()),
+            ("t/c/inside", far.join("inner")),
+            ("t/c/up", PathBuf::from("..")),
+            ("far/inner/deep", PathBuf::from("/nowhere")),
+            ("far/back", dir.join("t")),
+        ] {
+            std::os::unix::fs::symlink(to, dir.join(link)).unwrap();
+        }
+        let _listings = crate::localfs::Listings::enter();
+        let names = |walked: &mut dyn FnMut(&mut Vec<String>)| {
+            let mut seen = Vec::new();
+            walked(&mut seen);
+            seen.sort();
+            seen
+        };
+        let name = |link: &Path| link.file_name().unwrap().to_string_lossy().into_owned();
+        let through = names(&mut |seen| {
+            let found = walk_through(&dir.join("t"), &mut Cap::default(), |link| {
+                seen.push(name(link));
+                None::<()>
+            });
+            assert_eq!(found, Inside::Nothing);
+        });
+        let count = |what: &str| through.iter().filter(|n| *n == what).count();
+        assert_eq!((count("k"), count("again"), count("up")), (1, 1, 1));
+        assert_eq!((count("back"), count("inside")), (1, 1));
+        assert!((1..=2).contains(&count("deep")), "{through:?}");
+        let within = names(&mut |seen| {
+            let found = walk(&dir.join("t"), &mut Cap::default(), |link| {
+                seen.push(name(link));
+                None::<()>
+            });
+            assert_eq!(found, Inside::Nothing);
+        });
+        assert_eq!(within, ["again", "inside", "k", "up"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
