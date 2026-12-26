@@ -98,10 +98,20 @@ pub(super) fn on_line(parsed: &Parsed) -> bool {
 }
 
 /// Whether a command of the line lets a leading `*`, `?` or `[…]` stand for dotfiles too
-/// ([`dotglob_change`]), for a reader that judges the line at once. A reader that follows the
-/// line's commands in order takes each change as it comes: the last one before a glob wins.
+/// ([`dotglob_change`]), for a reader that judges the line at once: where another command runs while
+/// it is set, or it is set at the end, as a loop's next round starts with it (`shopt -s dotglob; shopt
+/// -u dotglob; rm -rf ?x` sets it for none). A reader that follows the line's commands in order takes
+/// each change as it comes: the last one before a glob wins.
 pub(crate) fn dotglob(commands: &[SimpleCommand]) -> bool {
-    commands.iter().any(|cmd| dotglob_change(cmd) == Some(true))
+    let mut set = false;
+    for cmd in commands {
+        match dotglob_change(cmd) {
+            Some(change) => set = change,
+            None if set => return true,
+            None => {}
+        }
+    }
+    set
 }
 
 /// What `cmd` does to the option that lets a leading `*`, `?` or `[…]` stand for dotfiles too:
@@ -346,9 +356,14 @@ mod tests {
         ] {
             assert_eq!(changes(line), [want], "{line}");
         }
-        let line = crate::context::shell::parse("shopt -s dotglob; shopt -u dotglob");
-        assert!(dotglob(&line.commands));
-        let line = crate::context::shell::parse("shopt -u dotglob; unsetopt globdots");
-        assert!(!dotglob(&line.commands));
+        for (line, want) in [
+            ("shopt -s dotglob; rm ?x; shopt -u dotglob", true),
+            ("rm ?x; shopt -s dotglob", true),
+            ("shopt -s dotglob; shopt -u dotglob; rm ?x", false),
+            ("shopt -u dotglob; unsetopt globdots", false),
+        ] {
+            let parsed = crate::context::shell::parse(line);
+            assert_eq!(dotglob(&parsed.commands), want, "{line}");
+        }
     }
 }

@@ -1491,7 +1491,10 @@ fn opened_words(cmd: &SimpleCommand, written: &[&Word]) -> Vec<(Word, bool)> {
     let args = cmd.words.get(1..).unwrap_or_default();
     let code = shell::interpreter_at(&cmd.words).is_some();
     let mut out: Vec<(Word, bool)> = Vec::new();
-    for word in args.iter().chain(written.iter().copied()) {
+    let slugs = repository_names(cmd);
+    let paths = args.iter().enumerate();
+    let paths = paths.filter_map(|(at, word)| (!slugs.contains(&at)).then_some(word));
+    for word in paths.chain(written.iter().copied()) {
         out.push((word.clone(), whole(word)));
         if let Some((_, value)) = word.text.split_once('=').filter(|(_, v)| v.contains('/')) {
             let value = value.to_string();
@@ -1520,6 +1523,27 @@ fn opened_words(cmd: &SimpleCommand, written: &[&Word]) -> Vec<(Word, bool)> {
         .iter()
         .filter(|f| !args.iter().any(|w| w.text == f.text));
     out.extend(attached.map(|folder| (folder.clone(), true)));
+    out
+}
+
+/// The arguments of a `gh`, by their numbers, that name a repository on GitHub and no path: the
+/// value of `--repo` or `-R`, and what `gh api` and `gh repo` are given (`gh repo view owner/name`).
+fn repository_names(cmd: &SimpleCommand) -> Vec<usize> {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    if cmd.program() != "gh" {
+        return Vec::new();
+    }
+    let text = |at: usize| args.get(at).map_or("", |word| word.text.as_str());
+    let named = (0..args.len()).filter(|&at| {
+        let before = at.checked_sub(1).map_or("", text);
+        matches!(before, "--repo" | "-R") || text(at).starts_with("--repo=")
+    });
+    let mut out: Vec<usize> = named.collect();
+    match (text(0), text(1)) {
+        ("api", _) => out.push(1),
+        ("repo", "view" | "clone" | "fork" | "edit" | "list" | "sync") => out.push(2),
+        _ => {}
+    }
     out
 }
 
@@ -2440,7 +2464,9 @@ fn linked_places(
     let dynamic = word.dynamic && any_names && word.text.contains('/');
     if let Some(read) = &unset {
         texts.clear();
-        let read = read.iter().map(|text| Word::spelled(text));
+        // `"$A"/{tier,x}.json` is a word for each name in the braces.
+        let read = read.iter().flat_map(|text| targets::braces(text));
+        let read = read.map(|text| Word::spelled(&text));
         for text in read.flat_map(|word| scope.texts(&word)) {
             places.extend(at(&text.text, Below::Unset));
             let after = after_unset(&text.text);
@@ -2473,6 +2499,9 @@ fn linked_places(
             names_ours(last, Below::Link, protected)
                 && (removes_all(last) || !may_be_any(&rest, protected))
         };
+        // As below a name nothing sets: `rm -rf "$(cat d.txt)"/.claude/plugins`.
+        let folders = any.rests.iter().filter(|_| takes.removes);
+        removed.extend(folders.flat_map(|rest| in_config_folders(rest, any_names, protected)));
         let any = any.rests.iter().filter(stateful);
         rests.extend(any.map(|rest| (PathBuf::from(rest), Below::Printed)));
     } else if unknown {
@@ -8500,12 +8529,18 @@ impl Places {
     }
 
     /// `raw`, with a `$PWD` it starts with as `.` once the line has changed directory: where the
-    /// line is by then ([`from_here`]), which `vars` does not follow.
+    /// line is by then ([`from_here`]), which `vars` does not follow. `$(pwd)` is `$PWD`.
     fn after_cd<'r>(&self, raw: &'r str) -> Cow<'r, str> {
-        let moved = self.unknown || self.known.len() > 1;
-        match from_here(raw).filter(|_| moved) {
-            Some(here) => Cow::Owned(here),
+        let printed = ["$(pwd)", "`pwd`"].iter();
+        let printed = printed.filter_map(|pwd| raw.strip_prefix(pwd)).next();
+        let raw = match printed {
+            Some(rest) => Cow::Owned(format!("$PWD{rest}")),
             None => Cow::Borrowed(raw),
+        };
+        let moved = self.unknown || self.known.len() > 1;
+        match from_here(&raw).filter(|_| moved) {
+            Some(here) => Cow::Owned(here),
+            None => raw,
         }
     }
 
@@ -11028,7 +11063,10 @@ const OUTSIDE_SOURCES: &[&str] = &[
 /// heredoc, `cargo vendor` or a filter reading one of those writes is on the line. `heredoc`:
 /// the line has one.
 fn writes_unseen_text(parsed: &shell::Parsed, heredoc: bool) -> bool {
-    parsed.substitution || writes_others_text(parsed, heredoc)
+    // The folder the line is in is no text from elsewhere: `echo x >> "$(pwd)"/.zshrc`.
+    let others = parsed.source.replace("$(pwd)", "").replace("`pwd`", "");
+    let substitutes = others.contains(['`', '(']);
+    (parsed.substitution && substitutes) || writes_others_text(parsed, heredoc)
 }
 
 /// [`writes_unseen_text`], but for what a substitution puts in a text of the line's.

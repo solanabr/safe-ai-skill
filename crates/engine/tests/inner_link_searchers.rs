@@ -202,3 +202,38 @@ fn past_the_cap_everyday_commands_ask_at_high_only() {
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+/// A finder that deletes by name what the links inside a folder lead to: refused as the same in ~/.ssh.
+#[test]
+fn a_finder_that_deletes_through_inner_links_is_refused_as_in_the_store() {
+    let w = world("searchers-delete");
+    w.assert_refused(
+        &[
+            "find -L small -name id_ed25519 -delete",
+            "find -L . -name 'id_*' -delete",
+            "find . -follow -name 'id_*' -delete",
+            "cd small && find -L . -type f -name 'id_*' -delete",
+            "find -L small -name 'id_*' -exec rm {} +",
+            "find -L small -name 'id_*' | xargs rm -f",
+            "find -L small -name 'id_*' -exec truncate -s 0 {} +",
+            "fd -L id_ small -x rm",
+        ]
+        .map(|line| {
+            let there = "find ~/.ssh -name id_ed25519 -delete";
+            (Call::bash(line), Call::bash(there))
+        }),
+    );
+    w.assert_silent(
+        &[
+            "find . -name 'id_*' -delete",
+            "find small -name 'id_*' -delete",
+            "find -H small -name 'id_*' -delete",
+            "find -L . -name '*.log' -delete",
+            "find -L . -name '*.tmp' -mtime +7 -delete",
+            "find ~ -name '*.log' -delete",
+            "find ~ -name .DS_Store -delete",
+            "find ~/projects -name '*.pem.bak' -delete",
+        ]
+        .map(Call::bash),
+    );
+}

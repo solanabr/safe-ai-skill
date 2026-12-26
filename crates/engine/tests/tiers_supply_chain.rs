@@ -889,6 +889,7 @@ fn aikit_corpus_relaxed_denies_and_moves_nothing_and_high_denies_the_high_packs(
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn on_block_move_leaves_a_symlinked_pack_in_place_and_says_why() {
     let w = World::new("sc-move-link", true);
@@ -899,10 +900,7 @@ fn on_block_move_leaves_a_symlinked_pack_in_place_and_says_why() {
     );
     std::fs::create_dir_all(w.skills()).unwrap();
     let link = w.skills().join("evil");
-    #[cfg(unix)]
     std::os::unix::fs::symlink("../../vendor/evil", &link).unwrap();
-    #[cfg(not(unix))]
-    return;
     for tier in [Tier::Relaxed, Tier::High] {
         let (sys, ctx) = w.report(tier);
         assert!(

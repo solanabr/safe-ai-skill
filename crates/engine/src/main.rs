@@ -53,6 +53,7 @@ const EXIT_NO_DESCRIPTORS: u8 = 71;
 
 /// How many more files a hook must be able to hold open at once: a file and the directory it is
 /// read from, and one more for a pipe or a file a check opens beside them.
+#[cfg(unix)]
 const SPARE_DESCRIPTORS: usize = 3;
 
 /// The subcommands that only run as a client's hook, besides [`DEADLINE_GATES`], `verify session`

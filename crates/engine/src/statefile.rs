@@ -107,9 +107,11 @@ pub fn load<T: DeserializeOwned + Default>(dir: &DataDir, name: &str) -> Loaded<
         Envelope::Bad => return Loaded::Tampered,
         Envelope::Good { gen, body } => (gen, body),
     };
-    // The folder's first store ran between the two reads.
-    if matches!(index, Envelope::Missing) {
-        index = read_index(&dir.path);
+    // The file's first store may have run between the two reads: the index lists it last.
+    let lists =
+        |index: &Envelope| matches!(index, Envelope::Good { body, .. } if body.get(name).is_some());
+    if !lists(&index) {
+        index = settled_index(&dir.path);
     }
     let Envelope::Good { body: index, .. } = index else {
         return Loaded::Tampered;
@@ -154,14 +156,17 @@ pub fn listed(dir: &DataDir, name: &str) -> Option<bool> {
 /// the index, all under [`STATE_LOCK`], and a hook that starts beside it would take a key without an
 /// index for a deleted one.
 fn read_index(dir: &Path) -> Envelope {
-    const FIRST_STORE: Duration = Duration::from_millis(500);
     match read_envelope(dir, GEN_INDEX) {
-        Envelope::Missing if !absent(&dir.join(KEY_FILE)) => {
-            drop(FileLock::acquire_within(dir, STATE_LOCK, FIRST_STORE));
-            read_envelope(dir, GEN_INDEX)
-        }
+        Envelope::Missing if !absent(&dir.join(KEY_FILE)) => settled_index(dir),
         found => found,
     }
+}
+
+/// The index of `dir` after the store that is running there, if one is.
+fn settled_index(dir: &Path) -> Envelope {
+    const ONE_STORE: Duration = Duration::from_millis(500);
+    drop(FileLock::acquire_within(dir, STATE_LOCK, ONE_STORE));
+    read_envelope(dir, GEN_INDEX)
 }
 
 /// What [`read_envelope`] found.
@@ -1082,12 +1087,22 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(60));
             let ledger_text = serde_json::to_value(crate::spend::initial_ledger()).unwrap();
             publish(&dir.path, &key, crate::spend::SPEND_FILE, &ledger_text).unwrap();
+            // Here the index is there and lists no grants.json yet.
+            let late = s.spawn(|| load::<Demo>(&dir, "grants.json"));
+            std::thread::sleep(Duration::from_millis(5));
             let demo_text = serde_json::to_value(demo()).unwrap();
             publish(&dir.path, &key, "grants.json", &demo_text).unwrap();
             drop(held);
+            // Not there yet or there, never forged.
+            for read in [loaded, late] {
+                let read = read.join().unwrap();
+                assert!(
+                    [Loaded::Missing, Loaded::Valid(demo())].contains(&read),
+                    "{read:?}"
+                );
+            }
             assert_eq!(ledger.join().unwrap(), crate::spend::LedgerState::Valid);
             assert_eq!(listed.join().unwrap(), Some(false));
-            assert_eq!(loaded.join().unwrap(), Loaded::Valid(demo()));
         });
         // A key that stays without an index is still a deleted one.
         std::fs::remove_file(dir.path.join(GEN_INDEX)).unwrap();

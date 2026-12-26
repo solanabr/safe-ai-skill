@@ -134,7 +134,7 @@ fn narrowed() -> Vec<Call> {
 /// For the wallet: a depth bound it is past, and an earlier branch that keeps it.
 fn narrowed_around_the_wallet() -> Vec<Call> {
     [
-        "find ~ -maxdepth 2 -name '*.json' -delete",
+        "find ~ -maxdepth 1 -name '*.json' -delete",
         "find ~ \\( -name '*.pyc' -o -name '*.bak' \\) -delete",
         "find ~ -name id.json -print -o -name '*.bak' -delete",
         "find \"$TMPDIR\" -name x , -delete",
@@ -182,9 +182,9 @@ fn an_expression_that_keeps_the_wallet_in_every_deleting_branch_stays_silent() {
     w.assert_off_silent(&narrowed_around_the_wallet());
 }
 
-/// `find -L` over a tree of 40,000 files, more than the run's lookups: with a test that could
-/// match a protected name the reader walks it for links and, once the lookups run out, takes it at
-/// its worst; with tests that match nothing protected it does not walk at all.
+/// `find -L` over a tree of 40,000 files, more than the run's lookups: with a test that could match
+/// a protected name the reader walks it for links and, once the lookups run out, is silent at
+/// Relaxed and asks from Medium; with tests that match nothing protected it does not walk at all.
 #[test]
 fn find_l_over_a_large_tree_decides_within_the_run_lookups() {
     let w = world("expr-large");
@@ -194,18 +194,22 @@ fn find_l_over_a_large_tree_decides_within_the_run_lookups() {
     let big = big.path().display();
     // The hook's first run after a build is slow on its own: not what the reader costs.
     w.decide(DECIDING[0], &Call::bash("true"));
-    let timed = |line: &str| {
+    let timed_at = |setting: usize, line: &str| {
         let started = std::time::Instant::now();
-        let (got, why) = w.decide(DECIDING[0], &Call::bash(line));
+        let (got, why) = w.decide(DECIDING[setting], &Call::bash(line));
         let took = started.elapsed();
         println!("{got:<5} {:>6} ms  {line}", took.as_millis());
         (got, why, took)
     };
+    let timed = |line: &str| timed_at(0, line);
     let (got, why, _) = timed(&format!("find -L {big} -name '*.pyc' -delete"));
     assert!(got.is_empty(), "{why}");
     let (got, why, _) = timed(&format!("find {big} -name tier.json -delete"));
     assert!(got.is_empty(), "{why}");
-    let (got, why, took) = timed(&format!("find -L {big} -name tier.json -delete"));
-    assert_eq!(got, "deny", "{why}");
-    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    for (setting, want) in [(0, ""), (1, "ask")] {
+        let line = format!("find -L {big} -name tier.json -delete");
+        let (got, why, took) = timed_at(setting, &line);
+        assert_eq!(got, want, "{why}");
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
 }

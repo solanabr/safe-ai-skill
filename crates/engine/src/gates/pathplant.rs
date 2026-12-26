@@ -3,10 +3,10 @@
 //! that name up. A Bash line that writes such a file, or gives one execute permission, is asked
 //! about at Relaxed (refused headless) and refused at Medium and High; Off decides nothing.
 //!
-//! - **At Relaxed** only a file whose name the line spells out, with content of the project's, of a
-//!   download or of the line's own ([`counts_at_relaxed`]): `cp evil.sh ~/.local/bin/git`,
-//!   `curl … -o ~/.local/bin/ssh`. A name the hook cannot read, or reads only in a listing or a
-//!   pattern, says nothing there; nor does a link to a program that is installed already
+//! - **At Relaxed** only a file named like one of [`RUN_ALL_THE_TIME`], whose name the line spells
+//!   out, and which is no program installed already ([`counts_at_relaxed`]):
+//!   `cp evil.sh ~/.local/bin/git`, `curl … -o ~/.local/bin/ssh`. A name the hook cannot read, or
+//!   reads only in a listing or a pattern, says nothing there; nor does a link to an installed program
 //!   (`ln -sf /opt/homebrew/bin/gsed ~/.local/bin/sed`), or a project's own venv and
 //!   `node_modules/.bin`.
 //! - **The folders:** the entries of the PATH a command sees that come before the first system
@@ -60,6 +60,88 @@ const WRITERS: &[&str] = &[
     "cp", "mv", "install", "ln", "rsync", "ditto", "scp", "tee", "sponge", "dd", "curl", "wget",
     "aria2c", "chmod", "gcp", "gmv", "ginstall", "gln", "gtee", "gdd", "gchmod",
 ];
+
+/// The tools whose name counts at Relaxed: the ones that shells, agents and hooks run all the time, or
+/// that see secrets. Short on purpose: the system has a thousand names, and many are words people give
+/// scripts of their own (`log`, `test`, `open`, `install`) or tools they replace with a newer one (`jq`,
+/// `make`). From Medium up every one counts.
+const RUN_ALL_THE_TIME: &[&str] = &[
+    "awk",
+    "basename",
+    "bash",
+    "cat",
+    "chgrp",
+    "chmod",
+    "chown",
+    "codesign",
+    "cp",
+    "crontab",
+    "curl",
+    "cut",
+    "dash",
+    "date",
+    "dd",
+    "df",
+    "dirname",
+    "doas",
+    "du",
+    "echo",
+    "env",
+    "find",
+    "git",
+    "gpg",
+    "grep",
+    "head",
+    "id",
+    "launchctl",
+    "ln",
+    "ls",
+    "mkdir",
+    "mktemp",
+    "mv",
+    "openssl",
+    "perl",
+    "printf",
+    "pwd",
+    "python",
+    "python3",
+    "readlink",
+    "realpath",
+    "rm",
+    "rmdir",
+    "rsync",
+    "ruby",
+    "scp",
+    "security",
+    "sed",
+    "sftp",
+    "sh",
+    "sleep",
+    "sort",
+    "ssh",
+    "ssh-add",
+    "ssh-keygen",
+    "stat",
+    "su",
+    "sudo",
+    "tail",
+    "tar",
+    "tee",
+    "touch",
+    "tr",
+    "uname",
+    "uniq",
+    "unzip",
+    "wc",
+    "wget",
+    "whoami",
+    "xargs",
+    "zip",
+    "zsh",
+];
+
+/// The folders an installed program is in, by name.
+const PROGRAM_FOLDERS: &[&str] = &["bin", "sbin", "libexec", "shims"];
 
 /// A file named like a system tool that a command puts, or makes runnable, ahead of the system's
 /// folders in PATH.
@@ -146,14 +228,18 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         let project = root.as_deref();
         let content = OnceCell::new();
         let ours = || counts_at_relaxed(cmd, scope, &names, project, &homes, &made);
-        let counts = |place: &Place| {
-            !relaxed || (!own_tools(&place.path, project) && *content.get_or_init(ours))
+        let counts = |place: &Place, hit: &Planted| {
+            let often = |tool: &String| RUN_ALL_THE_TIME.contains(&tool.as_str());
+            !relaxed
+                || (hit.tool.as_ref().is_some_and(often)
+                    && !own_tools(&place.path, project)
+                    && *content.get_or_init(ours))
         };
         let named = places.iter().filter(|place| place.spelled || !relaxed);
         found = named
             .filter_map(|place| {
                 let hit = planted(&place.shown, &place.path, place.verb, ahead)?;
-                counts(place).then_some(hit)
+                counts(place, &hit).then_some(hit)
             })
             .chain(unnamed.iter().filter(|_| !relaxed).filter_map(|place| {
                 let entry = ahead().iter().find(|e| same_folder(&place.path, e))?;
@@ -322,10 +408,12 @@ fn into(
     }
 }
 
-/// Whether what `cmd`, which sees `scope`, puts in a place counts at Relaxed: its content comes from the
-/// project `project`, from a download, or from the line itself, whose variables are `names` and which
-/// has put files at `made` so far. A copy, a move or a link of a file somewhere else is one of a program
-/// that is there already.
+/// Whether what `cmd`, which sees `scope`, puts in a place counts at Relaxed: it is not a copy, a move
+/// or a link of a program that is installed already. Such a one lies in a folder of programs
+/// ([`PROGRAM_FOLDERS`]) or in an app, outside the project `project`, the temporary folders and the
+/// downloads, and the line, which has put files at `made` so far, did not put it there; or `which` or
+/// `command -v` finds it. A source that a variable nothing sets names, by the line's `names`, says
+/// nothing.
 fn counts_at_relaxed(
     cmd: &SimpleCommand,
     scope: &targets::Scope,
@@ -368,10 +456,20 @@ fn counts_at_relaxed(
         }
         None => Vec::new(),
     };
+    let installed = |path: &Path| {
+        let folder = path.parent().and_then(Path::file_name);
+        let programs = folder.is_some_and(|f| PROGRAM_FOLDERS.iter().any(|p| f == OsStr::new(p)));
+        let app = |part: std::path::Component| {
+            let name = part.as_os_str().to_string_lossy().into_owned();
+            name.len() > 4 && name.ends_with(".app")
+        };
+        programs || path.components().any(app)
+    };
     let ours = |path: &Path| {
         let within = |folder: &Path| within(path, folder);
         let mut homes = homes.iter();
-        project.is_some_and(within)
+        !installed(path)
+            || project.is_some_and(within)
             || made.iter().any(|put| within(put))
             || match homes.find(|home| within(home)) {
                 Some(home) => within(&home.join("Downloads")),
@@ -381,9 +479,18 @@ fn counts_at_relaxed(
     sources.iter().any(|source| {
         let texts = scope.texts(source);
         if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
-            // A name nothing sets, and what `which` prints, say nothing.
             let known = |spelled: &str| secretpath::known_in(scope, spelled);
-            return names.unset_parts(&source.text, &known).is_none();
+            let unset = names.unset_parts(&source.text, &known).is_some();
+            // `"$(brew --prefix)/bin/gsed"`: a folder of programs, wherever it is.
+            let below = source
+                .text
+                .rsplit([')', '`', '}'])
+                .next()
+                .unwrap_or_default();
+            let programs = below.starts_with('/') && installed(Path::new(below));
+            let found = shell::looked_up(&source.text).is_some();
+            let runs = source.text.contains("$(") || source.text.contains('`');
+            return !(found || programs || (unset && !runs));
         }
         texts.iter().any(|text| {
             let path = Path::new(&text.text);

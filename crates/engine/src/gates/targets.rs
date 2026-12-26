@@ -7651,6 +7651,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_path_is_read_as_its_text_folds_and_as_the_kernel_takes_it() {
         let base = std::env::temp_dir().join(format!("sas-readings-{}", std::process::id()));

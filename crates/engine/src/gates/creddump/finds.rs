@@ -265,6 +265,26 @@ pub(super) fn reads_stores(command: &str, cwd: &Path) -> Option<(String, Matched
     places.what(&reach)
 }
 
+/// A finder of the line `command`, run in `cwd`, that deletes a file of such a place by its name
+/// (`find -L . -name 'id_*' -delete`, with a link to an SSH folder below): what `rm` of that file is.
+pub(super) fn deletes_stores(command: &str, cwd: &Path) -> Option<(String, Matched)> {
+    if !finddelete::may_act(command) {
+        return None;
+    }
+    // One that is not there is not lost.
+    let mut places = Places::read(false);
+    for target in &mut places.targets {
+        let root = &target.root;
+        let there = |file: &String| crate::localfs::symlink_metadata(root.join(file)).is_ok();
+        target.files.retain(there);
+    }
+    let home = places.home.as_deref();
+    let reach = places.ask(|targets, reading| {
+        finddelete::line_could_delete(command, Some(cwd), home, targets, reading)
+    })?;
+    places.what(&reach)
+}
+
 /// What the finder `cmd` prints of a guarded place, for a reader of the names to open, run in each
 /// of `cwds`. Only where it starts at or above one, or goes through the links inside its starts:
 /// `None` says it prints none there, whatever its start.

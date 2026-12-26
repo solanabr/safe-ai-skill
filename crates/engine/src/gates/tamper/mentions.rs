@@ -437,7 +437,29 @@ pub(super) fn without_patterns(command: &str) -> Cow<'_, str> {
     }
     let texts = parsed.commands.iter().filter(|cmd| !starts_filter(cmd));
     let texts = texts.flat_map(Texts::of).map(|(_, text)| text.to_string());
-    replace(command, texts.collect())
+    let left_out = parsed.commands.iter().flat_map(left_out);
+    replace(command, texts.chain(left_out).collect())
+}
+
+/// What a finder leaves out by a name or a path (`find . -not -path './x/*'`): it hands none of that
+/// on. What it does hand on is the find reader's ([`crate::gates::finddelete`]).
+fn left_out(cmd: &SimpleCommand) -> Vec<String> {
+    const TESTS: &[&str] = &[
+        "-path",
+        "-ipath",
+        "-wholename",
+        "-iwholename",
+        "-name",
+        "-iname",
+    ];
+    if crate::gates::finddelete::Finder::read(cmd).is_none() {
+        return Vec::new();
+    }
+    let not = |w: &Word| matches!(w.text.as_str(), "-not" | "!" | "\\!");
+    let tests = cmd.words.windows(3).filter(|w| {
+        not(&w[0]) && TESTS.contains(&w[1].text.as_str()) && w[2].quoted && !w[2].dynamic
+    });
+    tests.map(|w| w[2].text.clone()).collect()
 }
 
 /// `rg --pre x`

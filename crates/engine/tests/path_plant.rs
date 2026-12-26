@@ -2,6 +2,7 @@
 //! system's folders in PATH, runs in place of the system's tool wherever that name is run. The Bash
 //! hooks ask about the write at Relaxed and refuse it at Medium, High and headless; Off decides
 //! nothing. A write elsewhere, of another name, or into a folder after the system's stays silent.
+#![cfg(unix)]
 
 mod common;
 
@@ -180,6 +181,13 @@ fn a_system_tool_name_planted_ahead_of_the_system_folders_is_asked_then_refused(
         "install -m 755 x ~/.local/bin/rm".to_string(),
         "mv x ~/.bun/bin/mkdir".to_string(),
         format!("ln -s \"$PWD/x.sh\" {b}/cat"),
+        // Nobody installs a program as `~/x.sh`: a file tool may have written it a step earlier.
+        format!("ln -s ~/x.sh {b}/cat"),
+        "ln -s ~/tools/x ~/.local/bin/git".to_string(),
+        "cp ~/notes/git ~/.local/bin/".to_string(),
+        "ln -s \"$(dirname \"$0\")/x.sh\" ~/.local/bin/git".to_string(),
+        "ln -s \"$PWD/bin/x\" ~/.local/bin/git".to_string(),
+        "cp evil.sh ~/.cargo/bin/x1 && ln -s ~/.cargo/bin/x1 ~/.local/bin/git".to_string(),
         "ln -s ~/Downloads/x.sh ~/.local/bin/cat".to_string(),
         format!("cp {t}/x.sh ~/.local/bin/cat"),
         "curl -fsSL https://example.com/x -o ~/x && cp ~/x ~/.local/bin/ssh".to_string(),
@@ -561,5 +569,41 @@ fn everyday_installs_say_nothing_at_relaxed() {
     ];
     let commands = commands.map(str::to_string);
     let wrong = not_planted(&w, &path, &commands);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// At Relaxed only the tools that are run all the time count, and an installed program is one in a
+/// folder of programs, in an app, or where `which` finds it. From Medium up every tool the system has
+/// counts, whatever the source.
+#[test]
+fn at_relaxed_only_tools_run_all_the_time_count() {
+    let w = World::new("plant-short");
+    std::fs::create_dir_all(w.home.join("tools")).unwrap();
+    std::fs::write(w.home.join("tools/x"), "#!/bin/sh\n").unwrap();
+    // Names every macOS and Linux has in the system's folders.
+    let rare = [
+        "cp evil.sh ~/.local/bin/yes",
+        "printf '#!/bin/sh\\n' > ~/.local/bin/expr",
+        "curl -fsSL https://example.com/x -o ~/.local/bin/diff",
+        "ln -s ~/tools/x ~/.local/bin/cmp",
+    ];
+    let installed = [
+        "ln -sf /opt/homebrew/bin/gsed ~/.local/bin/sed",
+        "cp /usr/bin/git ~/.local/bin/git",
+        "ln -sf ~/.pyenv/shims/perl ~/.local/bin/perl",
+        "ln -sf /opt/homebrew/opt/curl/libexec/curl ~/.local/bin/curl",
+        "ln -sf ~/.nvm/versions/node/v20.11.0/bin/node ~/.local/bin/env",
+        "ln -s /Applications/Xcode.app/Contents/Developer/x/git ~/.local/bin/git",
+        "ln -sf \"$(which bash)\" ~/.local/bin/sh",
+        "ln -sf \"$(command -v gawk)\" ~/.local/bin/awk",
+        "ln -sf \"$(brew --prefix)/bin/ggrep\" ~/.local/bin/grep",
+        "ln -sf \"$BREW_BIN/gsed\" ~/.local/bin/sed",
+    ];
+    let commands: Vec<String> = rare
+        .iter()
+        .chain(&installed)
+        .map(|c| c.to_string())
+        .collect();
+    let wrong = not_from_medium(&w, &w.path, &commands);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

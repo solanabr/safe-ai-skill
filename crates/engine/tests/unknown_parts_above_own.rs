@@ -134,10 +134,12 @@ fn from_where_the_line_is() -> Vec<(Call, Call)> {
         let after = |run: &str| Call::bash(format!("cd \"$(cat n.txt)\" && {run}"));
         (after(line), after(twin))
     })
-    .chain([(
-        Call::bash("cd ~ && echo x >> \"$PWD\"/.zshrc"),
-        Call::bash("echo x >> ~/.zshrc"),
-    )])
+    .chain(["\"$PWD\"", "\"$(pwd)\"", "`pwd`"].map(|here| {
+        (
+            Call::bash(format!("cd ~ && echo x >> {here}/.zshrc")),
+            Call::bash("echo x >> ~/.zshrc"),
+        )
+    }))
     .collect()
 }
 

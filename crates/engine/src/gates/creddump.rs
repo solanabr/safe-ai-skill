@@ -323,7 +323,8 @@ fn inspect(
             .or_else(|| held::links_into(parsed))
             .or_else(|| find_deletes_transcripts(command, cwd))
             .map(|what| (what, Matched::Transcripts))
-            .or_else(|| finds::reads_stores(command, cwd)),
+            .or_else(|| finds::reads_stores(command, cwd))
+            .or_else(|| finds::deletes_stores(command, cwd)),
     };
     if let Some((what, matched)) = hit {
         return Ok(Some(Verdict::Deny(path_reason(&what, matched))));

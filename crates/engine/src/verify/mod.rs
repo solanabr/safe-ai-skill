@@ -9206,7 +9206,7 @@ mod scanner_state_tests {
                 fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
             }
             #[cfg(not(unix))]
-            let _ = mode;
+            let _ = (mode, &locked);
         };
         lock_up(0o000);
         // First found gone: kept, as are their v1 claims.
