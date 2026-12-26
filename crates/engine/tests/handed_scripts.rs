@@ -612,33 +612,32 @@ fn code_that_anchor_and_zx_run_is_read_as_node_reads_it() {
         &["anchor run test -- --grep 'transfers SOL'"],
     );
     // `anchor shell` is Node's REPL, and zx reads JavaScript too: their code is judged as Node's,
-    // which asks where it runs a solana-family program.
+    // which judges a program the code starts by its line typed: the transfer on mainnet is refused.
+    // zx's `$` runs its command too; Node's own has none.
     let w = world("node-code");
     let transfer = format!("solana transfer {TO} 5 -um");
-    // Node itself (`node -e`, its standard input) also judges a program the code starts by its
-    // line typed: the transfer on mainnet is refused there.
     let typed = w.verdict(Tier::Relaxed, &transfer);
     assert_eq!(typed, "deny", "{transfer}");
-    for (code, want, by_node) in [
+    for (code, by_node, by_zx) in [
         (
             format!("require(\"child_process\").execSync(\"{transfer}\")"),
-            "ask",
+            "deny",
             "deny",
         ),
-        (format!("await $`{transfer}`"), "ask", "ask"),
+        (format!("await $`{transfer}`"), "ask", "deny"),
         ("console.log(1)".to_string(), "", ""),
     ] {
-        for line in [format!("echo '{code}' | node"), format!("node -e '{code}'")] {
-            assert_eq!(w.verdict(Tier::Relaxed, &line), by_node, "{line}");
-        }
         for line in [
+            format!("echo '{code}' | node"),
+            format!("node -e '{code}'"),
             format!("echo '{code}' | anchor shell"),
             format!("anchor shell <<< '{code}'"),
             format!("anchor shell <<'EOF'\n{code}\nEOF"),
-            format!("npx zx <<< '{code}'"),
         ] {
-            assert_eq!(w.verdict(Tier::Relaxed, &line), want, "{line}");
+            assert_eq!(w.verdict(Tier::Relaxed, &line), by_node, "{line}");
         }
+        let line = format!("npx zx <<< '{code}'");
+        assert_eq!(w.verdict(Tier::Relaxed, &line), by_zx, "{line}");
     }
 }
 

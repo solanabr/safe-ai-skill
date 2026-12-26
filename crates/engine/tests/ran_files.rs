@@ -790,8 +790,13 @@ fn a_wallet_sent_from_a_umi_identity_or_an_anchor_wallet_is_denied() {
             format!("{anchor}const {{ payer }} = new Wallet(kp);\n{}", post("payer.secretKey")),
         ),
     ];
+    // The identity holds the secret key, so printing it shows the key, as the same code typed does:
+    // a finding.
+    let shown = [(
+        "w/umi_print.js",
+        format!("{umi}umi.use(keypairIdentity(kp));\nconsole.log(umi.identity);\n{rpc}"),
+    )];
     let kept = [
-        ("w/umi_print.js", format!("{umi}umi.use(keypairIdentity(kp));\nconsole.log(umi.identity);\n{rpc}")),
         (
             "w/umi_transfer.js",
             format!("{umi}umi.use(keypairIdentity(kp));\nconsole.log(umi.identity.publicKey);\n\
@@ -809,6 +814,7 @@ fn a_wallet_sent_from_a_umi_identity_or_an_anchor_wallet_is_denied() {
     let written: Vec<(&str, &str)> = sent
         .iter()
         .chain(&kept)
+        .chain(&shown)
         .map(|(n, t)| (*n, t.as_str()))
         .collect();
     let w = World::new("wrapped-wallet", &[], &written);
@@ -817,6 +823,11 @@ fn a_wallet_sent_from_a_umi_identity_or_an_anchor_wallet_is_denied() {
     };
     let mut wrong = misses(&w, ["deny"; 3], &lines(&sent));
     wrong.extend(misses(&w, SILENT, &lines(&kept)));
+    wrong.extend(misses_both(
+        &w,
+        (["ask", "ask", "deny"], ["deny"; 3]),
+        &lines(&shown),
+    ));
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
@@ -4200,9 +4211,10 @@ fn scripts_that_sign_with_the_wallet_or_give_it_to_a_solana_cli_stay_silent() {
         wrong.extend(misses_both(&w, want, &lines));
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    // The session sees typed code's output. A copy or an untrusted check that shows the wallet
-    // stays denied. The devnet CLI keeps its typed ask at High.
-    let shown = ["q/backup.py", "q/spelled_sign.js"];
+    // The session sees typed code's output. A copy that shows the wallet stays denied; a check that
+    // only answers whether it is there shows none of it, however else the code spells the file. The
+    // devnet CLI keeps its typed ask at High.
+    let shown = ["q/backup.py"];
     let typed = |pick: &dyn Fn(&str) -> bool| -> Vec<String> {
         scripts
             .iter()

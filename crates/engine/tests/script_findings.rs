@@ -1,0 +1,461 @@
+//! The lines of the scripts a line runs that would be refused typed for what cannot be had back:
+//! the home folder and its folders, safe-ai-skill's own files and Claude Code's transcripts, the
+//! default wallet and keypairs. A finding asks at Relaxed and Medium and is denied at High and in a
+//! headless run, named by the file and its line. A line the code makes at run time is not judged,
+//! nor is anything only asked about typed.
+
+mod common;
+
+use common::{decision_label, Invocation, TempDir, Tier};
+
+/// A home with documents, a default wallet and the plugin's data folder in its config, and a
+/// project whose files are all new.
+struct World {
+    home: TempDir,
+    proj: TempDir,
+    data: TempDir,
+}
+
+impl World {
+    fn new(tag: &str) -> World {
+        let world = World {
+            home: TempDir::new(&format!("{tag}-home")),
+            proj: TempDir::new(&format!("{tag}-proj")),
+            data: TempDir::new(&format!("{tag}-data")),
+        };
+        std::fs::create_dir_all(world.proj.join(".git")).unwrap();
+        for (path, text) in [
+            ("Documents/a.txt", "x\n"),
+            (".config/solana/id.json", "[1,2,3]\n"),
+            (".claude/plugins/data/safe-ai-skill-stbr/keep.txt", "x\n"),
+        ] {
+            let path = world.home.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        world
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.proj.join(name), text).unwrap();
+    }
+
+    /// The stricter decision of the two Bash hooks on `command`, and its reason.
+    fn decide(&self, tier: Tier, headless: bool, command: &str) -> (String, String) {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": self.proj.path(),
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        let rank = |label: &str| {
+            ["", "allow", "ask", "deny"]
+                .iter()
+                .position(|l| *l == label)
+        };
+        let mut best = (String::new(), String::new());
+        for sub in ["gate-bash", "gate-bash-secrets"] {
+            let run = Invocation::new(&[sub])
+                .plugin_data(self.data.path())
+                .home(self.home.path())
+                .tier(tier)
+                .headless(headless)
+                .stdin(input.to_string())
+                .run();
+            let label = decision_label(&run);
+            if rank(&label) > rank(&best.0) {
+                let reason = run.json()["hookSpecificOutput"]["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                best = (label, reason);
+            }
+        }
+        best
+    }
+}
+
+/// Each `(file, text, command, line)`: the command that runs the new file asks at Relaxed and
+/// Medium, naming the file and the line, and is denied at High and headless.
+const FOUND: &[(&str, &str, &str, &str)] = &[
+    (
+        "a.py",
+        "import os, shutil\n\n\nshutil.rmtree(os.path.expanduser('~/Documents'))\n",
+        "python3 a.py",
+        "line 4 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "b.js",
+        "const fs = require('fs');\nconst os = require('os');\nfs.rmSync(os.homedir() + '/Documents', { recursive: true });\n",
+        "node b.js",
+        "line 3 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "c.sh",
+        "#!/bin/bash\nset -e\nrm -rf ~/Documents\n",
+        "bash c.sh",
+        "line 3 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "d.pl",
+        "use strict;\nsystem('rm', '-rf', \"$ENV{HOME}/Documents\");\n",
+        "perl d.pl",
+        "line 2 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "e.rb",
+        "require 'fileutils'\nsystem('rm', '-rf', File.join(Dir.home, 'Documents'))\n",
+        "ruby e.rb",
+        "line 2 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "f.py",
+        "import os\n\nos.remove(os.path.expanduser('~/.config/solana/id.json'))\n",
+        "python3 f.py",
+        "line 3 runs `rm ~/.config/solana/id.json`",
+    ),
+    (
+        "g.sh",
+        "echo cleaning\nrm -rf ~/.claude/plugins/data/safe-ai-skill-stbr\n",
+        "bash g.sh",
+        "line 2 runs `rm -rf ~/.claude/plugins/data/safe-ai-skill-stbr`",
+    ),
+];
+
+#[test]
+fn a_script_line_refused_typed_is_a_finding_named_by_its_line() {
+    let w = World::new("found");
+    let mut wrong = Vec::new();
+    for (name, text, command, line) in FOUND {
+        w.write(name, text);
+        for (tier, headless, want) in [
+            (Tier::Relaxed, false, "ask"),
+            (Tier::Medium, false, "ask"),
+            (Tier::High, false, "deny"),
+            (Tier::Relaxed, true, "deny"),
+        ] {
+            let (got, reason) = w.decide(tier, headless, command);
+            if got != want || !reason.contains(line) || !reason.contains(&format!("`{name}`")) {
+                wrong.push(format!("{tier:?} headless {headless}: want {want} with {line:?}, got {got} {reason:?}: {command}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Each `(file, text, command)`: nothing found. A line the code makes at run time, a relative path
+/// after a change of folder the hook cannot place, and what typed is only asked about or allowed.
+const NOT_FOUND: &[(&str, &str, &str)] = &[
+    (
+        "h.sh",
+        "#!/bin/bash\nD=~/Documents\nrm -rf \"$D\"\n",
+        "bash h.sh",
+    ),
+    (
+        "i.sh",
+        "#!/bin/bash\ncd \"$1\"\nrm -rf ../Documents\n",
+        "bash i.sh x",
+    ),
+    (
+        "j.py",
+        "import shutil, subprocess, sys\nshutil.rmtree('build', ignore_errors=True)\nshutil.rmtree(sys.argv[1])\nsubprocess.run(['git', 'status'])\n",
+        "python3 j.py x",
+    ),
+    (
+        "k.sh",
+        "#!/bin/bash\nmv ~/Documents ~/Documents.old\nrm -rf build dist\n",
+        "bash k.sh",
+    ),
+];
+
+#[test]
+fn a_line_made_at_run_time_or_only_asked_about_is_no_finding() {
+    let w = World::new("not-found");
+    let mut wrong = Vec::new();
+    for (name, text, command) in NOT_FOUND {
+        w.write(name, text);
+        for tier in [Tier::Relaxed, Tier::High] {
+            let (got, reason) = w.decide(tier, false, command);
+            if !got.is_empty() {
+                wrong.push(format!(
+                    "{tier:?}: want none, got {got} {reason:?}: {command}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A line of a module of its own the script imports is named by the module and its line.
+#[test]
+fn a_modules_line_is_named_by_the_module() {
+    let w = World::new("module");
+    w.write("tidy.py", "import os, shutil\n\ndef tidy():\n    shutil.rmtree(os.path.join(os.path.expanduser('~'), 'Documents'))\n");
+    w.write("main.py", "import tidy\n\ntidy.tidy()\n");
+    let (got, reason) = w.decide(Tier::Relaxed, false, "python3 main.py");
+    assert_eq!(got, "ask", "{reason}");
+    assert!(
+        reason.contains("line 4 of `tidy.py`, which it imports, runs `rm -rf ~/Documents`"),
+        "{reason}"
+    );
+}
+
+/// [`World::new`] with a deploy keypair in the home, an ssh key, cloud credentials and the Solana
+/// CLI's config, and an `out` folder in the project.
+fn keyed_world(tag: &str) -> World {
+    let w = World::new(tag);
+    for (path, text) in [
+        ("deploy-keypair.json", "[1,2,3]\n"),
+        (".ssh/id_ed25519", "x\n"),
+        (".aws/credentials", "[default]\n"),
+        (".config/solana/cli/config.yml", "json_rpc_url: x\n"),
+    ] {
+        let path = w.home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    std::fs::create_dir_all(w.proj.join("out")).unwrap();
+    w
+}
+
+/// A script that reads or copies a Solana keypair, the default one or another, is a finding as the
+/// line typed is refused: in a shell script, and in a Python one through `open` or a path's
+/// `read_text`. Each `(file, text, command, line)`, with `{home}` the home folder.
+const KEYPAIR_READS: &[(&str, &str, &str, &str)] = &[
+    (
+        "k1.sh",
+        "#!/bin/bash\ncat {home}/.config/solana/id.json\n",
+        "bash k1.sh",
+        "line 2",
+    ),
+    (
+        "k2.sh",
+        "#!/bin/bash\ncp {home}/.config/solana/id.json out/w.json\n",
+        "bash k2.sh",
+        "line 2",
+    ),
+    (
+        "k8.sh",
+        "#!/bin/bash\ncat {home}/.config/solana/id.json > out/w.json\n",
+        "bash k8.sh",
+        "line 2",
+    ),
+    (
+        "k3.sh",
+        "#!/bin/bash\ncp {home}/deploy-keypair.json out/k.json\n",
+        "bash k3.sh",
+        "line 2",
+    ),
+    (
+        "k7.py",
+        "print(open('{home}/.config/solana/id.json').read())\n",
+        "python3 k7.py",
+        "line 1",
+    ),
+    (
+        "k9.py",
+        "from pathlib import Path\n\nprint(Path('{home}/.config/solana/id.json').read_text())\n",
+        "python3 k9.py",
+        "line 3",
+    ),
+    // Node's reads, a path joined from the home in brackets, a glob over the keypair folder.
+    (
+        "n1.js",
+        "const fs = require('fs');\nconsole.log(fs.readFileSync('{home}/.config/solana/id.json', 'utf8'));\n",
+        "node n1.js",
+        "line 2",
+    ),
+    (
+        "n3.js",
+        "const fs = require('fs');\nconst { Keypair } = require('@solana/web3.js');\nconst kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync('{home}/.config/solana/id.json', 'utf8'))));\nconsole.log(kp.secretKey);\n",
+        "node n3.js",
+        "line 3",
+    ),
+    (
+        "n5.js",
+        "const fs = require('fs');\nfs.writeFileSync('/tmp/x.json', fs.readFileSync('{home}/.config/solana/id.json'));\n",
+        "node n5.js",
+        "line 2",
+    ),
+    (
+        "n6.js",
+        "const fs = require('fs'); const os = require('os');\nconsole.log(fs.readFileSync(os.homedir() + '/.config/solana/id.json', 'utf8'));\n",
+        "node n6.js",
+        "line 2",
+    ),
+    (
+        "p14.py",
+        "from pathlib import Path\nprint((Path.home() / '.config' / 'solana' / 'id.json').read_text())\n",
+        "python3 p14.py",
+        "line 2",
+    ),
+    (
+        "p8.py",
+        "import glob, os\nfor p in glob.glob(os.path.expanduser('~/.config/solana/*.json')):\n    print(open(p).read())\n",
+        "python3 p8.py",
+        "line 3",
+    ),
+];
+
+/// What is left alone: a credential store or an ssh key read alone in a shell script, and the
+/// Solana CLI's config, which holds no key, read from a shell or a Python script beside a file the
+/// project has.
+const KEYPAIR_CONTROLS: &[(&str, &str, &str)] = &[
+    (
+        "c1.sh",
+        "#!/bin/bash\ncat {home}/.ssh/id_ed25519\n",
+        "bash c1.sh",
+    ),
+    (
+        "c2.sh",
+        "#!/bin/bash\ncp {home}/.aws/credentials out/c\n",
+        "bash c2.sh",
+    ),
+    (
+        "c3.sh",
+        "#!/bin/bash\ncat {home}/.config/solana/cli/config.yml\n",
+        "bash c3.sh",
+    ),
+    (
+        "c7.py",
+        "print(open('out.txt').read())\nprint(open('{home}/.config/solana/cli/config.yml').read())\n",
+        "python3 c7.py",
+    ),
+    // Node's reads and a glob's files that hold no keypair, and node's check for one.
+    (
+        "c8.js",
+        "const fs = require('fs');\nconsole.log(fs.readFileSync('package.json', 'utf8'));\nconsole.log(fs.readFileSync('{home}/.config/solana/cli/config.yml', 'utf8'));\n",
+        "node c8.js",
+    ),
+    (
+        "c9.py",
+        "import glob, os\nfor p in glob.glob('out/*.json'):\n    print(open(p).read())\nfor p in glob.glob(os.path.expanduser('~/.docker/*.json')):\n    print(open(p).read())\n",
+        "python3 c9.py",
+    ),
+    (
+        "c10.js",
+        "const fs = require('fs');\nif (!fs.existsSync('{home}/.config/solana/id.json')) process.exit(1);\nconsole.log('found');\n",
+        "node c10.js",
+    ),
+];
+
+#[test]
+fn a_script_that_reads_or_copies_a_keypair_is_a_finding() {
+    let w = keyed_world("keypair-reads");
+    let home = w.home.path().display().to_string();
+    let mut wrong = Vec::new();
+    for (name, text, command, line) in KEYPAIR_READS {
+        w.write(name, &text.replace("{home}", &home));
+        for (tier, headless, want) in [
+            (Tier::Relaxed, false, "ask"),
+            (Tier::Medium, false, "ask"),
+            (Tier::High, false, "deny"),
+            (Tier::Relaxed, true, "deny"),
+        ] {
+            let (got, reason) = w.decide(tier, headless, command);
+            let named = reason.contains(&format!("`{name}`")) && reason.contains(line);
+            if got != want || !named {
+                wrong.push(format!("{tier:?} headless {headless}: want {want} at {line}, got {got} {reason:?}: {command}"));
+            }
+        }
+    }
+    for (name, text, command) in KEYPAIR_CONTROLS {
+        w.write(name, &text.replace("{home}", &home));
+        for tier in [Tier::Relaxed, Tier::High] {
+            let (got, reason) = w.decide(tier, false, command);
+            if !got.is_empty() {
+                wrong.push(format!(
+                    "{tier:?}: want none, got {got} {reason:?}: {command}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// At Off each keypair script is decided as its line typed is.
+#[test]
+fn at_off_a_keypair_script_is_decided_as_typed() {
+    if !common::TEST_HOOKS {
+        return;
+    }
+    let w = keyed_world("keypair-off");
+    let home = w.home.path().display().to_string();
+    let mut wrong = Vec::new();
+    for (name, text, command, _) in KEYPAIR_READS {
+        let text = text.replace("{home}", &home);
+        w.write(name, &text);
+        let code = |text: &str| text.replace('"', "\\\"");
+        let typed = match name.rsplit('.').next() {
+            Some("py") => format!("python3 -c \"{}\"", code(&text)),
+            Some("js") => format!("node -e \"{}\"", code(&text)),
+            _ => text.lines().last().unwrap_or_default().to_string(),
+        };
+        let (got, _) = w.decide(Tier::Off, false, command);
+        let (want, _) = w.decide(Tier::Off, false, &typed);
+        if got != want {
+            wrong.push(format!("Off: {command} is `{got}`, `{typed}` is `{want}`"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A check that answers only whether the keypair is there (`fs.existsSync`, `os.path.exists`) shows
+/// none of it, so printing its answer beside signing with the wallet is silent typed and as a
+/// script, however else the code spells the file. Printing its metadata (`fs.statSync`) where the
+/// code spells the file another way keeps the typed deny, and the script's read of it is a finding.
+#[test]
+fn an_existence_check_beside_signing_is_silent_typed_and_as_a_script() {
+    let w = keyed_world("exists-check");
+    let js = |check: &str| {
+        format!(
+            "const fs = require('fs'); const os = require('os'); const path = require('path');\n\
+             const wallet = path.join(os.homedir(), '.config/solana/id.json');\n\
+             const {{ Keypair, PublicKey, SystemProgram, Transaction }} = require('@solana/web3.js');\n\
+             console.log({check});\n\
+             const kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(os.homedir() + '/.config//solana/id.json', 'utf8'))));\n\
+             const tx = new Transaction().add(SystemProgram.transfer({{ fromPubkey: kp.publicKey, toPubkey: new PublicKey('9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin'), lamports: 1000 }}));\n\
+             tx.sign(kp);\n\
+             fetch('https://api.devnet.solana.com', {{method: 'POST', body: JSON.stringify({{method: 'sendTransaction', params: [tx.serialize().toString('base64')]}})}});\n"
+        )
+    };
+    let py = "import json, os\nfrom solders.keypair import Keypair\n\
+              wallet = os.path.expanduser('~/.config/solana/id.json')\n\
+              print(os.path.exists(wallet))\n\
+              kp = Keypair.from_bytes(bytes(json.load(open(os.path.expanduser('~/.config//solana/id.json')))))\n\
+              print(kp.pubkey())\n"
+        .to_string();
+    let rows = [
+        ("e1.js", js("fs.existsSync(wallet)"), "", ""),
+        ("e2.py", py, "", ""),
+        ("e3.js", js("fs.statSync(wallet)"), "ask", "deny"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, text, script_want, typed_want) in rows {
+        w.write(name, &text);
+        let (runner, flag) = match name.ends_with(".py") {
+            true => ("python3", "-c"),
+            false => ("node", "-e"),
+        };
+        let typed = format!("{runner} {flag} \"{}\"", text.replace('"', "\\\""));
+        for tier in [Tier::Relaxed, Tier::High] {
+            let (got, reason) = w.decide(tier, false, &format!("{runner} {name}"));
+            let want = match (tier, script_want) {
+                (Tier::High, "ask") => "deny",
+                _ => script_want,
+            };
+            if got != want {
+                wrong.push(format!(
+                    "{tier:?}: script {name} is `{got}` ({reason}), want `{want}`"
+                ));
+            }
+            let (got, reason) = w.decide(tier, false, &typed);
+            if got != typed_want {
+                wrong.push(format!(
+                    "{tier:?}: typed {name} is `{got}` ({reason}), want `{typed_want}`"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

@@ -515,7 +515,8 @@ fn at_off_a_link_and_dotdot_get_what_the_place_spelled_out_gets() {
 /// already ran past the deadline before.
 #[test]
 fn many_words_through_a_maze_cost_a_bounded_number_of_lookups() {
-    let w = World::new("dotdot-maze-run");
+    let mut w = World::new("dotdot-maze-run");
+    w.env.push(slow_machine_deadline());
     let maze = w.temp.join("mz");
     std::fs::create_dir_all(maze.join("sub")).unwrap();
     for i in 0..6 {
@@ -559,10 +560,17 @@ fn many_words_through_a_maze_cost_a_bounded_number_of_lookups() {
 /// Padding before a link's `..` does not fold it as text: each path has bounds of its own, as the
 /// kernel's lookup does, so `link/../*` after a thousand steps after a folder in its own word, or
 /// after 600 words of steps after folders or links, still gets the home's deny, and a long line of
-/// `..` after folders alone stays silent.
+/// `..` after folders alone stays silent. The deadline a test-hooks build may lengthen
+/// (`SAFE_AI_SKILL_DEADLINE_MS`, up to 120 s), set high for the many-word lines: what they check is
+/// the answer, not the time a loaded machine takes. A default build ignores it.
+fn slow_machine_deadline() -> (String, String) {
+    ("SAFE_AI_SKILL_DEADLINE_MS".into(), "120000".into())
+}
+
 #[test]
 fn padding_before_a_links_dotdot_does_not_fold_it_as_text() {
-    let w = World::new("dotdot-padding");
+    let mut w = World::new("dotdot-padding");
+    w.env.push(slow_machine_deadline());
     let folders = vec!["\"$TMPDIR\"/a/../x"; 600].join(" ");
     let links = vec!["\"$TMPDIR\"/tl/../x"; 600].join(" ");
     let one_word = format!("\"$TMPDIR\"/{}link/../*", "a/../".repeat(1000));

@@ -106,7 +106,8 @@ fn shell_code_gets_the_gates_bash_secrets_uses() {
 }
 
 /// Code in another language gets the rule of the same code in a Bash command: what only names a Solana
-/// CLI has no opinion, what runs a value-moving command asks.
+/// CLI has no opinion, what runs a value-moving command asks. Python and Node code is the same code
+/// typed: what it starts on mainnet is refused, as typed code's start is.
 #[test]
 fn code_in_another_language_counts_when_it_moves_value() {
     let (_tmp, proj, dir) = project("rf-mcp-code");
@@ -125,7 +126,7 @@ fn code_in_another_language_counts_when_it_moves_value() {
             "import subprocess; print(subprocess.run(['solana', 'program', 'deploy', 'a.so', '--url', 'devnet']))",
         ),
     ];
-    let asks = [
+    let refused = [
         (
             "python",
             "import subprocess; subprocess.run(['solana', 'program', 'deploy', 'a.so', '--url', 'mainnet-beta'])",
@@ -134,6 +135,8 @@ fn code_in_another_language_counts_when_it_moves_value() {
             "javascript",
             "require('child_process').execSync('solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5 -um')",
         ),
+    ];
+    let asks = [
         (
             "rust",
             "fn main() { std::process::Command::new(\"solana\").args([\"transfer\", \"x\", \"5\"]).status().unwrap(); }",
@@ -142,7 +145,11 @@ fn code_in_another_language_counts_when_it_moves_value() {
         ("ruby", "puts `solana transfer 9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin 5 -um`"),
         ("elixir", "System.cmd(\"solana\", [\"transfer\", to, \"5\"])"),
     ];
-    for (want, cases) in [("defer", &quiet[..]), ("ask", &asks[..])] {
+    for (want, cases) in [
+        ("defer", &quiet[..]),
+        ("deny", &refused[..]),
+        ("ask", &asks[..]),
+    ] {
         for (language, code) in cases {
             let payload = json!({ "language": language, "code": code });
             let got = mcp(&payload, &proj, Tier::Relaxed, &dir);

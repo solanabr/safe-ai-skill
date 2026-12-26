@@ -343,6 +343,115 @@ fn stands(
     })
 }
 
+/// Makes `change` the user's choice in `dir`, as `tierstate::apply` does. The engine flushes the disk
+/// nine times for the first choice of a folder and four times for another, and a suite asks for
+/// thousands: a choice that stands is left, and a folder that holds nothing but such a choice gets the
+/// files of one made before ([`prepared`]).
+fn choose(dir: &safe_ai_skill::datadir::DataDir, change: &safe_ai_skill::tierstate::Change) {
+    // The hooks of a command run at the same time.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if stands(dir, change) {
+        return;
+    }
+    if let Some(made) = prepared(dir, change) {
+        std::fs::create_dir_all(&dir.path).expect("create a data folder");
+        copy_state(&made, &dir.path);
+        if stands(dir, change) {
+            return;
+        }
+        // Made by a build that stored it otherwise.
+        let _ = std::fs::remove_dir_all(made);
+    }
+    safe_ai_skill::tierstate::apply(dir, change, 0).expect("write tier.json");
+}
+
+/// The state files' index, where a store of anything shows.
+const STATE_INDEX: &str = safe_ai_skill::statefile::GEN_INDEX;
+
+/// A folder with the state that `change` gives `dir`, made once for this build folder; `None` where
+/// `dir` holds anything else than a choice made so.
+fn prepared(
+    dir: &safe_ai_skill::datadir::DataDir,
+    change: &safe_ai_skill::tierstate::Change,
+) -> Option<PathBuf> {
+    use safe_ai_skill::statefile::Loaded;
+    use safe_ai_skill::tierstate::{apply, load, Change};
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("prepared-states");
+    std::fs::create_dir_all(&root).expect("create a folder");
+    let lock = std::fs::File::create(root.join("lock")).expect("create a lock");
+    lock.lock().expect("lock the prepared states");
+    let mut kept = None;
+    match std::fs::read(dir.path.join(STATE_INDEX)) {
+        Err(_) => {
+            if std::fs::read_dir(&dir.path).is_ok_and(|mut entries| entries.next().is_some()) {
+                return None;
+            }
+        }
+        Ok(index) => {
+            let ours = std::fs::read_dir(&root).ok()?.flatten().any(|made| {
+                std::fs::read(made.path().join(STATE_INDEX)).is_ok_and(|other| other == index)
+            });
+            if !ours {
+                return None;
+            }
+            // A choice that names no `env_read` keeps the one there is.
+            if let Loaded::Valid(file) = load(dir) {
+                kept = file.global.and_then(|entry| entry.env_read);
+            }
+        }
+    }
+    let change = Change {
+        env_read: change.env_read.or(kept),
+        ..change.clone()
+    };
+    let named = |c: &Change| root.join(format!("{:?}-{:?}", c.tier, c.env_read));
+    let made = named(&change);
+    if !made.join(STATE_INDEX).exists() {
+        let first = Change {
+            project: None,
+            tier: Some(Tier::Relaxed),
+            env_read: None,
+            clear: false,
+        };
+        // All from the first one, so that they have its key.
+        let base = named(&first);
+        for (folder, change) in [(&base, &first), (&made, &change)] {
+            if folder.join(STATE_INDEX).exists() {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(folder);
+            let making = root.join("making");
+            let _ = std::fs::remove_dir_all(&making);
+            std::fs::create_dir_all(&making).expect("create a folder");
+            if *folder != base {
+                copy_state(&base, &making);
+            }
+            let dir = safe_ai_skill::datadir::DataDir {
+                path: making.clone(),
+                trusted: true,
+            };
+            apply(&dir, change, 0).expect("write tier.json");
+            std::fs::rename(&making, folder).expect("place a prepared state");
+        }
+    }
+    Some(made)
+}
+
+/// Copies the state files in `from`, not its locks, each put in place at once.
+fn copy_state(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).expect("list a state").flatten() {
+        let name = entry.file_name();
+        let shown = name.to_string_lossy();
+        if shown.ends_with(".lock") || !entry.path().is_file() {
+            continue;
+        }
+        let next = to.join(format!(".{shown}.{}.next", std::process::id()));
+        std::fs::copy(entry.path(), &next).expect("copy a state file");
+        std::fs::rename(&next, to.join(&name)).expect("place a state file");
+    }
+}
+
 /// Output of a binary invocation.
 pub struct Run {
     pub stdout: String,
@@ -474,10 +583,7 @@ impl<'a> Invocation<'a> {
                 env_read: self.env_read,
                 clear: false,
             };
-            // The engine flushes the disk four times for each store: not for a choice that stands.
-            if !stands(&dir, &change) {
-                safe_ai_skill::tierstate::apply(&dir, &change, 0).expect("write tier.json");
-            }
+            choose(&dir, &change);
             env.push((
                 safe_ai_skill::datadir::TEST_TRUST_ENV.to_string(),
                 "1".to_string(),

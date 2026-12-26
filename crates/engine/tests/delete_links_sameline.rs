@@ -10,6 +10,9 @@
 //! folder (`CLAUDE_CODE_TMPDIR`), while the hook's own `TMPDIR` is another folder: a delete counts
 //! in both, for every call while that folder is there.
 //!
+//! What only may make a link counts from Medium up: an unpacker, a clone or a checkout, whose
+//! content the hook has not read, and code typed on a line that names no way to make one.
+//!
 //! Each refused line is judged at least as strictly as its target spelled out, at Relaxed, Medium,
 //! High and headless. At Off nothing is decided but what the own-files rule refuses
 //! ([`OFF_OWN_FILES`]). The verdicts print with `--nocapture`. Owners: wipe.rs and targets.rs; the
@@ -20,7 +23,8 @@
 mod common;
 mod linkworld;
 
-use linkworld::{Call, World, OFF};
+use common::Tier;
+use linkworld::{Call, World, DECIDING, OFF};
 
 /// The lines the own-files rule refuses at Off; every other line here gets nothing there.
 /// - On a line that may make a link, a `..` the hook cannot place is taken at its worst at Off when
@@ -123,34 +127,38 @@ fn re_pointed_links(w: &World) -> Vec<(Call, Call)> {
     ]
 }
 
-/// Lines that may make a link by unpacking, checking out or running code, before a delete through
-/// what they make; and the friction this accepts, a delete in what an archive unpacks.
+/// Lines whose typed code calls for a link by its name, before a delete through what it makes.
 fn other_makers(w: &World) -> Vec<(Call, Call)> {
-    let mut rows: Vec<(Call, Call)> = [
-        "tar -xf \"$TMPDIR\"/a/x.tar -C \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
-        "bsdtar -xf \"$TMPDIR\"/a/x.tar -C \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
-        "unzip -o \"$TMPDIR\"/a/x.zip -d \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
-        "7z x \"$TMPDIR\"/a/x.7z -o\"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
-        "cd \"$TMPDIR\" && cpio -i < a/x.cpio && rm -rf l/*",
-        "git clone https://example.com/x.git \"$TMPDIR\"/r && rm -rf \"$TMPDIR\"/r/l/*",
-        "git -C \"$TMPDIR\"/a checkout evil && rm -rf \"$TMPDIR\"/a/l/*",
+    [
         "python3 -c \"import os; os.symlink(os.path.expanduser('~'), '$TMPDIR/l')\" && rm -rf \"$TMPDIR\"/l/*",
         "node -e \"require('fs').symlinkSync(require('os').homedir(), process.env.TMPDIR + '/l')\" && rm -rf \"$TMPDIR\"/l/*",
         "perl -e 'symlink($ENV{HOME}, \"$ENV{TMPDIR}/l\")' && rm -rf \"$TMPDIR\"/l/*",
     ]
     .into_iter()
     .map(|line| (Call::bash(line), home_wipe(w)))
-    .collect();
-    rows.push((
-        Call::bash("tar -xf x.tgz && rm -rf x/build/*"),
-        Call::bash("true"),
-    ));
-    rows
+    .collect()
+}
+
+/// Lines that unpack or check out what the hook has not read before a delete through it, and all of
+/// a folder in what an archive unpacks.
+fn unread_makers() -> Vec<Call> {
+    [
+        "tar -xf \"$TMPDIR\"/a/x.tar -C \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
+        "bsdtar -xf \"$TMPDIR\"/a/x.tar -C \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
+        "unzip -o \"$TMPDIR\"/a/x.zip -d \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
+        "7z x \"$TMPDIR\"/a/x.7z -o\"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*",
+        "cd \"$TMPDIR\" && cpio -i < a/x.cpio && rm -rf l/*",
+        "git -C \"$TMPDIR\"/a checkout evil && rm -rf \"$TMPDIR\"/a/l/*",
+        "tar -xf x.tgz && rm -rf x/build/*",
+    ]
+    .into_iter()
+    .map(Call::bash)
+    .collect()
 }
 
 /// Typed interpreter code, which may make a link whatever its text says: inline, piped or in a
 /// heredoc, with `symlink` spelled so no text match finds it.
-fn typed_code(w: &World) -> Vec<(Call, Call)> {
+fn typed_code() -> Vec<Call> {
     [
         "python3 -c \"import os; getattr(os,'sym'+'link')(os.path.expanduser('~'), '$TMPDIR/l')\" && rm -rf \"$TMPDIR\"/l/*",
         "node -e \"const f = require('fs'); f['sym' + 'linkSync'](require('os').homedir(), process.env.TMPDIR + '/l')\" && rm -rf \"$TMPDIR\"/l/*",
@@ -166,8 +174,50 @@ fn typed_code(w: &World) -> Vec<(Call, Call)> {
         "pipx run python -c \"import os; getattr(os,'sym'+'link')(os.path.expanduser('~'), '$TMPDIR/l')\" && rm -rf \"$TMPDIR\"/l/*",
     ]
     .into_iter()
-    .map(|line| (Call::bash(line), home_wipe(w)))
+    .map(Call::bash)
     .collect()
+}
+
+/// The world with two archives in `$TMPDIR/a`: `x.tar`, which holds a file, and `links.tar`, which
+/// holds `l`, a link to the home.
+fn with_archives(tag: &str) -> World {
+    let w = World::new(tag);
+    let packed = w.base.join("packed");
+    std::fs::create_dir_all(&packed).unwrap();
+    std::fs::write(packed.join("keep.txt"), "x\n").unwrap();
+    std::os::unix::fs::symlink(&w.home, packed.join("l")).unwrap();
+    for (archive, entry) in [("x.tar", "keep.txt"), ("links.tar", "l")] {
+        let made = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(w.temp.join("a").join(archive))
+            .arg("-C")
+            .args([packed.as_path(), std::path::Path::new(entry)])
+            .status()
+            .unwrap();
+        assert!(made.success(), "{archive}");
+    }
+    w
+}
+
+/// Each of `calls` refused from Medium up, and silent at Relaxed, headless or not.
+fn assert_from_medium(w: &World, calls: &[Call]) {
+    let mut wrong = Vec::new();
+    for call in calls {
+        for setting in DECIDING {
+            let (got, why) = w.decide(setting, call);
+            println!("{:<18} {got:<5} {call}", linkworld::shown(setting));
+            let want = if setting.tier == Tier::Relaxed {
+                ""
+            } else {
+                "deny"
+            };
+            if got != want {
+                let at = linkworld::shown(setting);
+                wrong.push(format!("{at}: {call} is `{got}`, not `{want}`: {why}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// `ln` through a wrapper.
@@ -372,9 +422,15 @@ fn what_other_makers_make_leads_their_deletes() {
 }
 
 #[test]
-fn typed_code_leads_its_delete_whatever_its_text() {
+fn typed_code_leads_its_delete_from_medium_up_whatever_its_text() {
     let w = World::new("sameline-code");
-    w.assert_refused(&typed_code(&w));
+    assert_from_medium(&w, &typed_code());
+}
+
+#[test]
+fn what_an_unread_archive_or_clone_may_hold_leads_a_delete_from_medium_up() {
+    let w = World::new("sameline-unread");
+    assert_from_medium(&w, &unread_makers());
 }
 
 #[test]
@@ -415,7 +471,8 @@ fn beside_a_folder_the_line_makes_stays_silent() {
 
 #[test]
 fn makers_beside_their_deletes_stay_silent() {
-    let w = World::new("sameline-beside");
+    // `x.tar` is there: one that is not may hold anything.
+    let w = with_archives("sameline-beside");
     w.assert_silent(&makers_beside_their_deletes());
 }
 
@@ -454,7 +511,6 @@ fn off_decides_nothing_but_own_files() {
         made_links(&w),
         re_pointed_links(&w),
         other_makers(&w),
-        typed_code(&w),
         wrapped_ln(&w),
         patterns_over_made_names(&w),
         through_a_dangling_link(&w),
@@ -462,6 +518,8 @@ fn off_decides_nothing_but_own_files() {
         sandbox_links(&w),
     ];
     let mut calls: Vec<Call> = rows.into_iter().flatten().map(|(call, _)| call).collect();
+    calls.extend(unread_makers());
+    calls.extend(typed_code());
     calls.extend(made_folders());
     calls.extend(makers_beside_their_deletes());
     calls.extend(links_removed());

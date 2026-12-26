@@ -1,7 +1,8 @@
 //! The folders that hold the installed plugin and its data dir, and Claude Code's list of installed
-//! plugins: removing, moving or locking them, or changing or removing the list while it names the
-//! plugin, is denied at every tier, as the plugin's own folder is. Reading them and putting other
-//! things into them is not gated, and neither are folders that hold no part of the plugin.
+//! plugins: removing or moving them, or changing or removing the list while it names the plugin, is
+//! denied at every tier, as the plugin's own folder is. Reading them and putting other things into
+//! them is not gated, and neither are folders that hold no part of the plugin. A change of their
+//! rights is the lock check's (`config_folder_locks.rs`), not this rule's.
 
 mod common;
 
@@ -82,7 +83,7 @@ fn denied(v: &Option<Verdict>) -> bool {
 }
 
 #[test]
-fn removing_moving_or_locking_a_folder_that_holds_the_plugin_is_denied_at_every_tier() {
+fn removing_or_moving_a_folder_that_holds_the_plugin_is_denied_at_every_tier() {
     let w = World::new("folders");
     for command in [
         "rm -rf ~/.claude/plugins",
@@ -99,8 +100,6 @@ fn removing_moving_or_locking_a_folder_that_holds_the_plugin_is_denied_at_every_
         "rm -rf ~/.claude/plugins/c*",
         "find ~/.claude/plugins -delete",
         "find ~/.claude/plugins/cache -mindepth 1 -exec rm -rf {} +",
-        "chmod 000 ~/.claude/plugins/cache",
-        "chmod -R u-r ~/.claude/plugins",
     ] {
         for tier in TIERS {
             let v = w.bash(command, tier);

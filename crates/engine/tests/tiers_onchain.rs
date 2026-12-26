@@ -1773,9 +1773,11 @@ fn unresolved_programs_get_the_full_gate() {
         ["ask", "ask", "ask", "deny"]
     );
     assert_eq!(
-        x4("printf x | xargs -I@ @ --version", Setup::at),
+        x4("cat f | xargs -I@ @ --version", Setup::at),
         ["ask", "ask", "ask", "deny"]
     );
+    // What the line shows xargs reading is the program it runs.
+    assert_eq!(x4("printf x | xargs -I@ @ --version", Setup::at), [""; 4]);
     // A glob naming no family program, as an argument or a program, has no opinion.
     assert_eq!(x4("ls /tmp/*.log", Setup::at), ["", "", "", ""]);
     assert_eq!(x4("./build/run-*.sh --fast", Setup::at), ["", "", "", ""]);
@@ -2125,7 +2127,11 @@ fn e2e_xargs_fed_wallet_paths_deny() {
             "gate-bash: {cmd}"
         );
     }
-    assert_eq!(w.bash("ls build | xargs rm -rf", Tier::Relaxed), "");
+    // The names another program prints are judged as `rm -rf $(…)` judges them.
+    assert_eq!(
+        w.bash("ls build | xargs rm -rf", Tier::Relaxed),
+        w.bash("rm -rf $(ls build)", Tier::Relaxed)
+    );
     // Not the wallet, but the emitted name is `cat`'s argument: `cat id.json` is a secret read.
     let cmd = "echo id.json | xargs cat";
     assert_eq!(

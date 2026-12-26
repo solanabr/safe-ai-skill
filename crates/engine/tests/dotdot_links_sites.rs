@@ -988,3 +988,62 @@ fn a_cd_is_followed_both_ways_whatever_its_options() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A container run (`docker run`, `podman run`) makes links on this machine only through what it
+/// mounts, once it runs, so on a line that runs in the order it is spelled it counts as a link
+/// maker from where it runs on, not for the `cd`s before it. `cd src && cd ..` then folds back to
+/// the project, and mounting `$PWD` mounts the project. A container run before a `cd`, a mount of
+/// `.ssh`, and a link a container makes that a later host command reads through stay judged as
+/// before.
+#[test]
+fn a_container_run_makes_links_from_where_it_runs() {
+    let w = World::new("sites-container-order");
+    let h = w.home.display();
+    std::fs::create_dir_all(w.home.join("sub")).unwrap();
+    std::fs::create_dir_all(w.home.join(".ssh")).unwrap();
+    std::fs::write(
+        w.home.join(".ssh/id_ed25519"),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n",
+    )
+    .unwrap();
+    let mut wrong = Vec::new();
+    for command in [
+        "cd src && cd .. && docker run --rm -v \"$PWD\":/w alpine true",
+        "cd src && cd .. && docker run --rm -v \"$(pwd)\":/w alpine true",
+        "cd src; cd ..; docker run --rm -v \"$PWD\":/w alpine true",
+        "mkdir -p src && cd src && cd .. && docker run --rm -v \"$PWD\":/w alpine true",
+        "cd src && cd .. && podman run --rm -v \"$PWD\":/w alpine true",
+        "cd src && cd .. && docker container run --rm -v \"$PWD\":/w alpine true",
+    ] {
+        let got = w.bash(command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{got}: {command}"));
+        }
+    }
+    for command in [
+        format!("cd src && cd .. && docker run --rm -v {h}/.ssh:/k alpine true"),
+        // A container run before the `cd` may have made `src` a link into the home.
+        format!(
+            "docker run --rm -v \"$PWD\":/w alpine ln -s {h}/sub /w/src; \
+             cd src && cd .. && docker run --rm -v ./.ssh:/m alpine true"
+        ),
+        // A link a container made, read through by a later host command.
+        format!(
+            "docker run --rm -v \"$PWD\":/w alpine ln -s {h}/sub /w/k; cat k/../.ssh/id_ed25519"
+        ),
+        // In a loop, the next pass's `cd src` follows the link the last pass's container made: a
+        // container run there counts throughout the line.
+        format!(
+            "for i in 1 2; do cd src && cd .. && \
+             docker run --rm -v \"$PWD\":/w alpine ln -s {h} /w/src; done"
+        ),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if got.is_empty() {
+            wrong.push(format!("silent: {command}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

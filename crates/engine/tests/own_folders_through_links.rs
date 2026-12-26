@@ -34,6 +34,8 @@ fn through_links(w: &World) -> Vec<(Call, Call)> {
     let claude = format!("{}/.claude", w.home.display());
     let data = format!("{claude}/plugins/data");
     let cache = format!("{claude}/plugins/cache");
+    let own = w.data.display().to_string();
+    let all_in = |path: &str| Call::bash(format!("rm -rf {path}/*"));
     let rm = |path: &str| Call::bash(format!("rm -rf {path}/"));
     let find = |path: &str| Call::bash(format!("find {path}/ -delete"));
     let rows: Vec<(&str, Call)> = vec![
@@ -70,6 +72,12 @@ fn through_links(w: &World) -> Vec<(Call, Call)> {
             "find \"$HOME\"/.claude/plugins/$(cat n.txt) -delete",
             find(&data),
         ),
+        // `ddir`, a link to the data dir itself, entered with a slash, by a `cd` or by a pattern
+        // below it (all silent at Off on v1.3.12, the first two at every setting).
+        ("rm -rf \"$TMPDIR\"/ddir/", rm(&own)),
+        ("find \"$TMPDIR\"/ddir/ -delete", find(&own)),
+        ("cd \"$TMPDIR\"/ddir && rm -rf ./*", all_in(&own)),
+        ("rm -rf \"$TMPDIR\"/ddir/*", all_in(&own)),
     ];
     rows.into_iter()
         .map(|(line, twin)| (Call::bash(line), twin))
@@ -110,4 +118,41 @@ fn a_link_a_delete_does_not_enter_is_itself() {
     let w = world("own-folders-links-ordinary");
     w.assert_silent(&ordinary());
     w.assert_off_silent(&ordinary());
+}
+
+/// `n` words `"$TMPDIR"/a/../x`, with `a` a folder in the hooks' temporary folder.
+fn padding(n: usize) -> String {
+    vec!["\"$TMPDIR\"/a/../x"; n].join(" ")
+}
+
+/// A long line of `..` after folders alone stays silent, here with Claude Code's temporary folder
+/// another folder than the hooks' own, as in a session, so each word reads in both: a place read
+/// again costs no second lookup. With a delete through a link the line points elsewhere, or through
+/// `ddir/..`, among them, the line is still refused, Off included.
+#[test]
+fn a_long_line_of_dotdots_after_folders_stays_silent_with_two_temporary_folders() {
+    let w = world("own-folders-padding");
+    let alone = [Call::bash(format!("rm -rf {}", padding(600)))];
+    w.assert_silent(&alone);
+    w.assert_off_silent(&alone);
+    let (t, h) = (w.temp.display(), w.home.display());
+    let settings = linkworld::DECIDING
+        .into_iter()
+        .chain(common::TEST_HOOKS.then_some(linkworld::OFF));
+    let mut wrong = Vec::new();
+    for setting in settings {
+        for line in [
+            format!("rm -rf {} {t}/ddir/../*", padding(600)),
+            format!(
+                "ln -sfn {h}/sub {t}/tl && rm -rf {} {t}/tl/../*",
+                padding(600)
+            ),
+        ] {
+            let (got, why) = w.decide(setting, &Call::bash(line));
+            if got != "deny" {
+                wrong.push(format!("{}: `{got}` ({why})", linkworld::shown(setting)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
 }

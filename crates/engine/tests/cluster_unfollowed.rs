@@ -99,7 +99,6 @@ fn outside_the_sandbox_a_program_before_the_command_may_rewrite_the_config() {
     let w = World::new("unfollowed-outside");
     for command in [
         "python3 scripts/use-mainnet.py; solana transfer DEST 1",
-        "ls ~/.config/solana/cli/config.yml | xargs yq -i '.json_rpc_url = \"x\"'; solana transfer DEST 1",
         "make use-mainnet && solana transfer DEST 1",
     ] {
         assert!(w.unidentified(command, true), "outside: {command}");
@@ -107,6 +106,16 @@ fn outside_the_sandbox_a_program_before_the_command_may_rewrite_the_config() {
         let (label, out) = w.run(Tier::Relaxed, command, false);
         assert!(!out.contains("unidentified"), "inside: {command}: {out}");
         assert_ne!(label, "deny", "inside: {command}: {out}");
+    }
+    // One that names the config, itself or through what `xargs` hands it, changes it inside the
+    // sandbox too.
+    for command in [
+        "yq -i '.json_rpc_url = \"x\"' $(ls ~/.config/solana/cli/config.yml); solana transfer DEST 1",
+        "ls ~/.config/solana/cli/config.yml | xargs yq -i '.json_rpc_url = \"x\"'; solana transfer DEST 1",
+    ] {
+        for outside in [true, false] {
+            assert!(w.unidentified(command, outside), "{outside}: {command}");
+        }
     }
     // A deploy asks there.
     let (label, out) = w.run(

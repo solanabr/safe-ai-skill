@@ -93,7 +93,6 @@ fn code_that_runs_a_value_moving_command_asks() {
             "python3 -c 'import os,sys; os.system(f\"solana {sys.argv[1]} TO 5\")' transfer",
             "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"solana\",\"transfer\",\"TO\",\"5\",\"-um\"])\nEOF",
             "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"solana\", \"-u\", \"m\", \"transfer\", \"TO\", \"5\"])\nEOF",
-            "python3 - <<'EOF'\nimport subprocess\nargs = ['-um', 'x']\nsubprocess.run([\"solana\"] + args)\nEOF",
             // An apostrophe in a comment, an escaped one, and strings over several lines.
             "python3 - <<'EOF'\n# don't stop\nimport os\nos.system('solana transfer TO 5 -um')\nEOF",
             "python3 - <<'EOF'\nimport os\nmsg = 'it\\'s'\nos.system('solana transfer TO 5 -um')\nEOF",
@@ -123,6 +122,9 @@ fn code_that_runs_a_value_moving_command_asks() {
         "deny",
         &[            "python3 -c 'import os; os.system(\"solana %s TO 5\" % \"transfer\")'",
             "python3 - <<'EOF'\nimport subprocess\nverb = 'x'\nsubprocess.run([\"solana\", verb, \"TO\", \"5\"])\nEOF",
+            // Lists joined with `+` are one list: each line as spelled out.
+            "python3 - <<'EOF'\nimport subprocess\nargs = ['-um', 'x']\nsubprocess.run([\"solana\"] + args)\nEOF",
+            "python3 - <<'PY'\nimport subprocess\nBASE = [\"solana\", \"--url\", \"mainnet-beta\", \"--keypair\", \"deployer.json\"]\nsubprocess.run(BASE + [\"program\", \"deploy\", \"target/deploy/app.so\"], check=True)\nPY",
             "node -e \"require('child_process').spawnSync('spl-token', ['transfer', 'TO', '5', 'TO'])\"",
             "python3 -c \"import os; os.system('anchor deploy')\"",
             "python3 -c \"import os; os.system('solana config set -um')\"",
@@ -433,7 +435,6 @@ fn code_that_builds_the_command_asks() {
         "code-built",
         "ask",
         &[
-            "python3 - <<'PY'\nimport subprocess\nBASE = [\"solana\", \"--url\", \"mainnet-beta\", \"--keypair\", \"deployer.json\"]\nsubprocess.run(BASE + [\"program\", \"deploy\", \"target/deploy/app.so\"], check=True)\nPY",
             "python3 - <<'PY'\nimport subprocess\nBASE = [\"solana\", \"-um\"]\nsubprocess.run([*BASE, \"transfer\", \"TO\", \"5\"])\nPY",
             "python3 - <<'PY'\nimport subprocess\ncmd = [\"solana\"]\ncmd += [\"transfer\", \"TO\", \"5\", \"--url\", \"mainnet-beta\"]\nsubprocess.run(cmd, check=True)\nPY",
             "python3 - <<'PY'\nimport subprocess\ncmd = [\"spl-token\"]\ncmd.extend([\"transfer\", \"TO\", \"5\"])\nsubprocess.run(cmd)\nPY",

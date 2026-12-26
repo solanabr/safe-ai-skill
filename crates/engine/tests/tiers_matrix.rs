@@ -1115,7 +1115,9 @@ fn mcp_executor_code_gets_the_bash_checks() {
             exec,
             &json!({ "language": "python", "code": format!("subprocess.run(['solana', 'transfer', '{D}', '1'])") }),
         ),
-        ASK_MEDIUM_UP_DENY,
+        // Decided as the same code typed is: a transfer on the configured cluster, mainnet by
+        // default.
+        ["", "deny", "deny", "deny"],
     );
     // A within-cap devnet transfer is allowed in Bash, never through an executor.
     check(
