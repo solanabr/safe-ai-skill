@@ -183,7 +183,9 @@ impl World {
 
     /// The stricter decision of the two Bash hooks on `command`: `deny`, `ask`, `allow` or empty.
     fn verdict_with(&self, tier: Tier, command: &str, solana: bool, headless: bool) -> String {
-        self.verdict_in(self.data.path(), tier, command, solana, headless)
+        // One for each tier: a change of one is stored on the disk.
+        let data = common::data_at(&self.data, tier);
+        self.verdict_in(&data, tier, command, solana, headless)
     }
 
     fn verdict_in(
@@ -212,7 +214,8 @@ impl World {
                     .run(),
             )
         };
-        let decisions = [hook("gate-bash"), hook("gate-bash-secrets")];
+        // Both at once, as Claude Code runs them.
+        let decisions = common::pooled(&["gate-bash", "gate-bash-secrets"], |sub| hook(sub));
         ["deny", "ask", "allow"]
             .into_iter()
             .find(|d| decisions.iter().any(|got| got == d))
@@ -222,7 +225,7 @@ impl World {
 
     /// The decision at Relaxed, Medium and High, with the Solana rules on.
     fn tiers(&self, command: &str) -> [String; 3] {
-        TIERS.map(|tier| self.verdict_with(tier, command, true, false))
+        at_each(|tier| self.verdict_with(tier, command, true, false))
     }
 
     /// The reason the secrets hook gives at `tier`.
@@ -241,6 +244,12 @@ impl World {
             .run();
         run.stdout
     }
+}
+
+/// What `verdict` says at each of [`TIERS`], all of them at the same time.
+fn at_each(verdict: impl Fn(Tier) -> String + Sync) -> [String; 3] {
+    let said = common::pooled(&TIERS, |tier| verdict(*tier));
+    said.try_into().expect("one for each tier")
 }
 
 fn expect(w: &World, want: [&str; 3], commands: &[&str]) {
@@ -263,7 +272,7 @@ const FINDING: [&str; 3] = ["", "ask", "deny"];
 
 /// The decisions at Relaxed, Medium and High of a headless run, Solana rules on.
 fn headless(w: &World, command: &str) -> [String; 3] {
-    TIERS.map(|tier| w.verdict_with(tier, command, true, true))
+    at_each(|tier| w.verdict_with(tier, command, true, true))
 }
 
 /// A test file that asks Anchor's provider about its wallet 600 times, more often than the uses of
@@ -372,8 +381,8 @@ fn a_public_key_given_to_a_function_of_the_scripts_own_sends_nothing() {
     let mut wrong = Vec::new();
     for (line, plain) in lines {
         for (solana, headless) in [(true, false), (true, true), (false, false)] {
-            let got = TIERS.map(|tier| w.verdict_with(tier, line, solana, headless));
-            let want = TIERS.map(|tier| w.verdict_with(tier, plain, solana, headless));
+            let got = at_each(|tier| w.verdict_with(tier, line, solana, headless));
+            let want = at_each(|tier| w.verdict_with(tier, plain, solana, headless));
             if got != want || !got[0].is_empty() {
                 wrong.push(format!(
                     "solana {solana}, headless {headless}: want {want:?}, got {got:?}: {line}"

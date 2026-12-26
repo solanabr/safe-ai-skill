@@ -148,11 +148,9 @@ pub(crate) fn in_effect(command: &str, held: bool) -> Vec<(String, String)> {
             .is_none_or(|program| STATEMENTS.contains(&program));
         let given: Vec<(String, String)> = assigned(statement, held)
             .into_iter()
-            .map(|(name, value)| {
-                let value = current
-                    .iter()
-                    .fold(value, |value, (n, v)| put_variable(&value, n, v));
-                (name, value)
+            .flat_map(|(name, value)| {
+                let values = valued(&value, &current);
+                values.into_iter().map(move |value| (name.clone(), value))
             })
             .collect();
         // A prefix is read by the scripts its command starts, and is gone after it.
@@ -169,29 +167,42 @@ pub(crate) fn in_effect(command: &str, held: bool) -> Vec<(String, String)> {
             }
         }
         if sets {
-            for (name, value) in given {
-                current.retain(|(n, _)| *n != name);
-                current.push((name, value));
-            }
+            current.retain(|(n, _)| !given.iter().any(|(name, _)| name == n));
+            current.extend(given);
         }
     }
     read
 }
 
-/// `given`, each variable with its values, where a value that adds to the variable's own (`D+=x`,
-/// [`assigned`]'s `${D}x`) is read with each other value the line gives it in that place; where it
-/// gives none, as it is.
+/// `value`, one the line gives a variable, with the values `given` in it: one, or for zsh's modifiers
+/// (`D=${D:h}`) what each shell reads ([`cut_readings`]).
+fn valued(value: &str, given: &[(String, String)]) -> Vec<String> {
+    let put = given.iter().fold(value.to_string(), |value, (n, v)| {
+        put_variable(&value, n, v)
+    });
+    let mut read = cut_readings(&put, given, None).unwrap_or_default();
+    if read.is_empty() || read.len() > 2 {
+        read = vec![put];
+    }
+    read
+}
+
+/// `given`, each variable with its values, where a value that holds the variable's own (`D+=x`,
+/// [`assigned`]'s `${D}x`; `D=${D:h}`) is read with each other value the line gives it in that place
+/// ([`valued`]); where it gives none, as it is.
 fn appended(given: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::with_capacity(given.len());
     for (name, value) in &given {
-        let own = format!("${{{name}}}");
-        if !value.contains(&own) {
+        if !uses_variable(value, name) {
             out.push((name.clone(), value.clone()));
             continue;
         }
-        let bases = given.iter().filter(|(n, v)| n == name && !v.contains(&own));
+        let bases = given
+            .iter()
+            .filter(|(n, v)| n == name && !uses_variable(v, name));
         let mut put: Vec<(String, String)> = bases
-            .map(|(_, base)| (name.clone(), put_variable(value, name, base)))
+            .flat_map(|base| valued(value, std::slice::from_ref(base)))
+            .map(|value| (name.clone(), value))
             .collect();
         if put.is_empty() {
             put.push((name.clone(), value.clone()));
@@ -801,9 +812,10 @@ pub(crate) fn line_lists(text: &str) -> Vec<List> {
         .any(|tilde| text.contains(tilde));
     let mut give = |name: &str, words: Vec<String>, numbered: bool| {
         let count = words.len();
+        let before = home_before(text, name);
         let mut words: Vec<String> = words
             .into_iter()
-            .map(|word| home_spelled(word, !quoted))
+            .map(|word| home_spelled(word, !quoted, before.as_deref()))
             .filter(|word| known_text(word) || one_substitution(word))
             .collect();
         let numbered = numbered && words.len() == count && words.iter().all(|w| known_text(w));
@@ -896,13 +908,18 @@ fn subscript_end(text: &str) -> Option<usize> {
 
 /// `value`, with a `~` or `~/` it starts with as `$HOME` where that is the home there (`is_home`):
 /// the shell reads it so where the line gives the value, but not in the quotes a word may hold the
-/// variable in.
-fn home_spelled(value: String, is_home: bool) -> String {
-    match value.strip_prefix('~') {
+/// variable in. As the home's own path `before` where the line gives `HOME` another value later
+/// ([`home_before`]).
+fn home_spelled(value: String, is_home: bool, before: Option<&str>) -> String {
+    let value = match value.strip_prefix('~') {
         Some(rest) if is_home && (rest.is_empty() || rest.starts_with('/')) => {
             format!("$HOME{rest}")
         }
         _ => value,
+    };
+    match before {
+        Some(home) => put_variable(&value, "HOME", home),
+        None => value,
     }
 }
 
@@ -911,35 +928,34 @@ fn takes_input(text: &str) -> bool {
     text.contains('<') && ["read", "mapfile"].iter().any(|word| text.contains(word))
 }
 
-/// What a `read`, `mapfile` or `readarray` with a file or a here-string of its own gives variables
-/// (`read -r D < f`): each name, whether it is a list (`read -a`, `mapfile`), and a value it may
-/// have. A file's is what a command that prints the file gives (`$(cat f)`, as for `D=$(cat f)`); a
-/// here-string's is any word of it, or all of it. One that takes its input from around it
+/// What a `read`, `mapfile` or `readarray` with a file or a here-string of its own gives variables (`read -r D < f`): each name, whether it is a list
+/// (`read -a`, `mapfile`), and a value it may have. A file's is what a command that prints the file gives (`$(cat f)`, as for `D=$(cat f)`), and a
+/// process substitution's (`< <(cat f)`) its command; a here-string's is any word of it, or all of it. One that takes its input from around it
 /// (`while read -r f; do …; done < f`) gives none here.
 fn from_input(parsed: &shell::Parsed) -> Vec<(String, bool, String)> {
     let mut out = Vec::new();
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
         let all = matches!(program.as_str(), "mapfile" | "readarray");
-        let Some(streams) = parsed.streams_of(at).filter(|_| all || program == "read") else {
+        if !all && program != "read" {
             continue;
-        };
-        let input = streams.redirections.iter().rev().find(|r| {
+        }
+        let streams = parsed.streams_of(at);
+        let redirections = streams
+            .into_iter()
+            .flat_map(|s| s.redirections.iter().rev());
+        let input = redirections.into_iter().find(|r| {
             matches!(r.op.as_str(), "<" | "<<<") && r.fd.as_deref().is_none_or(|fd| fd == "0")
         });
-        let Some((op, text)) =
-            input.and_then(|r| Some((r.op.as_str(), r.target.as_ref()?.text.as_str())))
-        else {
-            continue;
-        };
-        let values: Vec<String> = match op {
-            "<" if text.contains(char::is_whitespace) => vec![format!("$(cat \"{text}\")")],
-            "<" => vec![format!("$(cat {text})")],
-            _ => {
-                let splits = streams
-                    .assignments
-                    .iter()
-                    .find_map(|w| w.text.strip_prefix("IFS="));
+        let input = input.and_then(|r| Some((r.op.as_str(), r.target.as_ref()?.text.as_str())));
+        let values: Vec<String> = match input {
+            Some(("<", text)) if text.contains(char::is_whitespace) => {
+                vec![format!("$(cat \"{text}\")")]
+            }
+            Some(("<", text)) => vec![format!("$(cat {text})")],
+            Some((_, text)) => {
+                let given = streams.into_iter().flat_map(|s| &s.assignments);
+                let splits = given.into_iter().find_map(|w| w.text.strip_prefix("IFS="));
                 let split = |c: char| c.is_whitespace() || splits.is_some_and(|s| s.contains(c));
                 let words = text.split(split).filter(|word| !word.is_empty());
                 std::iter::once(text)
@@ -947,7 +963,16 @@ fn from_input(parsed: &shell::Parsed) -> Vec<(String, bool, String)> {
                     .map(String::from)
                     .collect()
             }
+            // The parser keeps what a command prints into it (`< <(cat f)`) as its last word.
+            None => {
+                let last = cmd.words.last().and_then(|w| w.text.strip_prefix("<("));
+                let code = last.and_then(|code| code.strip_suffix(')'));
+                code.map(|code| format!("$({code})")).into_iter().collect()
+            }
         };
+        if values.is_empty() {
+            continue;
+        }
         let mut names: Vec<(&str, bool)> = Vec::new();
         let mut args = cmd.words.iter().skip(1).map(|word| word.text.as_str());
         while let Some(arg) = args.next() {
@@ -1196,6 +1221,7 @@ fn substituted(word: &str, op: &str, quoted: bool) -> Option<String> {
         quoted,
         vars: &none,
         worst: false,
+        cwd: None,
     };
     let reads = read_cut(cut, word, &place).filter(|reads| reads.exact)?;
     match reads.texts.as_slice() {
@@ -1231,7 +1257,8 @@ fn list_names(text: &str) -> Vec<&str> {
 /// with more than one (a `for` loop's) that names a folder or a dot name or that the secret-read
 /// guards' own classification of paths flags in the words it stands in ([`flagged`], from `cwd`),
 /// the line's other such variables as written. Past [`MAX_READINGS`] of those, only the flagged
-/// ones; `Err` past [`MAX_FLAGGED`] of them, or past [`MAX_CHECKED`] values to classify. None of
+/// ones; `Err` past [`MAX_FLAGGED`] of them, or past [`MAX_CHECKED`] values to classify, of which
+/// only those that [`may_be_guarded`] count where there are more. None of
 /// those where the line sets none of the variables it uses ([`may_set`]). Then, where the line's
 /// own words hold what the shell spells out otherwise ([`spelled`]: `rm -rf "${X:-$HOME/x}"`, `:
 /// ${D:=…}`, `rm -rf "$(echo ~/x)"`, `A=(x ~/y); rm -rf "${A[@]}"`), the line spelled so, with
@@ -1276,7 +1303,7 @@ fn line_readings(command: &str, cwd: &Path) -> Result<Vec<String>, TooMany> {
             .any(|shell| with_lists(command, shell).is_some());
     if words || echoes || lists {
         for line in spellings(command, held) {
-            for put in singles_put(&line, held)? {
+            for put in singles_put(&line, cwd, held)? {
                 if put != command && !texts.contains(&put) {
                     texts.push(put);
                 }
@@ -1351,14 +1378,15 @@ fn in_assignment(text: &str, at: usize) -> bool {
 /// `text` with each variable it gives a single value, which reads as it holds ([`known_text`],
 /// [`one_substitution`]), put in where it is read, twice over; then that text with each cut
 /// [`put_variable`] left as written read in turn ([`cut_readings`]). `held` as for [`assigned`].
-fn singles_put(text: &str, held: bool) -> Result<Vec<String>, TooMany> {
+fn singles_put(text: &str, cwd: &Path, held: bool) -> Result<Vec<String>, TooMany> {
     let effect = in_effect(text, held);
     let mut given: Vec<(String, Vec<String>)> = Vec::new();
     for (name, value) in &effect {
         if !(known_text(value) || one_substitution(value)) || !uses_variable(text, name) {
             continue;
         }
-        let value = home_spelled(value.clone(), tilde_home(text, name));
+        let before = home_before(text, name);
+        let value = home_spelled(value.clone(), tilde_home(text, name), before.as_deref());
         match given.iter_mut().find(|(n, _)| n == name) {
             Some((_, values)) if !values.contains(&value) => values.push(value),
             Some(_) => {}
@@ -1380,7 +1408,7 @@ fn singles_put(text: &str, held: bool) -> Result<Vec<String>, TooMany> {
     });
     let put = once(once(moved));
     let pairs: Vec<(String, String)> = single.into_iter().chain(pattern_values(&effect)).collect();
-    let cuts = cut_readings(&put, &pairs)?;
+    let cuts = cut_readings(&put, &pairs, Some(cwd))?;
     Ok(std::iter::once(put).chain(cuts).collect())
 }
 
@@ -1416,8 +1444,9 @@ fn values_put(
             }
         };
         let is_home = tilde_home(command, &given[at].0);
+        let before = home_before(command, &given[at].0);
         for reading in readings {
-            let reading = home_spelled(reading, is_home);
+            let reading = home_spelled(reading, is_home, before.as_deref());
             if seen.insert((at, reading.clone())) {
                 given[at].1.push(reading);
             }
@@ -1446,12 +1475,16 @@ fn values_put(
         });
         once(once(moved))
     };
-    let several: Vec<(usize, usize)> = given
+    let mut several: Vec<(usize, usize)> = given
         .iter()
         .enumerate()
         .filter(|(_, (_, values))| values.len() > 1)
         .flat_map(|(at, (_, values))| (0..values.len()).map(move |value| (at, value)))
         .collect();
+    // More than are classified: those that could name something guarded by their own spelling.
+    if several.len() > MAX_CHECKED {
+        several.retain(|&(at, value)| may_be_guarded(&given[at].1[value]));
+    }
     if several.len() > MAX_CHECKED {
         return Err(TooMany);
     }
@@ -1508,7 +1541,7 @@ fn values_put(
             .filter_map(|((name, values), at)| at.map(|at| (name.clone(), values[at].clone())))
             .chain(patterned.iter().cloned())
             .collect();
-        let read = cut_readings(&text, &pairs)?;
+        let read = cut_readings(&text, &pairs, Some(cwd))?;
         cuts += read.len();
         if cuts > MAX_WORST {
             return Err(TooMany);
@@ -1628,6 +1661,17 @@ fn flagged(words: &[String], name: &str, value: &str, cwd: &Path, homes: &[Strin
         || folders
             .into_iter()
             .any(|path| credpaths::reach(Path::new(path)).is_some())
+}
+
+/// Whether `value` could name something guarded by its own spelling: a path from the root or the home,
+/// one with a part a variable holds or a substitution prints, or with a part that starts with a dot
+/// (`..`, `.ssh`). A plain name of the project (`src/a.ts`) could not, but in a folder the line went
+/// into, which past [`MAX_CHECKED`] values is not read.
+fn may_be_guarded(value: &str) -> bool {
+    value.starts_with(['/', '~']) || value.contains(['$', '`']) || {
+        let mut parts = value.split('/');
+        parts.any(|part| part.starts_with('.') && part != ".")
+    }
 }
 
 /// The words of `command` that hold the variable `name` (`$name`, `${name}`), quotes removed, an
@@ -2239,6 +2283,8 @@ struct Place<'a> {
     vars: &'a dyn Fn(&str) -> Option<String>,
     /// Whether to read the cut at worst where the hook cannot read it exactly, or not at all.
     worst: bool,
+    /// The folder the line runs in, for a relative path whose links zsh follows (`:A`).
+    cwd: Option<&'a Path>,
 }
 
 /// Where the cut of `name` at `at` in `text` reads its value, with `vars` the line's values. The
@@ -2249,6 +2295,7 @@ fn cut_place<'a>(
     at: usize,
     vars: &'a dyn Fn(&str) -> Option<String>,
     worst: bool,
+    cwd: Option<&'a Path>,
 ) -> Place<'a> {
     let folded = !text.bytes().any(|b| b.is_ascii_uppercase());
     let home = secretpath::homes()
@@ -2264,28 +2311,91 @@ fn cut_place<'a>(
         quoted: in_double_quotes(text, at),
         vars,
         worst,
+        cwd,
     }
 }
 
-/// Whether `text` may give the variable `name` a value: `l=1`, `((l++))`, `for l in`, `read l`,
-/// `declare -i l`.
-fn may_give(text: &str, name: &str) -> bool {
-    const GIVERS: [&str; 9] = [
-        "read", "getopts", "let", "local", "declare", "typeset", "integer", "export", "printf",
+/// Each place where `text` may give the variable `name` a value, with the plain number it gives
+/// there: `h=1`, `(( h = 1 ))`, `${h:=1}`, `printf -v h 1`. `None` for another value, or one the hook
+/// cannot tell (`h=1+2`, `((h++))`, `h+=1`, `for h in`, `read h`, `declare -i h`).
+fn givings<'t>(text: &'t str, name: &str) -> Vec<(usize, Option<&'t str>)> {
+    const GIVERS: [&str; 11] = [
+        "read",
+        "mapfile",
+        "readarray",
+        "getopts",
+        "let",
+        "local",
+        "declare",
+        "typeset",
+        "integer",
+        "export",
+        "printf",
     ];
+    const CHANGES: [&str; 7] = ["+=", "-=", "*=", "/=", "%=", "++", "--"];
     let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    text.match_indices(name).any(|(at, _)| {
-        let rest = &text[at + name.len()..];
-        if text[..at].ends_with(named) || rest.starts_with(named) {
-            return false;
+    // A number and nothing more: what follows it ends the word, or the expression.
+    let number = |value: &'t str, arithmetic: bool| {
+        let value = value.trim_start_matches(['"', '\'']);
+        let value = if arithmetic {
+            value.trim_start()
+        } else {
+            value
+        };
+        let digits = value
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(value.len());
+        let (number, rest) = value.split_at(digits);
+        let rest = rest.trim_start_matches(['"', '\'']);
+        let rest = if arithmetic { rest.trim_start() } else { rest };
+        let ends = |c: char| c.is_whitespace() || ";&|)},".contains(c);
+        (!number.is_empty() && (rest.is_empty() || rest.starts_with(ends))).then_some(number)
+    };
+    let mut out = Vec::new();
+    for (at, _) in text.match_indices(name).filter(|_| !name.is_empty()) {
+        let (before, rest) = (&text[..at], &text[at + name.len()..]);
+        // A part of a longer name, a modifier (`${D:h}`), an option (`-h=1`), a part of a path.
+        let other = |c: char| named(c) || matches!(c, ':' | '-' | '.' | '/' | '$');
+        if rest.starts_with(named) || before.ends_with(other) && !before.ends_with("--") {
+            continue;
         }
-        let assigns = ["=", "+=", "-=", "++", "--"];
-        let command = text[..at].rsplit([';', '&', '|', '\n', '(', '{']).next();
+        let command = before.rsplit([';', '&', '|', '\n', '(', '{']).next();
         let words: Vec<&str> = command.unwrap_or_default().split_whitespace().collect();
-        assigns.iter().any(|op| rest.starts_with(op))
+        let arithmetic = before.rfind("((") > before.rfind("))");
+        let after = if arithmetic { rest.trim_start() } else { rest };
+        let given = after.strip_prefix('=').filter(|v| !v.starts_with('='));
+        let given = given.or_else(|| after.strip_prefix(":=").filter(|_| before.ends_with("${")));
+        let printed = words.first() == Some(&"printf") && words.last() == Some(&"-v");
+        let given = given.or_else(|| printed.then(|| rest.trim_start()));
+        let changed = CHANGES.iter().any(|op| after.starts_with(op))
+            || (arithmetic && before.trim_end().ends_with(['+', '-']) && !before.ends_with(' '))
             || matches!(words.last(), Some(&("for" | "select")))
-            || words.iter().any(|word| GIVERS.contains(word))
-    })
+            || words.iter().any(|word| GIVERS.contains(word));
+        match given {
+            Some(value) if !before.ends_with('-') => out.push((at, number(value, arithmetic))),
+            None if changed => out.push((at, None)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The home's own path, where `text` gives `HOME` another value after it gives `name` one: a `~` or a
+/// `$HOME` in that value is the home from before (`D=~/x; HOME=/tmp/h; ls "$D"`).
+fn home_before(text: &str, name: &str) -> Option<String> {
+    if !text.contains("HOME") {
+        return None;
+    }
+    let given = text
+        .find(&format!("{name}="))
+        .or_else(|| text.find(&format!("{name}+=")));
+    let given = given
+        .or_else(|| text.find(&format!("{name}[")))
+        .unwrap_or(0);
+    let later = givings(text, "HOME").iter().any(|(at, _)| *at > given);
+    later
+        .then(|| secretpath::homes().into_iter().next())
+        .flatten()
 }
 
 /// zsh's modifiers that [`modified`] reads: the folder a path is in (`h`; or its first parts,
@@ -2318,7 +2428,7 @@ fn modified(cut: Cut, value: &str, place: &Place) -> Option<(String, Option<Stri
     let zsh = modifiers
         .iter()
         .try_fold(value.to_string(), |value, (letter, parts)| {
-            modify(&value, *letter, *parts, home, place.tilde)
+            modify(&value, *letter, *parts, home, place.tilde, place.cwd)
         })?;
     let bash = match modifiers.len() {
         1 => Some(value.to_string()),
@@ -2328,15 +2438,36 @@ fn modified(cut: Cut, value: &str, place: &Place) -> Option<(String, Option<Stri
     Some((zsh, bash))
 }
 
+/// Most parts of a path [`real_path`] looks up.
+const MAX_REAL_PARTS: usize = 64;
+
+/// Where the links on the way lead `value`, a path the hook can place: as the whole path is spelled,
+/// or from the folder the line runs in (`cwd`). `None` where none does, or the hook cannot tell.
+fn real_path(value: &str, home: Option<&str>, tilde: bool, cwd: Option<&Path>) -> Option<String> {
+    let cells = Cells::of(value, home, tilde).cells;
+    let text = cells.into_iter().collect::<Option<String>>()?;
+    let path = match text.starts_with('/') {
+        true => Path::new(&text).to_path_buf(),
+        false => cwd?.join(&text),
+    };
+    if path.components().count() > MAX_REAL_PARTS {
+        return None;
+    }
+    let real = crate::localfs::resolved_prefix(&path);
+    (real != path).then(|| real.to_string_lossy().into_owned())
+}
+
 /// `value` with zsh's modifier `letter` ([`MODIFIERS`]) applied, with its number of `parts` for `h`
 /// and `t` (0 for none; the `/` a path starts with is a part of its own, the first). `home` and
-/// `tilde` as for [`Cells::of`]. `None` where a part the hook does not know decides it.
+/// `tilde` as for [`Cells::of`], `cwd` as for [`real_path`]. `None` where a part the hook does not
+/// know decides it.
 fn modify(
     value: &str,
     letter: char,
     parts: usize,
     home: Option<&str>,
     tilde: bool,
+    cwd: Option<&Path>,
 ) -> Option<String> {
     if matches!(letter, 'q' | 'Q' | 'u' | 'l') {
         return Some(value.to_string());
@@ -2344,8 +2475,12 @@ fn modify(
     if matches!(letter, 'a' | 'A' | 'P' | 'p') {
         // The full path names the same place, but `.` and `..` in it are worked out.
         let mut names = value.trim_matches('/').split('/');
-        let same = !names.any(|name| matches!(name, "" | "." | ".."));
-        return same.then(|| value.to_string());
+        if names.any(|name| matches!(name, "" | "." | "..")) {
+            return None;
+        }
+        let real = || real_path(value, home, tilde, cwd);
+        let real = (letter != 'a').then(real).flatten();
+        return Some(real.unwrap_or_else(|| value.to_string()));
     }
     let cells = Cells::of(value, home, tilde);
     let is = |at: usize, c: char| cells.cells[at] == Some(c);
@@ -2778,7 +2913,7 @@ fn put_cuts(text: &str, name: &str, value: &str) -> String {
         let spelled = secretpath::expansion_at(here).unwrap_or(&here[..open.len()]);
         let inner = spelled[open.len()..].strip_suffix('}').unwrap_or_default();
         out.push_str(&text[at..start]);
-        let place = cut_place(text, name, start, &none, false);
+        let place = cut_place(text, name, start, &none, false, None);
         let reads = Cut::of(inner).and_then(|cut| read_cut(cut, value, &place));
         match reads.filter(|reads| reads.exact && reads.texts.len() == 1) {
             Some(reads) => out.push_str(&reads.texts.concat()),
@@ -2797,10 +2932,14 @@ fn put_cuts(text: &str, name: &str, value: &str) -> String {
 /// number from `given` too, or a number the line gives a name that is only read there
 /// ([`number_given`]). `Err` past [`MAX_WORST`] readings. Cuts by zsh's modifiers ([`modified`])
 /// are all read together, as zsh reads them and as bash does: two readings for any number of them.
-/// Where the line gives a variable of a modifier's name a value ([`may_give`]), bash's slice from
+/// Where the line gives a variable of a modifier's name a value ([`givings`]), bash's slice from
 /// it is read too, but for one that takes more readings than those: nothing is asked for a number
-/// out of the hook's sight in a form that zsh reads otherwise.
-pub(crate) fn cut_readings(text: &str, given: &[(String, String)]) -> Result<Vec<String>, TooMany> {
+/// out of the hook's sight in a form that zsh reads otherwise. `cwd` is the folder the line runs in.
+pub(crate) fn cut_readings(
+    text: &str,
+    given: &[(String, String)],
+    cwd: Option<&Path>,
+) -> Result<Vec<String>, TooMany> {
     let mut out: Vec<String> = Vec::new();
     if !text.contains("${") {
         return Ok(out);
@@ -2810,7 +2949,13 @@ pub(crate) fn cut_readings(text: &str, given: &[(String, String)]) -> Result<Vec
         let value = values.next()?;
         values.all(|v| v == value).then(|| value.clone())
     };
-    let numbers = |name: &str| vars(name).or_else(|| number_given(text, name));
+    // A number is the one the line gives, where it does not change it (`((N++))`).
+    let numbers = |name: &str| {
+        let value = vars(name).or_else(|| number_given(text, name))?;
+        let number = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+        let told = || givings(text, name).iter().all(|(_, given)| given.is_some());
+        (!number || told()).then_some(value)
+    };
     // The text with every modifier read as zsh does, and as bash does, up to `put`.
     let (mut zsh, mut bash, mut put_to) = (String::new(), String::new(), 0);
     let mut at = 0;
@@ -2839,7 +2984,7 @@ pub(crate) fn cut_readings(text: &str, given: &[(String, String)]) -> Result<Vec
                 value = put_variable(&value, other, put);
             }
         }
-        let place = cut_place(text, name, start, &numbers, true);
+        let place = cut_place(text, name, start, &numbers, true, cwd);
         let modifiers = modified(cut, &value, &place);
         if let Some((as_zsh, as_bash)) = &modifiers {
             for (whole, read) in [
@@ -2853,7 +2998,8 @@ pub(crate) fn cut_readings(text: &str, given: &[(String, String)]) -> Result<Vec
         }
         let sliced = match cut {
             Cut::Slice { from, count } => {
-                may_give(text, from) || count.is_some_and(|c| may_give(text, c))
+                let given = |name: &str| !givings(text, name).is_empty();
+                given(from) || count.is_some_and(given)
             }
             _ => false,
         };
@@ -2884,22 +3030,13 @@ pub(crate) fn cut_readings(text: &str, given: &[(String, String)]) -> Result<Vec
     Ok(out)
 }
 
-/// The number the line `text` gives the variable `name` (`N=1`, `((N=1))`), where it gives it no
-/// other value: one that only a slice reads (`${D:N}`) is in no word that names it.
+/// The number the line `text` gives the variable `name` ([`givings`]), where it gives it no other
+/// value: one that only a slice reads (`${D:N}`) is in no word that names it.
 fn number_given(text: &str, name: &str) -> Option<String> {
-    let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let given: Vec<&str> = text
-        .match_indices(&format!("{name}="))
-        .filter(|(at, _)| !name.is_empty() && !text[..*at].ends_with(named))
-        .map(|(at, spelled)| {
-            let value = &text[at + spelled.len()..];
-            let value = value.trim_start_matches(['"', '\'']);
-            &value[..value.find(|c: char| !named(c)).unwrap_or(value.len())]
-        })
-        .collect();
-    let first = *given.first()?;
-    let number = !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit());
-    (number && given.iter().all(|value| *value == first)).then(|| first.to_string())
+    let given = givings(text, name);
+    let first = given.first()?.1?;
+    let same = given.iter().all(|(_, number)| *number == Some(first));
+    same.then(|| first.to_string())
 }
 
 /// The values of `effect` that read as a pattern's text ([`patterns`]: `P='Z?'`), which
@@ -2920,6 +3057,11 @@ mod tests {
 
     /// A project folder for the readings' relative paths.
     const CWD: &str = "/tmp/linevalues-proj";
+
+    /// [`cut_readings`] with no folder to look links up from.
+    fn cuts(text: &str, given: &[(String, String)]) -> Result<Vec<String>, TooMany> {
+        cut_readings(text, given, None)
+    }
 
     #[test]
     fn a_line_is_read_with_the_values_its_own_variables_take() {
@@ -3012,10 +3154,13 @@ mod tests {
         // More flagged values than are read, and more values than are classified.
         let line = format!("for f in {}; do cat \"$f\"; done", names(".env.", 17));
         assert_eq!(read(&line), Err(TooMany));
-        let line = format!("for f in {}; do wc -l \"$f\"; done", names("src/m", 65));
+        let line = format!("for f in {}; do wc -l \"$f\"; done", names("/src/m", 65));
         assert_eq!(read(&line), Err(TooMany));
-        let line = format!("for f in {}; do wc -l \"$f\"; done", names("src/m", 64));
-        assert_eq!(read(&line), Ok(Vec::new()));
+        // Plain names that could name nothing guarded are no question, however many.
+        for count in [64, 65, 200] {
+            let line = format!("for f in {}; do wc -l \"$f\"; done", names("src/m", count));
+            assert_eq!(read(&line), Ok(Vec::new()), "{count}");
+        }
     }
 
     #[test]
@@ -3210,20 +3355,20 @@ mod tests {
         // from before the start, double quotes in a replacement.
         let pairs = given(&[("D", "Zyx"), ("P", "Z?")]);
         assert_eq!(
-            cut_readings("rm \"${D#$P}\"", &pairs),
+            cuts("rm \"${D#$P}\"", &pairs),
             Ok(vec!["rm \"x\"".to_string(), "rm \"Zyx\"".to_string()])
         );
         assert_eq!(
-            cut_readings("rm \"${D#\"$P\"}\"", &given(&[("D", "Z?x"), ("P", "Z?")])),
+            cuts("rm \"${D#\"$P\"}\"", &given(&[("D", "Z?x"), ("P", "Z?")])),
             Ok(vec!["rm \"x\"".to_string()])
         );
         assert_eq!(put("rm ${D: -9}", "ab"), "rm ${D: -9}");
         assert_eq!(
-            cut_readings("rm ${D: -9}", &given(&[("D", "ab")])),
+            cuts("rm ${D: -9}", &given(&[("D", "ab")])),
             Ok(vec!["rm ".to_string(), "rm ab".to_string()])
         );
         assert_eq!(
-            cut_readings("rm \"${D/Z/\"q\"}\"", &given(&[("D", "aZb")])),
+            cuts("rm \"${D/Z/\"q\"}\"", &given(&[("D", "aZb")])),
             Ok(vec!["rm \"aqb\"".to_string(), "rm \"a\"q\"b\"".to_string()])
         );
         assert_eq!(
@@ -3232,7 +3377,7 @@ mod tests {
         );
         // At worst: a cut at each character the hook knows and at each edge of a part it does not.
         assert_eq!(
-            cut_readings("rm ${D#$X}", &given(&[("D", "ab")])),
+            cuts("rm ${D#$X}", &given(&[("D", "ab")])),
             Ok(vec![
                 "rm ab".to_string(),
                 "rm b".to_string(),
@@ -3240,29 +3385,29 @@ mod tests {
             ])
         );
         assert_eq!(
-            cut_readings("rm ${D%@(b)}", &given(&[("D", "ab")])),
+            cuts("rm ${D%@(b)}", &given(&[("D", "ab")])),
             Ok(vec![
                 "rm ".to_string(),
                 "rm a".to_string(),
                 "rm ab".to_string()
             ])
         );
-        let read = cut_readings("rm ${D:$N}", &given(&[("D", "ab")])).unwrap();
+        let read = cuts("rm ${D:$N}", &given(&[("D", "ab")])).unwrap();
         for text in ["rm ab", "rm b", "rm ", "rm a"] {
             assert!(read.contains(&text.to_string()), "{read:?}");
         }
         assert_eq!(
-            cut_readings("rm ${D##*/}", &given(&[("D", "$X")])),
+            cuts("rm ${D##*/}", &given(&[("D", "$X")])),
             Ok(vec!["rm ".to_string(), "rm $X".to_string()])
         );
         // The line's other values in the value; past the cap, too many.
         assert_eq!(
-            cut_readings("rm ${D:1}", &given(&[("D", "Z$C/x"), ("C", "y")])),
+            cuts("rm ${D:1}", &given(&[("D", "Z$C/x"), ("C", "y")])),
             Ok(vec!["rm y/x".to_string()])
         );
         let long = "a".repeat(MAX_WORST + 1);
         assert_eq!(
-            cut_readings("rm ${D#$X}", &given(&[("D", long.as_str())])),
+            cuts("rm ${D#$X}", &given(&[("D", long.as_str())])),
             Err(TooMany)
         );
         // Everyday cuts stay exact.
@@ -3410,6 +3555,10 @@ mod tests {
                 one("b", "y"),
             ]
         );
+        assert_eq!(
+            given("read -r D < <(cat d.txt)"),
+            [one("D", "$(cat d.txt)")]
+        );
         for line in [
             "read -r D",
             "while read -r D; do a; done < f",
@@ -3501,7 +3650,7 @@ mod tests {
     #[test]
     fn zsh_modifiers_are_read_as_zsh_reads_them() {
         let got = |value: &str, letter: char, parts: usize| {
-            modify(value, letter, parts, Some("/Users/x"), true)
+            modify(value, letter, parts, Some("/Users/x"), true, None)
         };
         for (value, h, t, r, e) in [
             ("src/main.rs", "src", "main.rs", "src/main", "rs"),
@@ -3598,6 +3747,57 @@ mod tests {
             read("N=1; D=Z/a; echo \"${D:N}\""),
             Ok(vec!["N=1; D=Z/a; echo \"/a\"".to_string()])
         );
+    }
+
+    #[test]
+    fn a_name_is_given_a_number_or_something_else() {
+        for (text, name, given) in [
+            ("h=1; a", "h", vec![Some("1")]),
+            ("(( h = 1 )); a", "h", vec![Some("1")]),
+            (": ${h:=1}; printf -v h 2", "h", vec![Some("1"), Some("2")]),
+            ("export N=\"3\"; ((N=4))", "N", vec![Some("3"), Some("4")]),
+            ("N=1+2; N=1; ((N++))", "N", vec![None, Some("1"), None]),
+            ("((++N)); N+=1; let N--", "N", vec![None, None, None]),
+            ("for h in 1; do read -r h; done", "h", vec![None, None]),
+            (
+                "ls -h; du -h=1; ${D:h} $h ${h} x.h=1 a/h=1 xh=1",
+                "h",
+                vec![],
+            ),
+            ("[[ $h == 1 ]] && echo h", "h", vec![]),
+        ] {
+            let got: Vec<Option<&str>> = givings(text, name).into_iter().map(|g| g.1).collect();
+            assert_eq!(got, given, "{text}");
+        }
+        assert_eq!(number_given("N=2; (( N = 2 ))", "N").as_deref(), Some("2"));
+        assert_eq!(number_given("N=2; N=3", "N"), None);
+        // The home of a value is the one from before the line gives `HOME` another.
+        assert!(home_before("D=~/x; HOME=/tmp/h; a $D", "D").is_some());
+        for text in ["HOME=/tmp/h; D=~/x; a $D", "D=$HOME/x; a $D ${HOME}"] {
+            assert_eq!(home_before(text, "D"), None, "{text}");
+        }
+    }
+
+    /// A modifier of the variable's own value: what each shell reads, once.
+    #[test]
+    fn a_value_made_of_the_variables_own_is_read_with_it() {
+        let p = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let effect = |line: &str| in_effect(line, false);
+        let both = [p("D", "~/a"), p("D", "~/a/b")];
+        assert_eq!(effect("D=~/a/b; D=${D:h}; ls \"$D\""), both);
+        assert_eq!(effect("D=~/a/b; D=${D%/*}; ls \"$D\""), [p("D", "~/a")]);
+        let branch = effect("D=~/a/b; [ -n \"$Y\" ] && D=${D:h}; ls \"$D\"");
+        assert!(both.iter().all(|pair| branch.contains(pair)), "{branch:?}");
+    }
+
+    #[test]
+    fn past_the_values_classified_only_those_that_may_be_guarded_are_read() {
+        for value in ["/a", "~/a", "$X/a", "a/.ssh", "..", "../a", "$(cat f)"] {
+            assert!(may_be_guarded(value), "{value}");
+        }
+        for value in ["a", "src/a.ts", "./a", "a.b/c", "node_modules/@scope/x"] {
+            assert!(!may_be_guarded(value), "{value}");
+        }
     }
 
     /// A known limit.

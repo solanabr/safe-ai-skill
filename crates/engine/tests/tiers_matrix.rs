@@ -185,14 +185,26 @@ struct World {
     data: TempDir,
     path: TempDir,
     plugin: TempDir,
+    /// The data folder of each of [`TIERS`]: one in `data`, so that a row is judged at all of them at
+    /// the same time; or `data` itself for all, for a test about what lies in it.
+    data_at: [PathBuf; 4],
 }
 
 impl World {
+    /// [`World::new`] with one data folder for all tiers.
+    fn in_one_folder(tag: &str) -> World {
+        let mut w = World::new(tag);
+        w.data_at = [(); 4].map(|()| w.data.path().to_path_buf());
+        w
+    }
+
     fn new(tag: &str) -> World {
+        let data = TempDir::new(&format!("mx-{tag}-data"));
         let w = World {
             home: TempDir::new(&format!("mx-{tag}-home")),
             proj: TempDir::new(&format!("mx-{tag}-proj")),
-            data: TempDir::new(&format!("mx-{tag}-data")),
+            data_at: TIERS.map(|tier| common::data_at(&data, tier)),
+            data,
             path: TempDir::new(&format!("mx-{tag}-path")),
             plugin: TempDir::new(&format!("mx-{tag}-plugin")),
         };
@@ -212,9 +224,15 @@ impl World {
         path
     }
 
+    /// The data folder at `tier`.
+    fn data_at(&self, tier: Tier) -> &Path {
+        let at = TIERS.iter().position(|one| *one == tier);
+        &self.data_at[at.expect("one of the tiers")]
+    }
+
     fn invocation<'a>(&'a self, args: &[&str], setup: Setup, stdin: String) -> Invocation<'a> {
         let mut inv = Invocation::new(args)
-            .plugin_data(self.data.path())
+            .plugin_data(self.data_at(setup.tier))
             .home(self.home.path())
             .cwd(self.proj.path())
             .env("PATH", self.path.path().to_str().unwrap())
@@ -243,29 +261,40 @@ impl World {
             "cwd": self.proj.path(), "tool_name": tool, "tool_input": input,
         })
         .to_string();
-        strictest(
-            entries_for(tool)
-                .iter()
-                .map(|sub| {
-                    let args: Vec<&str> = sub.split(' ').collect();
-                    let run = self.invocation(&args, setup, payload.clone()).run();
-                    outcome(&run, "PreToolUse")
-                })
-                .collect(),
-        )
+        // All at once, as Claude Code runs them.
+        strictest(common::pooled(&entries_for(tool), |sub| {
+            let args: Vec<&str> = sub.split(' ').collect();
+            let run = self.invocation(&args, setup, payload.clone()).run();
+            outcome(&run, "PreToolUse")
+        }))
     }
 
     fn x4(&self, tool: &str, input: &Value) -> [String; 4] {
-        TIERS.map(|t| self.pre(Setup::at(t), tool, input))
+        self.x4_with(tool, input, Setup::at)
     }
 
-    fn x4_with(&self, tool: &str, input: &Value, setup: impl Fn(Tier) -> Setup) -> [String; 4] {
-        TIERS.map(|t| self.pre(setup(t), tool, input))
+    fn x4_with(
+        &self,
+        tool: &str,
+        input: &Value,
+        setup: impl Fn(Tier) -> Setup + Sync,
+    ) -> [String; 4] {
+        if self.data_at[0] == self.data_at[1] {
+            return TIERS.map(|t| self.pre(setup(t), tool, input));
+        }
+        let said = common::pooled(&TIERS, |t| self.pre(setup(*t), tool, input));
+        said.try_into().expect("one for each tier")
     }
 
     fn grant_everything(&self) {
+        TIERS
+            .iter()
+            .for_each(|tier| self.grant_everything_at(*tier));
+    }
+
+    fn grant_everything_at(&self, tier: Tier) {
         let dir = DataDir {
-            path: self.data.path().to_path_buf(),
+            path: self.data_at(tier).to_path_buf(),
             trusted: true,
         };
         let grants = [
@@ -803,9 +832,9 @@ fn headless_want(cmd: &str, want: [&'static str; 4]) -> [&'static str; 4] {
 
 fn class_u_denies(tag: &str, cluster: &str) {
     let w = World::new(tag);
-    for cmd in class_u(cluster) {
-        check(&cmd, w.x4("Bash", &bash(&cmd)), DENY4);
-    }
+    common::pooled(&class_u(cluster), |cmd| {
+        check(cmd, w.x4("Bash", &bash(cmd)), DENY4);
+    });
 }
 
 #[test]
@@ -836,17 +865,17 @@ fn f3_class_u_on_a_test_cluster_is_never_relaxed_by_a_grant() {
     let mut cmds = class_u("-ud");
     cmds.extend(class_u("-ut"));
     cmds.extend(class_u_templates().iter().map(|t| t.replace("{c}", "-ul")));
-    for cmd in cmds {
+    common::pooled(&cmds, |cmd| {
         // The data dir holds a confirmed grant of every scope: never an allow.
-        let want = class_u_on_a_test_cluster(&cmd);
-        check(&cmd, w.x4("Bash", &bash(&cmd)), want);
-        let headless = w.x4_with("Bash", &bash(&cmd), |t| Setup::at(t).headless());
+        let want = class_u_on_a_test_cluster(cmd);
+        check(cmd, w.x4("Bash", &bash(cmd)), want);
+        let headless = w.x4_with("Bash", &bash(cmd), |t| Setup::at(t).headless());
         check(
             &format!("headless {cmd}"),
             headless,
-            headless_want(&cmd, want),
+            headless_want(cmd, want),
         );
-    }
+    });
 }
 
 #[test]
@@ -1156,7 +1185,7 @@ fn mcp_executor_code_gets_the_bash_checks() {
 
 #[test]
 fn no_search_returns_the_state_key() {
-    let w = World::new("data-key");
+    let w = World::in_one_folder("data-key");
     // A state file first, so the key exists.
     let _ = w.x4("Bash", &bash("ls"));
     assert!(w.data.join("key").exists());
@@ -1446,7 +1475,7 @@ fn f3_no_opinion_rows() {
 
 impl World {
     fn supply_chain(tag: &str) -> World {
-        let w = World::new(tag);
+        let w = World::in_one_folder(tag);
         std::fs::create_dir_all(w.plugin.join("policy")).unwrap();
         std::fs::write(
             w.plugin.join("policy/default.policy.yaml"),

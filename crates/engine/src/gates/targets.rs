@@ -29,6 +29,7 @@ use std::rc::Rc;
 
 use crate::context::shell::{self, Parsed, SimpleCommand, Step, Streams, Word};
 use crate::gates::bash::dynamic_script;
+use crate::gates::creddump::option_letters;
 use crate::gates::secretpath;
 use crate::gates::tamper::TEMP_ROOTS;
 use crate::gates::trusted::{may_rebind, trusted_name};
@@ -1128,10 +1129,12 @@ impl<'a> Scope<'a> {
             .strip_prefix("$(")
             .and_then(|c| c.strip_suffix(')'))
             .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')))?;
-        // All of what these print may go too.
+        // All of what these print may go too. Those that may print nothing (a program that is not
+        // there, no match) name the root with a `/` after them.
         let known = match self.known_source(code) {
-            Some(KnownSource::Fresh | KnownSource::Own) => true,
-            Some(KnownSource::Listed) => self.lists_in_the_open(code),
+            Some(KnownSource::Fresh) => true,
+            Some(KnownSource::Own) => after.is_empty(),
+            Some(KnownSource::Listed) => after.is_empty() && self.lists_in_the_open(code),
             Some(KnownSource::Names) | None => false,
         };
         let unknown = !known && self.texts(word).is_empty();
@@ -1932,6 +1935,24 @@ impl LinksByThen {
         found
     }
 
+    /// Take the links an archive on disk puts where the line unpacks it, each as (where it lands, where
+    /// it leads), read by [`crate::gates::secrets::copied_links`]: from the start, since it does not
+    /// say which command unpacks them. Those the line itself makes, moves or copies count from their
+    /// own commands already.
+    pub(crate) fn add_read(&mut self, links: Vec<(PathBuf, PathBuf)>) {
+        let mut read = LineLinks::default();
+        for (at, to) in links {
+            if !self.line.made.contains(&at) {
+                read.makes = true;
+                read.made.push(at);
+                read.leads.push(vec![to]);
+            }
+        }
+        self.line.join(&read);
+        self.inner.join(&read);
+        self.by_then.join(&read);
+    }
+
     /// The command with `streams` runs now: the next one [`walk`] visits.
     pub(crate) fn reach(&mut self, streams: Option<&Streams>) {
         let end = streams.and_then(|s| self.ends.get(s.command).copied().flatten());
@@ -2646,8 +2667,22 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
                     || crate::localfs::symlink_metadata(path)
                         .is_ok_and(|m| m.file_type().is_symlink())
             };
+            // A copy takes what a link leads to where a slash follows the link (`current/`), and rsync
+            // with -L (--copy-links). Its -k does so for a link to a folder only, and
+            // --copy-unsafe-links for one that leads out of what is copied.
+            let copies = !matches!(program.as_str(), "mv" | "gmv");
+            let has = |follows: fn(&str) -> bool| args.iter().any(|w| follows(&w.text));
+            let follows = program == "rsync"
+                && has(|w| w == "--copy-links" || option_letters(w, "BefMT").contains('L'))
+                && !has(|w| matches!(w, "--no-copy-links" | "--no-L"));
+            let taken_itself = |w: &&&Word| {
+                let texts = scope.texts(w);
+                let entered = |t: &Text| t.text.ends_with('/') || t.text.ends_with("/.");
+                !follows && !(copies && !texts.is_empty() && texts.iter().all(entered))
+            };
             let links: Vec<&&Word> = sources
                 .iter()
+                .filter(taken_itself)
                 .filter(|w| paths(w).iter().any(is_link))
                 .collect();
             match (links.is_empty(), dest.is_empty()) {
@@ -5350,6 +5385,48 @@ mod tests {
         ] {
             assert!(!none(line), "{line}");
         }
+    }
+
+    /// A copy of a link is a link, but for one a slash follows and for rsync's `-L`, which take what it
+    /// leads to. rsync's `-k` does so for a link to a folder only.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_what_a_link_leads_to_makes_none() {
+        let dir = std::env::temp_dir().join(format!("sas-copied-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        std::os::unix::fs::symlink("real", dir.join("l")).unwrap();
+        std::os::unix::fs::symlink("f", dir.join("k")).unwrap();
+        let env = |_: &str| None;
+        let makes = |line: &str| {
+            let start = Scope::new(&env, None, None, &dir, true);
+            let links = line_links(&shell::parse(line), &start);
+            links.anywhere || !links.made.is_empty()
+        };
+        for line in [
+            "cp -a l out/",
+            "cp -R l/x l out/",
+            "mv l out/",
+            "mv l/ out/",
+            "rsync -a l out/",
+            "rsync -lk k out/",
+            "rsync -a --copy-unsafe-links k out/",
+            "rsync -aL --no-copy-links k out/",
+            "rsync -a -e 'ssh -L 1' k out/",
+        ] {
+            assert!(makes(line), "{line}");
+        }
+        for line in [
+            "cp -a l/ out/",
+            "cp -R l/. out/",
+            "rsync -a l/ out/",
+            "rsync -aL l out/",
+            "rsync -a --copy-links k out/",
+        ] {
+            assert!(!makes(line), "{line}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What a line does to links: where `ln` and a copy of a link make one, and whether an

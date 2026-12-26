@@ -489,6 +489,9 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
     // At Relaxed a folder the line unpacks, clones or makes is judged by its name: only what is sure
     // to make a link counts.
     places.links = targets::LinksByThen::new(&parsed, &start(), tier > Tier::Relaxed);
+    // Sure are the links an archive on disk holds too, where the line unpacks it.
+    let unpacked = crate::gates::secrets::copied_links(&parsed, &session.cwd);
+    places.links.add_read(unpacked.links);
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
     let mut reads = Reads::default();
@@ -4330,7 +4333,10 @@ mod tests {
                     "rm -rf $(ls -A | grep -v .git)",
                     "rm -rf $(grep -rl TODO app)",
                     "rm -rf \"$(npm config get cache)\"",
-                    "rm -rf \"$(yarn cache dir)\"/*",
+                    "rm -rf \"$(yarn cache dir)\"",
+                    "rm -rf \"$(yarn cache dir)/v6\"",
+                    "rm -rf \"$(which foo)\"",
+                    "D=$(mktemp -d); rm -rf \"$D\"/*",
                     "rm -rf \"$(pnpm store path)\"",
                     "rm -rf \"$(pip cache dir)\"",
                     "rm -rf \"$(go env GOCACHE)\" \"$(go env GOMODCACHE)\"",
@@ -4415,6 +4421,20 @@ mod tests {
             "export CARGO_TARGET_DIR=~/x; rm -rf \"$(cargo metadata --no-deps | jq -r .target_directory)\"".to_string(),
             "npm config set cache ~/Documents && rm -rf \"$(npm config get cache)\"".to_string(),
             "go env -w GOCACHE=~/Documents; rm -rf \"$(go env GOCACHE)\"".to_string(),
+            // What may print nothing: a program that is not there, no match, no repository.
+            "rm -rf \"$(which foo)/\"".to_string(),
+            "rm -rf \"$(which foo)\"/*".to_string(),
+            "rm -rf $(which foo)/*".to_string(),
+            "rm -rf \"$(which foo)/..\"".to_string(),
+            "rm -rf \"$(which foo)/../..\"".to_string(),
+            "rm -rf \"$(which foo)/Documents\"".to_string(),
+            "PATH=~/names:$PATH; rm -rf \"$(which Documents)/..\"".to_string(),
+            "rm -rf \"$(command -v foo)\"/*".to_string(),
+            "rm -rf \"$(yarn cache dir)\"/*".to_string(),
+            "rm -rf \"$(npm root)\"/*".to_string(),
+            "cd ~ && rm -rf \"$(git rev-parse --show-toplevel)\"/*".to_string(),
+            "rm -rf $(find . -name dist)/*".to_string(),
+            "rm -rf \"$(ls -d build-*)\"/*".to_string(),
             // A program of its own under a known name.
             "ls() { cat d.txt; }; rm -rf $(ls -d build-*)".to_string(),
             "alias find='cat d.txt'; rm -rf $(find . -name x)".to_string(),
@@ -4529,6 +4549,72 @@ mod tests {
                             "{tier:?} ci={ci} `{before}{listed}` {got}, `{spelled}` {want}"
                         ));
                     }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// Integration item 19: an archive on disk is read for its links, at every tier; one without any
+    /// leads nowhere at Relaxed.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_an_archive_on_disk_holds_leads_a_delete() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-19-{}-{nanos}", std::process::id()));
+        let base = {
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::canonicalize(&base).unwrap()
+        };
+        let (home, proj, packed) = (
+            base.join("home"),
+            base.join("home/code/proj"),
+            base.join("packed"),
+        );
+        for dir in [home.join("Documents"), proj.join(".git"), packed.join("d")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(packed.join("d/keep.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&home, packed.join("l")).unwrap();
+        for (archive, entry) in [("plain.tar", "d"), ("links.tar", "l")] {
+            let made = std::process::Command::new("tar")
+                .arg("-cf")
+                .arg(proj.join(archive))
+                .arg("-C")
+                .args([packed.as_path(), Path::new(entry)])
+                .status()
+                .unwrap();
+            assert!(made.success(), "{archive}");
+        }
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(proj.clone()),
+            homes: vec![home.clone()],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let mut wrong = Vec::new();
+        for (cmd, relaxed, medium) in [
+            ("tar -xf links.tar && rm -rf l/*", true, true),
+            ("tar -xf links.tar && rm -rf l/Documents", true, true),
+            ("tar -xf links.tar && cd l && rm -rf *", true, true),
+            ("tar -xf links.tar -C out && rm -rf out/l/*", true, true),
+            ("tar -xf links.tar && rm -rf l", false, false),
+            ("tar -xf links.tar && rm -rf l/build", false, false),
+            ("tar -xf plain.tar && rm -rf d/*", false, true),
+            ("tar -xf plain.tar && rm -rf l/*", false, true),
+            ("tar -xf plain.tar && cd d && rm -rf dist", false, false),
+        ] {
+            for (tier, deny) in [(Tier::Relaxed, relaxed), (Tier::Medium, medium)] {
+                let mut runtime = Policy::default().runtime;
+                runtime.tier = tier;
+                let verdict = decide_in(cmd, &session, &runtime);
+                if verdict.is_some() != deny {
+                    wrong.push(format!("{tier:?} want deny={deny}: {cmd}: {verdict:?}"));
                 }
             }
         }

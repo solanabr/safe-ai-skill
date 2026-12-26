@@ -79,8 +79,29 @@ fn live_checks_pass_in_the_simulated_session() {
         args.push("--kit".to_string());
         args.push(kit);
     }
-    let (ok, text) = run_script("live_checks.py", &args);
-    assert!(ok, "live checks failed in the simulator:\n{text}");
-    let summary = text.lines().last().unwrap_or_default();
-    assert!(summary.contains("PASS"), "no check passed: {summary}");
+    // Each check has sessions of its own, so all of the script's list run at the same time.
+    let script = repo_root().join("scripts/cc-simulate/live_checks.py");
+    let script = std::fs::read_to_string(script).expect("read live_checks.py");
+    let checks = script.split_once("args.only or \"").expect("its list").1;
+    let checks: Vec<&str> = checks
+        .split('"')
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .collect();
+    assert!(checks.len() > 10, "{checks:?}");
+    let said = common::pooled(&checks, |check| {
+        let mut args = args.clone();
+        args.extend(["--only".to_string(), check.to_string()]);
+        run_script("live_checks.py", &args)
+    });
+    for (check, (ok, text)) in checks.iter().zip(said) {
+        assert!(ok, "check {check} failed in the simulator:\n{text}");
+        let summary = text.lines().last().unwrap_or_default();
+        println!("check {check}: {summary}");
+        assert!(
+            summary.contains("PASS"),
+            "check {check}: none passed: {summary}"
+        );
+    }
 }

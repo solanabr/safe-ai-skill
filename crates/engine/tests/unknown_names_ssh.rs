@@ -241,3 +241,53 @@ fn a_key_made_under_an_unset_name_is_a_new_key() {
     let rows: Vec<(Call, &str)> = new.chain(refused).collect();
     assert_cells(&w, &rows);
 }
+
+/// A file the line sources may set any name, and one the hook cannot see still names nothing by
+/// itself: Python projects start most lines with `. .venv/bin/activate`. What the hook reads there
+/// counts, and so does a name set from a file's text. A copy of what a link leads to (`current/`)
+/// makes no link.
+#[test]
+fn a_sourced_file_and_a_copy_through_a_link_leave_ordinary_lines_silent() {
+    let w = World::new("sourced-names");
+    let write = |path: &str, text: &str| {
+        let path = w.proj.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(".venv/bin/activate", "export VIRTUAL_ENV=.venv\n");
+    write("ssh.sh", "N=.ssh\nexport DEST=\"$HOME/.ssh\"\n");
+    write("plain.sh", "N=build\nK=~/.ssh/id_deploy\n");
+    write("releases/3/app.js", "x\n");
+    write("dist/app.js", "x\n");
+    write("keys/a.pub", "k\n");
+    std::os::unix::fs::symlink("releases/3", w.proj.join("current")).unwrap();
+    let silent = calls(&[
+        ". .venv/bin/activate && cp dist/* \"$SAS_DEPLOY/$SAS_NAME\"/",
+        ". .venv/bin/activate && mkdir -p \"$SAS_DEPLOY/$SAS_NAME\" && cp -R dist/. \"$SAS_DEPLOY/$SAS_NAME\"",
+        "source .venv/bin/activate && docker run --rm -v \"$SAS_ROOT/$SAS_DIR\":/w alpine true",
+        ". ./missing.sh && cp dist/* \"$SAS_DEPLOY/$SAS_NAME\"/",
+        // The file sets the name to an ordinary one, or another name to a key.
+        ". ./plain.sh && cp dist/* \"$SAS_DEPLOY/$N\"/",
+        ". ./plain.sh && docker run --rm -v \"$SAS_ROOT/$N\":/w alpine true",
+        "cd dist && . ../plain.sh && cp *.js \"$SAS_DEPLOY/$N\"/",
+        "rsync -aL current/ out2/",
+        "rsync -a current/ out2/",
+        "rsync -aL current out2/",
+    ]);
+    w.assert_silent(&silent);
+    w.assert_off_silent(&silent);
+    let refused = [
+        ". ./ssh.sh && cp keys/* \"$SAS_A/$N\"/",
+        ". ./ssh.sh && cp keys/* \"$DEST\"/",
+        "cd dist && . ../ssh.sh && cp ../keys/* \"$SAS_A/$N\"/",
+        "printf 'N=.ssh\\n' > s.sh && . ./s.sh && cp keys/* \"$SAS_A/$N\"/",
+        ". .venv/bin/activate && echo k >> \"$SAS_A/$SAS_B\"/.ssh/authorized_keys",
+        ". .venv/bin/activate && cp keys/* \"$SAS_A\"/.s$SAS_B/",
+        "N=$(cat n.txt); . .venv/bin/activate && cp keys/* ~/$N/",
+        "export $(cat names.txt) && echo k >> ~/$N/$F.pub && cp keys/* ~/$N/",
+    ];
+    let mut rows: Vec<(Call, &str)> = refused.iter().map(|l| (Call::bash(*l), "DDDDD.")).collect();
+    let before = "N=build; . ./ssh.sh && cp keys/* \"$SAS_A/$N\"/";
+    rows.push((Call::bash(before), "DDDDD."));
+    assert_cells(&w, &rows);
+}

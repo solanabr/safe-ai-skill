@@ -1510,9 +1510,22 @@ fn random_values_read_back_exactly_or_are_named_or_refused() {
     const FILES: usize = 12;
     const KEYS: usize = 30;
     let mut rng = Lcg(0x5a5_1313);
-    let (mut written, mut refused, mut warned) = (0, 0, 0);
-    let mut ran = Vec::new();
+    let mut files = Vec::new();
     for n in 0..FILES {
+        let keys = (0..KEYS).map(|k| {
+            let key = if k > 3 && rng.below(5) == 0 {
+                format!("K{}", rng.below(k))
+            } else {
+                format!("K{k}")
+            };
+            (key, random_value(&mut rng))
+        });
+        files.push((n, keys.collect::<Vec<_>>()));
+    }
+    let said = common::pooled(&files, |(n, keys)| {
+        let n = *n;
+        let (mut written, mut refused, mut warned) = (0, 0, 0);
+        let mut ran = Vec::new();
         let dir = TempDir::new("quote-fuzz");
         let trip = Tripwire::new(dir.path());
         let name = if n % 2 == 0 { ".env" } else { ".envrc" };
@@ -1525,13 +1538,8 @@ fn random_values_read_back_exactly_or_are_named_or_refused() {
             let shells = Reader::ALL.into_iter().filter(|r| r.is_shell()).collect();
             skip.insert("S0".to_string(), shells);
         }
-        for k in 0..KEYS {
-            let key = if k > 3 && rng.below(5) == 0 {
-                format!("K{}", rng.below(k))
-            } else {
-                format!("K{k}")
-            };
-            let value = random_value(&mut rng);
+        for (k, (key, value)) in keys.iter().enumerate() {
+            let (key, value) = (key.clone(), value.clone());
             let case = format!(
                 "file {n} {name}, {key} = {:?}",
                 String::from_utf8_lossy(&value)
@@ -1576,7 +1584,11 @@ fn random_values_read_back_exactly_or_are_named_or_refused() {
                 ran = assert_read(&file, &want, &skip, &trip, &case);
             }
         }
-    }
+        (written, refused, warned, ran)
+    });
+    let sum = |part: fn(&(i32, i32, i32, _)) -> i32| said.iter().map(part).sum::<i32>();
+    let (written, refused, warned) = (sum(|f| f.0), sum(|f| f.1), sum(|f| f.2));
+    let ran = &said[FILES - 1].3;
     println!(
         "random values: {written} written ({warned} with a warning), {refused} refused; readers: {ran:?}"
     );
@@ -1764,6 +1776,8 @@ fn sourced_k(program: &Path, flags: &[&str], dir: &Path) -> Result<Option<Vec<u8
 #[cfg(unix)]
 #[test]
 fn the_shells_end_up_with_every_value_env_set_says_they_read_exactly() {
+    /// Of one file: written, refused, checked, stalled, and what was read otherwise.
+    type Shells = (i32, i32, i32, i32, Vec<String>);
     const FILES: usize = 400;
     let installed: Vec<(Reader, PathBuf, &[&str])> = [
         (Reader::Sh, "sh", &[][..]),
@@ -1779,11 +1793,8 @@ fn the_shells_end_up_with_every_value_env_set_says_they_read_exactly() {
         println!("no shell installed: skipped");
         return;
     }
-    let dir = TempDir::new("quote-shells");
-    let file = dir.join(".env");
     let mut rng = Lcg(0x00c0_ffee);
-    let (mut written, mut refused, mut checked, mut stalled) = (0, 0, 0, 0);
-    let mut wrong = Vec::new();
+    let mut files = Vec::new();
     for _ in 0..FILES {
         let mut lines: Vec<String> = (0..rng.below(7)).map(|_| shell_line(&mut rng)).collect();
         if rng.below(2) == 0 {
@@ -1797,15 +1808,21 @@ fn the_shells_end_up_with_every_value_env_set_says_they_read_exactly() {
         if value.ends_with('\n') {
             value.push('x');
         }
-        fs::write(&file, &text).unwrap();
+        files.push((text, value));
+    }
+    // Each file in a folder of its own: how many were written, refused, checked and stalled, and
+    // what was read otherwise.
+    let said = common::pooled(&files, |(text, value)| {
+        let dir = TempDir::new("quote-shells");
+        let file = dir.join(".env");
+        let (mut checked, mut stalled, mut wrong) = (0, 0, Vec::new());
+        fs::write(&file, text).unwrap();
         let (code, out, err) = set_bytes(&file, "K", value.as_bytes(), &[]);
         if code != 0 {
-            refused += 1;
             assert_eq!(code, 1, "{text:?}: {out}{err}");
             assert_eq!(fs::read(&file).unwrap(), text.as_bytes(), "{text:?}");
-            continue;
+            return (0, 1, 0, 0, wrong);
         }
-        written += 1;
         let exact = exact_shells(&err);
         for (reader, program, flags) in &installed {
             if !exact.contains(reader) {
@@ -1825,7 +1842,12 @@ fn the_shells_end_up_with_every_value_env_set_says_they_read_exactly() {
                 ));
             }
         }
-    }
+        (1, 0, checked, stalled, wrong)
+    });
+    let sum = |part: fn(&Shells) -> i32| said.iter().map(part).sum::<i32>();
+    let (written, refused) = (sum(|f| f.0), sum(|f| f.1));
+    let (checked, stalled) = (sum(|f| f.2), sum(|f| f.3));
+    let wrong: Vec<String> = said.into_iter().flat_map(|file| file.4).collect();
     println!(
         "shells end to end: {written} written, {refused} refused, {checked} checked, {stalled} \
          stalled; shells: {:?}",

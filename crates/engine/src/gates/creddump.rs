@@ -9172,7 +9172,7 @@ fn lister_follows(program: &str, words: &[&str]) -> bool {
 
 /// The letters of the short options in `word` (`-rL`), up to one in `valued`, whose value the rest
 /// is; empty for any other word.
-fn option_letters<'a>(word: &'a str, valued: &str) -> &'a str {
+pub(crate) fn option_letters<'a>(word: &'a str, valued: &str) -> &'a str {
     let letters = word.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
     let letters = letters.unwrap_or_default();
     letters

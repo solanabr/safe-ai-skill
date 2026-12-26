@@ -728,8 +728,7 @@ fn scan_bash(
     }
     // The line's own variables as it gives them: `D=$HOME/.claude/plugins/data; rm -rf "$D"/*`
     // is the same wipe spelled out.
-    let leads = |value: &str| leads_to_own(value, protected);
-    let line_values = with_line_values(command, &posix, &leads, budget, |text, budget| {
+    let line_values = with_line_values(command, &posix, protected, budget, |text, budget| {
         let reading = Reading::LineValues;
         check_text(text, protected, &mut runs, &mut plain_cwd, budget, reading)
     })?;
@@ -3860,21 +3859,23 @@ const MAX_LINE_READINGS: usize = 16;
 fn with_line_values(
     command: &str,
     posix: &str,
-    leads: &dyn Fn(&str) -> bool,
+    protected: &Protected,
     budget: &mut Budget,
     mut check: impl FnMut(&str, &mut Budget) -> Result<Option<String>, TooComplex>,
 ) -> Result<Option<String>, TooComplex> {
     if !posix.contains('$') {
         return Ok(None);
     }
-    if let Some(reason) = with_values_put(command, posix, &[], leads, budget, &mut check)? {
+    if let Some(reason) = with_values_put(command, posix, &[], protected, budget, &mut check)? {
         return Ok(Some(reason));
     }
     let lists: Vec<_> = linevalues::line_lists(command);
     let lists: Vec<_> = lists.iter().map(linevalues::List::lowered).collect();
     if let Some((text, given)) = linevalues::any_words(posix, &lists) {
         budget.spend(text.len())?;
-        if let Some(reason) = with_values_put(command, &text, &given, leads, budget, &mut check)? {
+        if let Some(reason) =
+            with_values_put(command, &text, &given, protected, budget, &mut check)?
+        {
             return Ok(Some(reason));
         }
     }
@@ -3887,7 +3888,7 @@ fn with_line_values(
     }
     let line = linevalues::uncased(command);
     let line = line.as_deref().unwrap_or(command);
-    with_values_put(line, &plain, &[], leads, budget, &mut check)
+    with_values_put(line, &plain, &[], protected, budget, &mut check)
 }
 
 /// Most readings [`with_line_values`] makes, past [`MAX_LINE_READINGS`], of one value that leads to a
@@ -3914,10 +3915,11 @@ fn with_values_put(
     command: &str,
     posix: &str,
     more: &[(String, String)],
-    leads: &dyn Fn(&str) -> bool,
+    protected: &Protected,
     budget: &mut Budget,
     check: &mut impl FnMut(&str, &mut Budget) -> Result<Option<String>, TooComplex>,
 ) -> Result<Option<String>, TooComplex> {
+    let cwd = protected.session_cwd.as_deref();
     let held = linevalues::tmpdir_held(command);
     for words in linevalues::spellings(posix, held) {
         budget.spend(words.len())?;
@@ -3977,7 +3979,7 @@ fn with_values_put(
             .zip(pick)
             .filter_map(|((name, _), value)| value.map(|value| (name.clone(), value.to_string())))
             .collect();
-        for reading in linevalues::cut_readings(&text, &pairs).unwrap_or_default() {
+        for reading in linevalues::cut_readings(&text, &pairs, cwd).unwrap_or_default() {
             budget.spend(reading.len())?;
             if let Some(reason) = check(&reading, budget)? {
                 return Ok(Some(reason));
@@ -4025,7 +4027,7 @@ fn with_values_put(
                     }
                     // One that leads to a folder of ours, with each value of another below it too
                     // (`for A in … ~/.claude/plugins; do for B in y data/s*; do rm -rf "$A/$B"`).
-                    if !leads(value) {
+                    if !leads_to_own(value, protected) {
                         continue;
                     }
                     for other in (0..given.len()).filter(|i| *i != at && several(i)) {

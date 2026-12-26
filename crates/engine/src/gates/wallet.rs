@@ -1670,9 +1670,9 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
     None
 }
 
-/// Why a finder of the line `text` (`find`, `bfs`, `fd`) deletes a wallet: some branch of its
-/// expression deletes a file its tests could match there, from a start that holds it
-/// ([`finddelete::line_could_delete`]). One with no test that picks a file out deletes all it finds: it
+/// Why a finder of the line `text` (`find`, `bfs`, `fd`) deletes a wallet: some branch of its expression
+/// deletes a file its tests could match there, from a start that holds it
+/// ([`finddelete::line_could_delete_by_name`]). One with no test that picks a file out deletes all it finds: it
 /// counts from the wallet's folder and from each above it but the root, which is the delete guard's.
 fn finder_deletes(text: &str, cwd: &Path, homes: &Homes, wallets: &Wallets) -> Option<String> {
     let mut targets = Vec::new();
@@ -1691,7 +1691,8 @@ fn finder_deletes(text: &str, cwd: &Path, homes: &Homes, wallets: &Wallets) -> O
             named.push(wallet);
         }
     }
-    let found = finddelete::line_could_delete(text, Some(cwd), homes.expand_base(), &targets)?;
+    let home = homes.expand_base();
+    let found = finddelete::line_could_delete_by_name(text, Some(cwd), home, &targets)?;
     Some(format!(
         "`find` from `{}` deletes what its tests match, and they could match {}",
         found.start,
@@ -1902,6 +1903,18 @@ mod tests {
             format!("find {t}/hl/ -name id.json -delete"),
             format!("find {t}/hl -follow -name id.json -delete"),
             format!("find -E {h}/.config -name '*.json' -delete"),
+            // From a folder that names nothing by itself, a name its tests spell out.
+            "find \"$SAS_UNSET\" -name id.json -delete".to_string(),
+            "find \"$SAS_UNSET/x\" -path '*/solana/id.json' -delete".to_string(),
+            "fd -H id.json \"$SAS_UNSET\" -X rm".to_string(),
+            "cd \"$SAS_UNSET\" && find . -name id.json -delete".to_string(),
+            "cd \"$SAS_UNSET\"/x && find . -iname ID.json -exec rm {} +".to_string(),
+            "find \"$SAS_UNSET\" -name solana -exec rm -rf {} +".to_string(),
+            // From one that may be any.
+            "find \"$(cat d.txt)\" -name '*.json' -delete".to_string(),
+            "D=$(cat d.txt); find \"$D\" -name '*.json' -delete".to_string(),
+            "cd \"$(cat d.txt)\" && find . -name '*.json' -delete".to_string(),
+            "while read -r d; do find \"$d\" -name '*.json' -delete; done < d.txt".to_string(),
         ] {
             assert!(found(&line).is_some(), "{line}");
         }
@@ -1915,6 +1928,15 @@ mod tests {
             format!("find {t}/hl -name id.json -delete"),
             format!("find -L -P {t}/hl -name id.json -delete"),
             "find . -name '*.json' -delete".to_string(),
+            "find \"$SAS_UNSET\" -name '*.json' -delete".to_string(),
+            "find \"$SAS_UNSET/logs\" -type f -delete".to_string(),
+            "find \"$SAS_UNSET\" ! -name '*.bak' -name '*.json' -delete".to_string(),
+            "find -L \"$SAS_UNSET\" -name '*.json' -delete".to_string(),
+            "cd \"$SAS_UNSET\"/x && find . -name '*.json' -delete".to_string(),
+            "cd \"$SAS_UNSET\" && find . -type d -name node_modules -exec rm -rf {} +".to_string(),
+            "D=$(cd \"$(dirname \"$0\")\" && pwd); find \"$D\" -name '*.json' -delete".to_string(),
+            "cd \"$(dirname \"$0\")\" && find . -name '*.json' -delete".to_string(),
+            "for d in app site; do (cd \"$d\" && find . -name '*.json' -delete); done".to_string(),
         ] {
             assert_eq!(found(&line), None, "{line}");
         }

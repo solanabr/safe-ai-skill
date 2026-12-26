@@ -1268,6 +1268,129 @@ fn a_line_variable_naming_another_folder_stays_silent() {
     w.assert_off_silent(&ordinary());
 }
 
+/// The home in `D`, behind `count` characters that a slice of `D` cuts off.
+fn behind(count: usize, gives: &str, form: &str) -> String {
+    let front = "x".repeat(count);
+    format!("{gives}; D=\"{front}$HOME\"; rm -rf \"{form}\"")
+}
+
+/// What a value is where the line reads it: zsh's `:A` and `:P` lead where its links do (`cur` leads
+/// to `~/Documents`), a modifier of the variable's own value (`D=${D:h}`), a slice from a number the
+/// line changes or gives in another way, a `~` from before the line gives `HOME` another value, and
+/// what a `read` takes from a command (`< <(cat f)`).
+#[test]
+fn a_value_is_read_as_the_line_leaves_it() {
+    let w = World::new("line-vars-left");
+    let home = w.home.to_string_lossy().into_owned();
+    let documents = w.home.join("Documents");
+    std::fs::create_dir_all(w.home.join("projects/app")).unwrap();
+    std::os::unix::fs::symlink(&documents, w.home.join("projects/app/cur")).unwrap();
+    std::os::unix::fs::symlink(&documents, w.proj.join("cur")).unwrap();
+    std::fs::write(w.proj.join("d.txt"), format!("{home}\n")).unwrap();
+    age_home(&w);
+    let spelled = format!("rm -rf {home}");
+    let folder = format!("rm -rf {home}/Documents");
+    let from_file = "rm -rf \"$(cat d.txt)\"".to_string();
+    // A slice: refused as the home, or asked about where the hook cannot tell its number.
+    let sliced = [
+        behind(1, "(( h = 1 ))", "${D:h}"),
+        behind(1, ": ${h:=1}", "${D:h}"),
+        behind(1, "printf -v h 1", "${D:h}"),
+        behind(3, "N=1+2", "${D:N}"),
+        behind(11, "N=1; N+=1", "${D:N}"),
+        behind(2, "N=1; ((N++))", "${D:N}"),
+        behind(3, "N=1; ((N+=2))", "${D:N}"),
+        behind(2, "N=1; let N++", "${D:N}"),
+        behind(2, "N=1; for N in 2; do :; done", "${D:N}"),
+        behind(2, "N=1; read N <<< 2", "${D:N}"),
+    ];
+    let mut wrong = Vec::new();
+    for setting in DECIDING {
+        for line in &sliced {
+            let (got, why) = w.decide(setting, &Call::bash(line.as_str()));
+            if rank(&got) < rank("ask") || why.contains(DEADLINE) {
+                wrong.push(format!("{}: {line} is `{got}` ({why})", shown(setting)));
+            }
+        }
+    }
+    let refused = pairs(&[
+        ("D=cur; rm -rf \"${D:A}\"", folder.clone()),
+        ("D=cur/x; rm -rf \"${D:A:h}\"", folder.clone()),
+        ("D=~/projects/app/cur; rm -rf \"${D:A}\"", folder.clone()),
+        (
+            "D=$HOME/projects/app/cur; rm -rf \"${D:P}\"",
+            folder.clone(),
+        ),
+        ("D=~/x; D=${D:h}; rm -rf \"$D\"", spelled.clone()),
+        (
+            "D=~/Documents/x; [ -n \"$Y\" ] && D=${D:h}; rm -rf \"$D\"",
+            folder.clone(),
+        ),
+        (
+            "D=~/Documents/x; HOME=/tmp/x; rm -rf \"${D:h}\"",
+            folder.clone(),
+        ),
+        (
+            "D=$HOME/Documents; HOME=/tmp/x; rm -rf \"$D\"",
+            folder.clone(),
+        ),
+        ("A=(x ~/Documents); HOME=/tmp/x; rm -rf \"${A[1]}\"", folder),
+        ("read -r D < <(cat d.txt); rm -rf \"$D\"", from_file.clone()),
+        ("mapfile -t A < <(cat d.txt); rm -rf \"${A[@]}\"", from_file),
+        ("D=$(ls -A); rm -rf $D", "rm -rf $(ls -A)".to_string()),
+    ]);
+    let silent: Vec<Call> = [
+        "D=cur; ls \"${D:A}\"",
+        "D=$HOME/projects/app; rm -rf \"${D:A}/build\"",
+        "f=src/components/Button.tsx; f=${f:t}; rm -rf \"out/$f\"",
+        "for t in a b; do f=packages/frontend/src/$t/Button.tsx; echo \"${f:t}\"; done",
+        "HOME=$(mktemp -d); D=$HOME/Documents; rm -rf \"$D\"",
+        "export HOME=$TMPDIR/h; D=~/Documents; rm -rf \"$D\"",
+        "mapfile -t F < <(git ls-files '*.tmp'); rm -f \"${F[@]}\"",
+        "read -r V < <(node -p 1); rm -rf \"dist/$V\"",
+    ]
+    .into_iter()
+    .map(Call::bash)
+    .collect();
+    w.assert_refused(&refused);
+    w.assert_off_like_targets(&refused);
+    w.assert_silent(&silent);
+    w.assert_off_silent(&silent);
+    assert!(wrong.is_empty(), "not asked about:\n{}", wrong.join("\n"));
+}
+
+/// More words than are read: a list or a loop of plain names is no question, and one that names a
+/// folder of the home by its own spelling is still read.
+#[test]
+fn a_long_list_of_plain_names_is_no_question() {
+    let w = World::new("line-vars-many");
+    let home = w.home.to_string_lossy().into_owned();
+    age_home(&w);
+    let files = names("src/f", 70, None);
+    let packages = names("pkg", 70, None);
+    let last = names("pkg", 70, Some("~/Documents"));
+    let silent: Vec<Call> = [
+        format!("FILES=({files}); rm -f \"${{FILES[@]:1}}\""),
+        format!("FILES=({files}); prettier --write \"${{FILES[@]:0:50}}\""),
+        format!("FILES=({files}); echo \"${{FILES[-1]}}\""),
+        format!("pkgs=({packages}); npm i \"${{pkgs[@]:0:35}}\""),
+        format!(
+            "pkgs=({packages}); for i in {{1..70}}; do rm -rf \"node_modules/${{pkgs[$i]}}\"; done"
+        ),
+        format!("for f in {files}; do rm -f \"$f\"; done"),
+    ]
+    .into_iter()
+    .map(Call::bash)
+    .collect();
+    let refused = pairs(&[(
+        &format!("A=({last}); rm -rf \"${{A[-1]}}\""),
+        format!("rm -rf {home}/Documents"),
+    )]);
+    w.assert_silent(&silent);
+    w.assert_off_silent(&silent);
+    w.assert_refused(&refused);
+}
+
 #[test]
 fn a_long_line_of_defaults_and_loops_is_read_in_time() {
     let w = World::new("line-vars-long");

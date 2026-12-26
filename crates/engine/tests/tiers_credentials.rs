@@ -50,7 +50,8 @@ impl World {
 
     fn pre(&self, tier: Tier, sub: &str, tool: &str, input: Value) -> Run {
         Invocation::new(&[sub])
-            .plugin_data(self.data.path())
+            // One for each tier: a change of one is stored on the disk.
+            .plugin_data(&common::data_at(&self.data, tier))
             .home(self.home.path())
             .tier(tier)
             .stdin(
@@ -114,7 +115,7 @@ const READ_READABLE: &[&str] = &[
 #[test]
 fn reads_of_home_credential_stores_deny_at_every_tier() {
     let w = World::new("cp-read");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         let want = unless_off(tier, "deny");
         for path in READ_DENIED {
             assert_eq!(w.read(tier, path), want, "{tier:?} {path}");
@@ -125,18 +126,18 @@ fn reads_of_home_credential_stores_deny_at_every_tier() {
             want,
             "{tier:?} absolute"
         );
-    }
+    });
 }
 
 #[test]
 fn readable_ssh_files_and_ordinary_paths_have_no_opinion() {
     let w = World::new("cp-read-ok");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for path in READ_READABLE {
             let got = w.read(tier, path);
             assert_eq!(got, "", "{tier:?} {path}");
         }
-    }
+    });
 }
 
 #[test]
@@ -147,7 +148,7 @@ fn a_symlink_to_a_credential_store_denies() {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(w.home.join(".aws/credentials"), w.proj.join("k")).unwrap();
-        for tier in tiers() {
+        common::at_once(&tiers(), |tier| {
             let want = unless_off(tier, "deny");
             assert_eq!(w.read(tier, "k"), want, "{tier:?}");
             let run = w.pre(
@@ -157,14 +158,14 @@ fn a_symlink_to_a_credential_store_denies() {
                 json!({ "file": w.proj.join("k") }),
             );
             assert_eq!(decision_label(&run), want, "{tier:?} mcp");
-        }
+        });
     }
 }
 
 #[test]
 fn mcp_path_arguments_naming_a_credential_store_deny() {
     let w = World::new("cp-mcp");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for (tool, input) in [
             ("mcp__fs__read", json!({ "file": "~/.netrc" })),
             ("mcp__fs__read", json!({ "path": "~/.aws/credentials" })),
@@ -177,7 +178,7 @@ fn mcp_path_arguments_naming_a_credential_store_deny() {
             let want = unless_off(tier, "deny");
             assert_eq!(decision_label(&run), want, "{tier:?} {tool} {input}");
         }
-    }
+    });
 }
 
 /// A question, a comment or a title is text, whatever path it names.
@@ -593,7 +594,7 @@ const BASH_QUIET: &[&str] = &[
 #[test]
 fn command_form_and_path_readers_deny_at_every_tier() {
     let w = World::new("cp-bash");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for cmd in BASH_DENIED {
             // A bracket glob in the home could spell `~/.safe-ai-skill`, safe-ai-skill's own
             // folder, which it still guards at Off.
@@ -603,17 +604,17 @@ fn command_form_and_path_readers_deny_at_every_tier() {
             };
             assert_eq!(w.bash(tier, cmd), want, "{tier:?} {cmd}");
         }
-    }
+    });
 }
 
 #[test]
 fn ordinary_commands_and_non_secret_forms_have_no_opinion() {
     let w = World::new("cp-bash-ok");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for cmd in BASH_QUIET {
             assert_eq!(w.bash(tier, cmd), "", "{tier:?} {cmd}");
         }
-    }
+    });
 }
 
 #[test]
@@ -657,7 +658,7 @@ fn grep_rooted_at_home_gets_every_credential_glob_and_no_decision() {
     for d in [".aws", ".config", "Library"] {
         std::fs::create_dir_all(w.home.join(d)).unwrap();
     }
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for path in ["~", "~/", "~/.config", "~/Library"] {
             let run = grep(&w, tier, json!({ "pattern": "token", "path": path }));
             // Off turns the hooks off: no decision, and no glob but the one that keeps
@@ -706,7 +707,7 @@ fn grep_rooted_at_home_gets_every_credential_glob_and_no_decision() {
             }
             assert!(!glob.contains(' ') || glob.starts_with("!{"), "{glob}");
         }
-    }
+    });
 }
 
 #[test]
@@ -715,13 +716,13 @@ fn grep_inside_a_credential_store_denies() {
     for d in [".aws", ".ssh", ".config/solana", ".gnupg"] {
         std::fs::create_dir_all(w.home.join(d)).unwrap();
     }
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for path in ["~/.aws", "~/.ssh", "~/.config/solana", "~/.gnupg"] {
             let run = grep(&w, tier, json!({ "pattern": "x", "path": path }));
             let want = unless_off(tier, "deny");
             assert_eq!(decision_label(&run), want, "{tier:?} {path}");
         }
-    }
+    });
 }
 
 #[test]
@@ -748,7 +749,7 @@ fn grep_in_a_project_keeps_the_short_exclusion_list() {
 fn bash_in(w: &World, tier: Tier, cwd: &std::path::Path, command: &str) -> String {
     decision_label(
         &Invocation::new(&["gate-bash-secrets"])
-            .plugin_data(w.data.path())
+            .plugin_data(&common::data_at(&w.data, tier))
             .home(w.home.path())
             .tier(tier)
             .stdin(
@@ -778,7 +779,7 @@ fn bash_readers_follow_symlinks_the_cwd_and_a_preceding_cd() {
     plant_home_files(&w);
     std::os::unix::fs::symlink(w.home.join(".aws/credentials"), w.proj.join("k")).unwrap();
     std::os::unix::fs::symlink(w.home.join(".aws"), w.proj.join("d")).unwrap();
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         let deny = unless_off(tier, "deny");
         for cmd in ["cat k", "cat d/credentials", "cat ./k", "base64 k", "vim k"] {
             assert_eq!(
@@ -833,13 +834,13 @@ fn bash_readers_follow_symlinks_the_cwd_and_a_preceding_cd() {
             deny,
             "{tier:?}"
         );
-    }
+    });
 }
 
 #[test]
 fn mcp_home_spellings_deny() {
     let w = World::new("cp-mcp-home");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for p in [
             "$HOME/.aws/credentials",
             "${HOME}/.npmrc",
@@ -850,7 +851,7 @@ fn mcp_home_spellings_deny() {
             let want = unless_off(tier, "deny");
             assert_eq!(decision_label(&run), want, "{tier:?} {p}");
         }
-    }
+    });
 }
 
 #[test]
@@ -861,7 +862,7 @@ fn exemptions_follow_symlinks_out_of_their_tree() {
     std::fs::create_dir_all(w.home.join(".ssh")).unwrap();
     std::os::unix::fs::symlink(w.home.join(".aws/credentials"), w.home.join(".ssh/id_x")).unwrap();
     std::os::unix::fs::symlink(w.home.join(".npmrc"), w.proj.join("x-keypair.json")).unwrap();
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for cmd in [
             "ssh -i ~/.ssh/id_x host",
             "solana-keygen pubkey ./x-keypair.json",
@@ -872,7 +873,7 @@ fn exemptions_follow_symlinks_out_of_their_tree() {
                 "{tier:?} {cmd}"
             );
         }
-    }
+    });
 }
 
 /// The ways Windows spells a path on another machine's share (Git Bash passes `//h/s` as one).
@@ -895,7 +896,7 @@ fn credential_denies_hold_through_every_share_spelling() {
     let w = World::new("cp-unc");
     for share in SHARES {
         let sh = share.replace('\\', "/");
-        for tier in tiers() {
+        common::at_once(&tiers(), |tier| {
             let deny = unless_off(tier, "deny");
             for rel in [
                 "home/me/.config/solana/id.json",
@@ -930,7 +931,7 @@ fn credential_denies_hold_through_every_share_spelling() {
             ] {
                 assert_eq!(w.bash(tier, &command), deny, "{tier:?} {command}");
             }
-        }
+        });
     }
 }
 
@@ -958,10 +959,10 @@ fn loopback_shares_are_read_like_the_drive() {
             continue;
         }
         ran += 1;
-        for tier in tiers() {
+        common::at_once(&tiers(), |tier| {
             let want = unless_off(tier, "deny");
             assert_eq!(w.read(tier, &path), want, "{tier:?} {path}");
-        }
+        });
     }
     // CI's Windows runners are admin with `C$` shared: there the test must not skip it all.
     if std::env::var_os("CI").is_some() {

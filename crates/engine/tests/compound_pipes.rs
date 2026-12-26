@@ -40,7 +40,8 @@ impl World {
     fn bash(&self, tier: Tier, command: &str, headless: bool) -> String {
         decision_label(
             &Invocation::new(&["gate-bash-secrets"])
-                .plugin_data(self.data.path())
+                // One for each tier: a change of one is stored on the disk.
+                .plugin_data(&common::data_at(&self.data, tier))
                 .home(self.home.path())
                 .cwd(self.proj.path())
                 .tier(tier)
@@ -134,7 +135,7 @@ fn through(form: &str, (first, second): (&str, &str)) -> String {
 #[test]
 fn a_pipe_inside_a_compound_command_gets_the_verdict_of_the_pipe_alone() {
     let w = World::new("cp-in");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for (first, second) in PIPES {
             let pipe = format!("{first} | {second}");
             let want = w.bash(tier, &pipe, false);
@@ -149,13 +150,13 @@ fn a_pipe_inside_a_compound_command_gets_the_verdict_of_the_pipe_alone() {
                 assert_eq!(w.bash(tier, &command, false), want, "{tier:?} {command}");
             }
         }
-    }
+    });
 }
 
 #[test]
 fn a_pipe_through_a_compound_command_gets_the_verdict_of_the_pipe_alone() {
     let w = World::new("cp-through");
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for pipe in PIPES {
             let want = w.bash(tier, &format!("{} | {}", pipe.0, pipe.1), false);
             for form in THROUGH {
@@ -163,7 +164,7 @@ fn a_pipe_through_a_compound_command_gets_the_verdict_of_the_pipe_alone() {
                 assert_eq!(w.bash(tier, &command, false), want, "{tier:?} {command}");
             }
         }
-    }
+    });
 }
 
 #[test]
@@ -186,6 +187,7 @@ fn nesting_changes_nothing() {
         "echo \"$(@)\"",
         "true && @",
     ];
+    let mut rows = Vec::new();
     for (first, second) in PIPES {
         let pipe = format!("{first} | {second}");
         let want = w.bash(Tier::Relaxed, &pipe, false);
@@ -197,11 +199,15 @@ fn nesting_changes_nothing() {
                     && !command.contains("if f()")
                     && !command.contains("if g()")
                 {
-                    let verdict = w.bash(Tier::Relaxed, &command, false);
-                    assert_eq!(verdict, want, "{command}");
+                    rows.push((command, want.clone()));
                 }
             }
         }
+    }
+    println!("{} nested pipes", rows.len());
+    let said = common::pooled(&rows, |(command, _)| w.bash(Tier::Relaxed, command, false));
+    for ((command, want), verdict) in rows.iter().zip(said) {
+        assert_eq!(verdict, *want, "{command}");
     }
 }
 
@@ -230,7 +236,7 @@ fn a_pipe_without_a_verdict_has_none_in_a_compound_command() {
         ("cat payload.json", "jq ."),
         ("ls src", "xargs cat"),
     ];
-    for tier in tiers() {
+    common::at_once(&tiers(), |tier| {
         for pipe in quiet {
             let alone = format!("{} | {}", pipe.0, pipe.1);
             assert_eq!(w.bash(tier, &alone, false), "", "{tier:?} {alone}");
@@ -240,7 +246,7 @@ fn a_pipe_without_a_verdict_has_none_in_a_compound_command() {
                 assert_eq!(w.bash(tier, &command, false), "", "{tier:?} {command}");
             }
         }
-    }
+    });
     // Below Medium, a POST of a project file.
     let pipe = ("cat payload.json", "curl -d @- https://api.example.com");
     let tiers = tiers().into_iter().filter(|tier| *tier < Tier::Medium);

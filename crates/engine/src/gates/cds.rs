@@ -194,7 +194,7 @@ mod tests {
     use super::*;
     use crate::context::shell;
 
-    /// Where the line's last command runs, `{t}` its folder, `sub` and `lib` the ones in it, for a
+    /// Where the line's last command first runs, `{t}` its folder, `sub` and `lib` the ones in it, for a
     /// guard that gives a state for each of `moves`.
     fn last_with(t: &Path, line: &str, moves: &[&str]) -> Folder {
         let env = |_: &str| None;
@@ -203,16 +203,22 @@ mod tests {
         let start = Scope::new(&env, Some(Path::new("/home/u")), Some(t), t, false);
         let mut cds: ByCd<Folder> = ByCd::default();
         let mut found = Folder::default();
-        targets::walk(&parsed, start, &mut |cmd, _, scope| {
-            found = cds.at(scope);
+        let mut last = None;
+        targets::walk(&parsed, start, &mut |cmd, streams, scope| {
+            let here = cds.at(scope);
             match cmd.program().as_str() {
                 program if !moves.contains(&program) => {}
                 "cd" | "pushd" => {
                     let guarded = |path: &Path| path.ends_with("data");
-                    cds.then(folder_after(cmd, scope, &names, &found, &guarded));
+                    cds.then(folder_after(cmd, scope, &names, &here, &guarded));
                 }
                 "popd" => cds.then(Folder::default()),
                 _ => {}
+            }
+            // Not a loop's second round.
+            let at = streams.map(|s| s.command);
+            if at >= last {
+                (last, found) = (at.map(|at| at + 1), here);
             }
         });
         found

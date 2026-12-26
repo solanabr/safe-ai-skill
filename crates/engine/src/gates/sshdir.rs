@@ -59,6 +59,7 @@ use crate::gate::Verdict;
 use crate::gates::bash::{glob_match, MAX_PARSE_BYTES};
 use crate::gates::codeuse::{self, names_home, Call};
 use crate::gates::copyargs::{self, Dest};
+use crate::gates::fetchexec::read_capped;
 use crate::gates::secretpath;
 use crate::gates::targets::{self, LineLinks, Scope};
 use crate::gates::unknowns::LineNames;
@@ -281,6 +282,9 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
     let mut found: Option<Verdict> = None;
     let root = crate::gates::envread::session_root(cwd);
     let start = Scope::new(&env, home, root.as_deref(), cwd, true);
+    let parsed = with_sourced(command, parsed, &start, &|value| {
+        spells_ssh(Path::new(value))
+    });
     // A line none of whose commands can make a link makes none: no walk to look.
     let links = match targets::may_make_links(&parsed) {
         true => targets::line_links(&parsed, &start),
@@ -348,6 +352,77 @@ struct Line<'l> {
     links: &'l LineLinks,
     /// Below Medium, the links it makes itself ([`own_links`]); `None` where all of `links` do.
     own: Option<&'l LineLinks>,
+}
+
+/// The most bytes read of a file a line sources (`nvm.sh` has 150 KB).
+const MAX_SOURCED: u64 = 1 << 20;
+
+/// The line `command`, read as `parsed`, for the guards of writes into the login folder and of mounts,
+/// with what the files it sources set. Such a file (`. .venv/bin/activate`) may set any name, which
+/// names nothing by itself all the same. A name that it sets to a value which `guarded` says is a
+/// guarded place's counts as set there by the line: where the hook can read the file, and where the
+/// line spells what it writes to it (`echo N=… > s.sh && . ./s.sh`).
+pub(crate) fn with_sourced(
+    command: &str,
+    mut parsed: shell::Parsed,
+    start: &Scope,
+    guarded: &dyn Fn(&str) -> bool,
+) -> shell::Parsed {
+    let sources = |cmd: &SimpleCommand| matches!(cmd.program().as_str(), "." | "source");
+    if !parsed.commands.iter().any(sources) {
+        return parsed;
+    }
+    let guarded = |text: &str| -> Vec<shell::Step> {
+        let set = assigned(text).into_iter().filter(|(_, v)| guarded(v));
+        let word = |(name, value)| Word::spelled(&format!("{name}={value}"));
+        set.map(|pair| shell::Step::Assign(word(pair))).collect()
+    };
+    let written = guarded(command);
+    // What each command that sources a file sets, by its place among the line's.
+    let mut sets: Vec<(usize, Vec<shell::Step>)> = Vec::new();
+    targets::walk(&parsed, start.clone(), &mut |cmd, _, scope| {
+        let Some(file) = cmd.words.get(1).filter(|_| sources(cmd)) else {
+            return;
+        };
+        let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
+        let Some(at) = at.filter(|at| sets.iter().all(|(seen, _)| seen != at)) else {
+            return;
+        };
+        let texts = scope.paths(file).into_iter();
+        let texts = texts.filter_map(|path| read_capped(&path, MAX_SOURCED));
+        let read = texts.flat_map(|text| guarded(&text));
+        sets.push((at, written.iter().cloned().chain(read).collect()));
+    });
+    for (at, steps) in sets {
+        let run = parsed.steps.iter();
+        let run = run.clone().position(|s| *s == shell::Step::Run(at));
+        if let Some(run) = run {
+            parsed.steps.splice(run + 1..run + 1, steps);
+        }
+    }
+    // `export $(cat f)` sets what a file's text says, which may be anything (rule 4).
+    parsed.sets_unseen = parsed.commands.iter().any(|cmd| {
+        let sets = matches!(cmd.program().as_str(), "export" | "declare" | "typeset");
+        let values = cmd.words.iter().skip(1);
+        sets && values.map(|w| &w.text).any(|w| w.starts_with(['$', '`']))
+    });
+    parsed
+}
+
+/// Each `NAME=value` in the shell text `text`, quotes left out: also one that a line prints into a file.
+fn assigned(text: &str) -> Vec<(String, String)> {
+    let plain = text.replace("\\n", "\n").replace(['"', '\''], "");
+    let words = plain.split(|c: char| c.is_whitespace() || ";&|()".contains(c));
+    let pairs = words.filter_map(|word| word.split_once('='));
+    let pairs = pairs.map(|(name, value)| (name.trim_end_matches('+'), value));
+    let is_name = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    pairs
+        .filter(|(name, _)| is_name(name))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 /// Programs whose links, where they make any, are in what they read or fetch: that is far more often
@@ -874,7 +949,7 @@ fn spells_key(name: &str) -> bool {
 }
 
 /// Whether `path` spells `.ssh`, or in its last part a name that [`spells_key`].
-fn spells_ssh(path: &Path) -> bool {
+pub(crate) fn spells_ssh(path: &Path) -> bool {
     let mut parts = path.components();
     parts.any(|c| c.as_os_str().eq_ignore_ascii_case(".ssh"))
         || path

@@ -472,6 +472,29 @@ fn beside_a_folder_the_line_makes_stays_silent() {
     w.assert_silent(&beside_a_folder_the_line_makes());
 }
 
+/// Integration item 19: an archive on disk is read for its links.
+#[test]
+fn a_link_an_archive_holds_leads_its_delete() {
+    let w = with_archives("sameline-archive");
+    w.assert_refused(&[
+        (
+            Call::bash("tar -xf \"$TMPDIR\"/a/links.tar -C \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*"),
+            home_wipe(&w),
+        ),
+        (
+            Call::bash("cd \"$TMPDIR\"/a && tar -xf links.tar && rm -rf l/*"),
+            home_wipe(&w),
+        ),
+    ]);
+    assert_from_medium(
+        &w,
+        &[
+            Call::bash("tar -xf \"$TMPDIR\"/a/x.tar -C \"$TMPDIR\" && rm -rf \"$TMPDIR\"/l/*"),
+            Call::bash("cd \"$TMPDIR\"/a && tar -xf x.tar && rm -rf l/*"),
+        ],
+    );
+}
+
 #[test]
 fn makers_beside_their_deletes_stay_silent() {
     // `x.tar` is there: one that is not may hold anything.

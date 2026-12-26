@@ -212,6 +212,14 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     let home = homes.first().map(PathBuf::as_path);
     let root = crate::gates::envread::session_root(cwd);
     let start = targets::Scope::new(&env, home, root.as_deref(), cwd, true);
+    // What a sourced file sets to a store's name (`N=.aws`), alone or below the home.
+    let parsed = sshdir::with_sourced(command, parsed, &start, &|value| {
+        let below = ["~/", "$HOME/", "${HOME}/"];
+        let below = below.iter().find_map(|h| value.strip_prefix(h));
+        let path = Path::new(below.unwrap_or(value));
+        let store = |home: &PathBuf| credpaths::is_credential(&lexical(&home.join(path)));
+        sshdir::spells_ssh(path) || homes.iter().any(store)
+    });
     let links_may = targets::may_make_links(&parsed);
     let all = match links_may {
         true => targets::line_links(&parsed, &start),
@@ -1587,6 +1595,28 @@ mod tests {
 
     fn d(cmd: &str, tier: Tier) -> Option<Verdict> {
         decide(cmd, Path::new("/tmp/proj"), &Policy::default(), tier)
+    }
+
+    /// A file the line sources may set any name, which names nothing by itself; one that the file, as
+    /// the hook reads it, sets to a store's name counts.
+    #[test]
+    fn a_name_a_sourced_file_sets_counts_where_it_is_a_stores() {
+        let dir = std::env::temp_dir().join(format!("sas-sourced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plain.sh"), "N=build\nK=~/.aws\n").unwrap();
+        std::fs::write(dir.join("aws.sh"), "export N='.aws'\n").unwrap();
+        for tier in [Tier::Relaxed, Tier::High] {
+            let asks = |line: &str| decide(line, &dir, &Policy::default(), tier).is_some();
+            assert!(!asks(". ./plain.sh && docker run -v ~/$N:/w img"));
+            assert!(!asks(
+                ". ./missing.sh && docker run -v \"$SAS_A/$SAS_B\":/w img"
+            ));
+            assert!(asks(". ./aws.sh && docker run -v ~/$N:/w img"));
+            assert!(asks(
+                "echo N=.aws > n.sh && . ./n.sh && docker run -v ~/$N:/w img"
+            ));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A folder a `cd` names by nothing the hook knows is no home, and what is spelled out below it

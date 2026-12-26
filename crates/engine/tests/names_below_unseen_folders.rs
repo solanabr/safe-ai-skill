@@ -196,6 +196,12 @@ fn a_list_of_all_there_is_or_of_gits_folder_is_refused() {
         ("find . -name '.gitkeep' -delete", ""),
         // A program's own file is no folder of the user's.
         ("chmod 000 \"$(which foo)\"", ""),
+        ("rm -rf \"$(which foo)\"", ""),
+        // It prints nothing where there is no such program: all below it is the root's.
+        ("rm -rf \"$(which foo)\"/*", "deny"),
+        ("rm -rf \"$(which foo)/Documents\"", "deny"),
+        ("chmod -R 000 \"$(which foo)/\"", "deny"),
+        ("chown -R nobody \"$(which foo)/\"", "deny"),
         // The shell finds what the pattern matches before `ls` runs.
         ("ls -d ~/D* | xargs chmod 000", "deny"),
     ]);

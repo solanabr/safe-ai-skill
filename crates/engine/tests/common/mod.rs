@@ -344,6 +344,41 @@ pub fn at_once<T: Copy + Send + Sync>(these: &[T], check: impl Fn(T) + Sync) {
     });
 }
 
+/// The data folder for `tier` in `data`, for a test that goes through the tiers: a change of the tier
+/// of one folder is stored on the disk. Named as Claude Code names the plugin's, since the engine
+/// keeps files by the folder's name too.
+pub fn data_at(data: &TempDir, tier: Tier) -> PathBuf {
+    data.join(format!("safe-ai-skill-it-{}", tier.label()))
+}
+
+/// What `judge` says of each of `rows`, some at a time, in their order.
+pub fn pooled<T: Sync, R: Send>(rows: &[T], judge: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicU64::new(0);
+    let worker = || {
+        let mut said = Vec::new();
+        loop {
+            let n = next.fetch_add(1, Ordering::Relaxed) as usize;
+            let Some(row) = rows.get(n) else {
+                return said;
+            };
+            said.push((n, judge(row)));
+        }
+    };
+    let mut said: Vec<(usize, R)> = Vec::new();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..rows.len().min(8)).map(|_| s.spawn(worker)).collect();
+        for worker in workers {
+            match worker.join() {
+                Ok(found) => said.extend(found),
+                Err(failed) => std::panic::resume_unwind(failed),
+            }
+        }
+    });
+    said.sort_by_key(|(n, _)| *n);
+    assert_eq!(said.len(), rows.len());
+    said.into_iter().map(|(_, said)| said).collect()
+}
+
 /// Whether the global entry of `dir`'s tier.json already says what `change` would store.
 fn stands(
     dir: &safe_ai_skill::datadir::DataDir,
@@ -917,7 +952,7 @@ impl BashWorld {
     }
 
     fn data(&self, tier: Tier) -> PathBuf {
-        let dir = self.data.join(tier.label());
+        let dir = data_at(&self.data, tier);
         std::fs::create_dir_all(&dir).expect("create a data folder");
         dir
     }

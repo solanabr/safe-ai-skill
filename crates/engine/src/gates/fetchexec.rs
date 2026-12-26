@@ -2217,7 +2217,7 @@ fn contains_name(hay: &str, name: &str) -> bool {
 }
 
 /// `path`'s text when it is a regular file of at most `cap` bytes.
-fn read_capped(path: &Path, cap: u64) -> Option<String> {
+pub(crate) fn read_capped(path: &Path, cap: u64) -> Option<String> {
     let meta = crate::localfs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > cap {
         return None;
