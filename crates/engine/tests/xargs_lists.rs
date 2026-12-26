@@ -59,6 +59,10 @@ fn a_delete_of_what_a_list_names_is_judged_from_medium() {
             "cat list | xargs -I{} sh -c 'rm -rf {}'",
             "rm -rf $(cat list)",
         ),
+        (
+            "cat list | xargs -I{} sh -c 'rm -rf {}/*'",
+            "rm -rf $(cat list)/*",
+        ),
         ("head -20 list | xargs rm -rf", "rm -rf $(head -20 list)"),
         (
             "tail -n +6 list | xargs rm -rf",
@@ -159,6 +163,7 @@ fn what_the_line_shows_xargs_is_refused_from_relaxed() {
         "printf '%s\\n' ~/Documents | xargs rm -rf",
         "xargs rm -rf <<< ~/Documents",
         "cat list | xargs rm -rf ~/Documents",
+        "cat list | xargs -I{} rm -rf {}/tier.json",
         "(echo ~/Documents; cat list) | xargs rm -rf",
         "echo ~/Documents | cat - list | xargs rm -rf",
         "printf '%s\\n' build \"$HOME/Documents\" | sort | xargs rm -rf",

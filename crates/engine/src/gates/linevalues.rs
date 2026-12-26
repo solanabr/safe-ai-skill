@@ -2195,7 +2195,8 @@ enum Fit {
 }
 
 /// How `pats` fits `cells[..cut]`, for each `cut` from none of them to all: a cell the hook does
-/// not know (`None`) may hold any text, so a fit across one is [`Fit::Maybe`].
+/// not know (`None`) may hold any text, so a fit across one is [`Fit::Maybe`], but where a `*` takes
+/// it, whatever it holds.
 fn fits(pats: &[Pat], cells: &[Option<char>]) -> Vec<Fit> {
     let close = |reach: &mut [bool]| {
         for at in 0..pats.len() {
@@ -2204,39 +2205,47 @@ fn fits(pats: &[Pat], cells: &[Option<char>]) -> Vec<Fit> {
             }
         }
     };
-    let fit = |reach: &[bool], unknown: bool| match (reach[pats.len()], unknown) {
-        (false, _) => Fit::No,
-        (true, true) => Fit::Maybe,
-        (true, false) => Fit::Yes,
-    };
-    let mut reach = vec![false; pats.len() + 1];
-    reach[0] = true;
-    close(&mut reach);
-    let mut out = Vec::with_capacity(cells.len() + 1);
-    out.push(fit(&reach, false));
-    let mut unknown = false;
-    for cell in cells {
+    let step = |reach: &[bool], c: char| {
         let mut next = vec![false; pats.len() + 1];
+        for at in (0..pats.len()).filter(|&at| reach[at]) {
+            match &pats[at] {
+                Pat::Any => next[at] = true,
+                pat if pat.takes(c) => next[at + 1] = true,
+                _ => {}
+            }
+        }
+        next
+    };
+    // How far the pattern gets with some text of the parts the hook does not know, and with any.
+    let mut may = vec![false; pats.len() + 1];
+    may[0] = true;
+    close(&mut may);
+    let mut must = may.clone();
+    let fit = |may: &[bool], must: &[bool]| match (may[pats.len()], must[pats.len()]) {
+        (_, true) => Fit::Yes,
+        (true, false) => Fit::Maybe,
+        (false, false) => Fit::No,
+    };
+    let mut out = Vec::with_capacity(cells.len() + 1);
+    out.push(fit(&may, &must));
+    for cell in cells {
         match cell {
             None => {
-                unknown = true;
-                if let Some(first) = reach.iter().position(|&r| r) {
-                    next[first..].iter_mut().for_each(|r| *r = true);
+                if let Some(first) = may.iter().position(|&r| r) {
+                    may[first..].iter_mut().for_each(|r| *r = true);
+                }
+                for (at, reached) in must.iter_mut().enumerate() {
+                    *reached &= pats.get(at) == Some(&Pat::Any);
                 }
             }
             Some(c) => {
-                for at in (0..pats.len()).filter(|&at| reach[at]) {
-                    match &pats[at] {
-                        Pat::Any => next[at] = true,
-                        pat if pat.takes(*c) => next[at + 1] = true,
-                        _ => {}
-                    }
-                }
+                may = step(&may, *c);
+                must = step(&must, *c);
             }
         }
-        close(&mut next);
-        reach = next;
-        out.push(fit(&reach, unknown));
+        close(&mut may);
+        close(&mut must);
+        out.push(fit(&may, &must));
     }
     out
 }
@@ -3265,10 +3274,11 @@ mod tests {
         assert_eq!(put("rm ${D#z}", "ab$X"), "rm ab$X");
         assert_eq!(put("rm ${D#abc}", "ab$X"), "rm ${D#abc}");
         assert_eq!(put("rm ${D#x}", "$X/a"), "rm ${D#x}");
-        assert_eq!(put("rm ${D##*/}", "$X/a"), "rm ${D##*/}");
+        assert_eq!(put("rm ${D#*/}", "$X/a"), "rm ${D#*/}");
         assert_eq!(put("rm ${D#$X}", "ab"), "rm ${D#$X}");
-        // The home's text is known.
+        // The home's text is known, and a `*` takes all of one that is not.
         assert_eq!(put("rm ${D##*/}", "$HOME/a"), "rm a");
+        assert_eq!(put("rm ${D##*/}", "$X/a"), "rm a");
         // Another name, or another expansion of this one, is left alone.
         assert_eq!(put("rm ${D2#x} ${D:-y}", "x"), "rm ${D2#x} ${D:-y}");
         assert!(uses_variable("rm \"${D#x}\"", "D"));
@@ -3400,6 +3410,23 @@ mod tests {
             cuts("rm ${D##*/}", &given(&[("D", "$X")])),
             Ok(vec!["rm ".to_string(), "rm $X".to_string()])
         );
+        // A `*` takes a part the hook does not know, whatever it holds: no cut goes past the last `/`
+        // the value spells, or stops before the first.
+        let reads = |cut: &str, value: &str| {
+            let read = cuts(&format!("rm ${{D{cut}}}"), &given(&[("D", value)])).unwrap();
+            let read = read.iter().map(|text| text[3..].to_string());
+            read.collect::<Vec<_>>()
+        };
+        assert_eq!(reads("%/*", "/a/b/$N/$V"), ["/a/b/$N/", "/a/b/$N"]);
+        assert_eq!(reads("%/*", "/a/b/$N/$V.js"), ["/a/b/$N/", "/a/b/$N"]);
+        assert_eq!(reads("%/*/*", "/a/$N/$V"), ["/a/$N/", "/a/$N", "/a/", "/a"]);
+        assert_eq!(reads("%%/*", "/a/$N"), [""]);
+        assert_eq!(reads("%%/*", "$N/a/b"), ["", "$N"]);
+        assert_eq!(reads("##*/", "/a/$N/$V"), ["", "$V"]);
+        assert_eq!(reads("#*/", "$N/a/b"), ["/a/b", "a/b"]);
+        assert_eq!(reads("/b*/x", "a/b$N"), ["a/x"]);
+        // A pattern that asks something of that part may fit it or not.
+        assert_eq!(reads("%/c", "/a/$N"), ["/a/", "/a", "/a/$N"]);
         // The line's other values in the value; past the cap, too many.
         assert_eq!(
             cuts("rm ${D:1}", &given(&[("D", "Z$C/x"), ("C", "y")])),

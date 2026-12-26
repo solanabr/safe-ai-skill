@@ -175,6 +175,12 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
     if matches!(tripwire, Decision::Deny { .. }) {
         return tripwire;
     }
+    let tripwire = match tripwire {
+        Decision::Defer if budget.links_unread && policy.tier() > Tier::Relaxed => {
+            Decision::from(creddump::too_large("find -L"))
+        }
+        tripwire => tripwire,
+    };
     let nested = tamper::decide_nested_claude(command);
     if matches!(nested, Decision::Deny { .. }) {
         return nested;

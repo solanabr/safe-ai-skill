@@ -255,13 +255,19 @@ fn find_deletes_transcripts(command: &str, cwd: &Path) -> Option<String> {
     let targets = finds::transcript_targets(&homes);
     // From a start that names nothing by itself, where a test spells the config folder.
     let twin = |path: &Path| renamed(path, |name| name == ".claude");
+    let unfinished = std::cell::Cell::new(false);
     let reading = Reading {
         unset_anywhere: false,
         twin: Some(&twin),
+        unfinished: Some(&unfinished),
         ..Reading::worst()
     };
     let home = homes.home.as_deref();
-    let reach = line_could_delete(command, Some(cwd), home, &targets, &reading)?;
+    let reach = line_could_delete(command, Some(cwd), home, &targets, &reading);
+    if unfinished.get() {
+        follower_unfinished("find -L");
+    }
+    let reach = reach?;
     Some(format!("find {}", reach.start))
 }
 
@@ -9249,13 +9255,13 @@ fn link_hit(path: &Path) -> Option<Matched> {
     reached.or_else(|| literal_hit(path, Exempt::None))
 }
 
-/// The ask for the archive or copy `what`, whose folder's links the walk could not finish: the
-/// program takes what they lead to.
-fn too_large(what: &str) -> Verdict {
+/// The ask for the archive, copy, search or finder `what`, whose folder's links the walk could not
+/// finish: the program takes what they lead to.
+pub(crate) fn too_large(what: &str) -> Verdict {
     Verdict::Ask(format!(
         "safe-ai-skill: `{what}` takes what the links inside the folder lead to, and the folder is \
-         too large to look through for links; approve if none of them leads to keys, credentials \
-         or Claude Code's transcripts."
+         too large to look through for links; approve if none of them leads to keys, credentials, \
+         Claude Code's transcripts or safe-ai-skill's own files."
     ))
 }
 

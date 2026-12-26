@@ -21,6 +21,7 @@
 //! Call lines: `main::cmd_gate_bash` and `main::cmd_gate_bash_secrets` ([`decide_bash`]) and
 //! `main::cmd_gate_tamper` ([`decide_file`]).
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -63,22 +64,26 @@ pub(crate) fn is_file_clobber(program: &str) -> bool {
 
 /// The verdict for a Bash `command` run in `cwd`; `None` is no opinion.
 pub fn decide_bash(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
-    let _ = (policy, tier);
-    decide_text(command, command, cwd, 0)
+    let _ = policy;
+    decide_text(command, command, cwd, 0, tier)
 }
 
 /// Deepest dynamic `eval`/`-c` script re-parsed for wallet shapes.
 const MAX_SCRIPT_DEPTH: usize = 4;
 
-/// [`decide_bash`] for `text` (the whole `command`, or a dynamic `eval`/`-c` script in it,
-/// re-parsed with its expansions as dynamic words).
-fn decide_text(command: &str, text: &str, cwd: &Path, depth: usize) -> Option<Verdict> {
+/// [`decide_bash`] for `text` (the whole `command`, or a dynamic `eval`/`-c` script in it, re-parsed
+/// with its expansions as dynamic words). A finder whose folder is too large to look through for the
+/// links it follows asks from Medium up.
+fn decide_text(command: &str, text: &str, cwd: &Path, depth: usize, tier: Tier) -> Option<Verdict> {
     let wallet = Target {
         load: &Wallets::load,
         keygen: true,
         extended: false,
+        links_unread: Cell::new(false),
     };
-    scan(text, cwd, depth, &wallet).map(|what| deny(what, command))
+    let found = scan(text, cwd, depth, &wallet).map(|what| deny(what, command));
+    let unread = || wallet.links_unread.get() && tier > Tier::Relaxed;
+    found.or_else(|| unread().then(|| crate::gates::creddump::too_large("find -L")))
 }
 
 /// What [`scan`] protects and which commands it reads.
@@ -90,6 +95,8 @@ struct Target<'a> {
     /// Also read `chmod`/`chown`, `find -delete|-exec` and work-tree-rewriting `git`
     /// subcommands ([`extended_clobber`]).
     extended: bool,
+    /// Set when a finder starts in a folder too large to look through for the links it follows.
+    links_unread: Cell<bool>,
 }
 
 /// What in `text` deletes, moves or overwrites one of `target`'s files (or a directory holding
@@ -166,7 +173,7 @@ fn scan(text: &str, cwd: &Path, depth: usize, target: &Target) -> Option<String>
             return Some(reason);
         }
     }
-    if let Some(reason) = finder_deletes(text, cwd, &homes, &wallets) {
+    if let Some(reason) = finder_deletes(text, cwd, &homes, &wallets, &target.links_unread) {
         return Some(reason);
     }
     if redirects {
@@ -250,6 +257,7 @@ pub fn clobber_of(command: &str, cwd: &Path, files: &[PathBuf]) -> Option<String
         load: &load,
         keygen: false,
         extended: true,
+        links_unread: Cell::new(false),
     };
     scan(command, cwd, 0, &target)
 }
@@ -1685,7 +1693,13 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
 /// expression deletes a file its tests could match there, from a start that holds it
 /// ([`finddelete::line_could_delete`]). One with no test that picks a file out deletes all it finds: it
 /// counts from the wallet's folder and from each above it but the root, which is the delete guard's.
-fn finder_deletes(text: &str, cwd: &Path, homes: &Homes, wallets: &Wallets) -> Option<String> {
+fn finder_deletes(
+    text: &str,
+    cwd: &Path,
+    homes: &Homes,
+    wallets: &Wallets,
+    links_unread: &Cell<bool>,
+) -> Option<String> {
     let mut targets = Vec::new();
     let mut named = Vec::new();
     for wallet in &wallets.canonical {
@@ -1712,6 +1726,7 @@ fn finder_deletes(text: &str, cwd: &Path, homes: &Homes, wallets: &Wallets) -> O
     let reading = finddelete::Reading {
         unset_anywhere: false,
         twin: Some(&twin),
+        unfinished: Some(links_unread),
         ..finddelete::Reading::worst()
     };
     let home = homes.expand_base();
@@ -1902,6 +1917,7 @@ mod tests {
             load: &load,
             keygen: false,
             extended: false,
+            links_unread: Cell::new(false),
         };
         let (t, h) = (temp.display(), home.display());
         let found = |line: &str| scan(line, &work, 0, &target);
@@ -1996,6 +2012,7 @@ mod tests {
             load: &load,
             keygen: false,
             extended: false,
+            links_unread: Cell::new(false),
         };
         let t = temp.display();
         let found = |line: &str| scan(line, &work, 0, &target);
@@ -2051,6 +2068,7 @@ mod tests {
             load: &load,
             keygen: false,
             extended: false,
+            links_unread: Cell::new(false),
         };
         let (t, h) = (temp.display(), home.display());
         let found = |line: &str| scan(line, &work, 0, &target);

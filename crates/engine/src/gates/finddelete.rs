@@ -22,11 +22,12 @@
 //! **Links.** A start that is a link is entered only with `-H`, `-L`, `-follow` or a slash after it;
 //! fd enters it. Under `-L`/`-follow` (fd's `-L`) find follows the links inside a start too. The
 //! reader walks the start for them within the run's lookups and judges each where it leads; when the
-//! lookups run out first, at its worst. It walks only when the finder could act on a protected file
-//! wherever a link leads, so `find -L . -name '*.pyc' -delete` costs nothing. After a `cd` the hook
-//! cannot place, and from a start it cannot, the finder may be anywhere (`/`); one that names nothing
-//! by itself (`"$OUT_DIR"`, `"$(dirname "$0")"`) leads to a guarded file only for a guard that says
-//! so, or by a name a test spells ([`Reading::twin`]).
+//! lookups run out first, at its worst, or for a guard that asks to be told, not at all
+//! ([`Reading::unfinished`]). It walks only when the finder could act on a protected file wherever a
+//! link leads, so `find -L . -name '*.pyc' -delete` costs nothing. After a `cd` the hook cannot
+//! place, and from a start it cannot, the finder may be anywhere (`/`); one that names nothing by
+//! itself (`"$OUT_DIR"`, `"$(dirname "$0")"`) leads to a guarded file only for a guard that says so,
+//! or by a name a test spells ([`Reading::twin`]).
 //!
 //! A finder with no test that can pick out one file (a name or path, or its size, mode, inode or
 //! link count) deletes all of a folder. Below the protected folders that is the delete guard's

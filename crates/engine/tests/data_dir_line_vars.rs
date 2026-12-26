@@ -950,6 +950,58 @@ fn a_trim_a_substitution_and_a_slice_are_read_as_the_shell_reads_them() {
     w.assert_off_silent(&past[..1]);
 }
 
+/// A trim at a `/` of a value whose last parts the hook does not know (`$NAME`, `$VER`: nothing sets
+/// them) goes no further up than the last `/` the line spells: a `*` takes any text.
+#[test]
+fn a_trim_before_an_unknown_part_keeps_the_folders_the_line_spells() {
+    let w = World::new("line-vars-trim-unknown");
+    let home = w.home.to_string_lossy().into_owned();
+    age_home(&w);
+    let silent: Vec<Call> = [
+        "OUT=$HOME/builds/$NAME/$VER; rm -rf \"${OUT%/*}/old\"",
+        "OUT=~/builds/$NAME/$VER; rm -rf \"${OUT%/*}/old\"",
+        "OUT=/Users/dev/builds/$NAME/$VER; rm -rf \"${OUT%/*}/old\"",
+        "OUT=$HOME/Documents/app/builds/$NAME/$VER; rm -rf \"$HOME/Documents/app/builds/$NAME\"",
+        "OUT=$HOME/Documents/app/builds/$NAME/$VER; rm -rf \"${OUT%/*}\"",
+        "OUT=$HOME/Documents/app/builds/$NAME/$VER; mv \"${OUT%/*}\" old",
+        "OUT=$HOME/builds/$NAME/$VER; mkdir -p \"${OUT%/*}\"; rm -rf \"$OUT\"",
+        "OUT=$HOME/builds/$NAME/$VER; cp app.js \"${OUT%/*}/app.js\"",
+        "OUT=$HOME/builds/$NAME/$VER.js; rm -f \"dist/${OUT##*/}\"",
+        "OUT=$HOME/builds/app-$VER; rm -rf \"${OUT%-*}-old\"",
+        "OUT=$HOME/builds/app/$VER; rm -rf \"${OUT/app*/old}\"",
+    ]
+    .into_iter()
+    .map(Call::bash)
+    .collect();
+    let refused = pairs(&[
+        ("D=$HOME/$VER; rm -rf \"${D%/*}\"", format!("rm -rf {home}")),
+        (
+            "D=$HOME/x/$VER; rm -rf \"${D%%/x*}\"",
+            format!("rm -rf {home}"),
+        ),
+        (
+            "D=$HOME/x/$VER; rm -rf \"${D/\\/x*}\"",
+            format!("rm -rf {home}"),
+        ),
+        (
+            "D=$HOME/$NAME/$VER; rm -rf \"${D%/*}\"",
+            format!("rm -rf {home}/$NAME"),
+        ),
+        (
+            "D=$HOME/.ssh/$VER; rm -rf \"${D%/*}\"",
+            format!("rm -rf {home}/.ssh"),
+        ),
+        (
+            "D=$HOME/.ssh/$NAME/$VER; rm -rf \"${D%/*/*}\"",
+            format!("rm -rf {home}/.ssh"),
+        ),
+    ]);
+    w.assert_refused(&refused);
+    w.assert_off_like_targets(&refused);
+    w.assert_silent(&silent);
+    w.assert_off_silent(&silent);
+}
+
 /// A value read in another case (bash's `${D^^}`, `${D,,}`, `${D~~}` and `${D@U}`, zsh's `${(U)D}`,
 /// `${D:l}` and `$D:l`, a list's words, `$HOME` itself, `declare -u`) is judged as the value
 /// itself, which the Mac's file system takes in any case.

@@ -238,6 +238,19 @@ fn wrapped_ln(w: &World) -> Vec<(Call, Call)> {
         "echo ~ | xargs -I{} ln -s {} \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/*",
         "echo ~ \"$TMPDIR\"/l | xargs ln -s && rm -rf \"$TMPDIR\"/l/*",
         "parallel ln -s {} \"$TMPDIR\"/l ::: ~ && rm -rf \"$TMPDIR\"/l/*",
+        // parallel's options that take a value, and arguments it pairs by position.
+        "parallel -j 4 ln -s {} \"$TMPDIR\"/l ::: ~ && rm -rf \"$TMPDIR\"/l/*",
+        "parallel -I @ ln -s @ \"$TMPDIR\"/l ::: ~ && rm -rf \"$TMPDIR\"/l/*",
+        "parallel --link ln -s {1} {2} ::: ~ ::: \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/*",
+        // The input's name inside a destination the line spells (BSD and GNU find replace `{}`
+        // anywhere in an argument).
+        "echo l | xargs -I{} ln -s ~ \"$TMPDIR\"/{} && rm -rf \"$TMPDIR\"/l/*",
+        "find \"$TMPDIR\" -maxdepth 1 -name a -exec ln -s ~ {}/x \\; && rm -rf \"$TMPDIR\"/a/x/*",
+        // fd's other placeholders name the link by what fd found (`{/}` its last part, `{/.}` that
+        // without its extension), and `-X` hands them all to `ln -t`, which names each so.
+        "fd -t d -d 1 '^home$' ~/.. -x ln -s {} \"$TMPDIR\"/{/} && rm -rf \"$TMPDIR\"/home/*",
+        "fd -t d -d 1 '^home$' ~/.. -x ln -s {} \"$TMPDIR\"/{/.} && rm -rf \"$TMPDIR\"/home/*",
+        "fd -t d -d 1 '^home$' ~/.. -X ln -s -t \"$TMPDIR\" && rm -rf \"$TMPDIR\"/home/*",
     ]
     .into_iter()
     .map(|line| (Call::bash(line), home_wipe(w)))

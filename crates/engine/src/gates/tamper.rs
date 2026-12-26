@@ -190,6 +190,9 @@ const TOO_COMPLEX: &str = "safe-ai-skill: command too complex to inspect; review
 pub struct Budget {
     left: u64,
     deadline: Instant,
+    /// A finder that follows links starts in a folder too large to look through for them, so where they
+    /// lead is not known: the caller asks from Medium up.
+    pub(crate) links_unread: bool,
 }
 
 /// A [`Budget`] ran out.
@@ -209,6 +212,7 @@ impl Budget {
         Budget {
             left: units,
             deadline: now.checked_add(time).unwrap_or(now),
+            links_unread: false,
         }
     }
 
@@ -735,9 +739,11 @@ fn scan_bash(
     if let Some(reason) = line_values {
         return Ok(Some(reason));
     }
-    if let Some(reason) = find_deletes_own(command, protected, links) {
+    let unfinished = Cell::new(false);
+    if let Some(reason) = find_deletes_own(command, protected, links, &unfinished) {
         return Ok(Some(reason));
     }
+    budget.links_unread |= unfinished.get();
     let lookups = secretpath::Lookups::enter();
     if let Some(reason) = reached_through_links(command, protected, links) {
         return Ok(Some(reason));
@@ -897,11 +903,21 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
             let words = cmd.words.iter().chain(written.iter().copied());
             words.chain(&unnamed)
         };
+        // What a list the line does not show hands an `xargs`, with no name after it, is no folder of
+        // ours by itself: all of such a one is the delete guard's, from Medium up.
+        let from_a_list = |word: &Word| {
+            let rests = parsed.lists.iter();
+            let mut rests = rests.filter_map(|list| word.text.strip_prefix(list.as_str()));
+            rests.any(|rest| !rest.contains(char::is_alphanumeric))
+        };
         for (word, scope) in words().flat_map(|word| scopes().map(move |scope| (word, scope))) {
             // A `..` below a part that names nothing leads nowhere of ours by itself; what is
             // spelled after it counts by its name ([`LinkedLine::kind`]).
             let relative = !word.text.starts_with(['/', '~', '$', '`']);
             if unset_folder && relative || line.unset_parts(word, scope).is_some() {
+                continue;
+            }
+            if from_a_list(word) {
                 continue;
             }
             let mut landings = match dotdot {
@@ -1000,7 +1016,8 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
         // cache path is read-only use, and the text scan judges a run of it.
         let ended = ended_words(cmd, feeds);
         let unentered = unentered_words(cmd);
-        for (word, whole) in opened_words(cmd, &written) {
+        let opened = opened_words(cmd, &written).into_iter();
+        for (word, whole) in opened.filter(|(word, _)| !from_a_list(word)) {
             let takes = Takes {
                 whole,
                 ends: ended.contains(&word.text),
@@ -2081,8 +2098,14 @@ pub(crate) fn unpack_targets(cmd: &SimpleCommand) -> Vec<Word> {
 ///
 /// A start that names nothing by itself (`"$OUT_DIR"`, `"$(dirname "$0")"`, `.` after a `cd` there)
 /// counts where a test spells a name only ours have ([`finddelete::Reading::twin`]). At tier Off
-/// (`links`) a read from above our folders counts where a test names a file of ours.
-fn find_deletes_own(command: &str, protected: &Protected, links: Links) -> Option<String> {
+/// (`links`) a read from above our folders counts where a test names a file of ours. A walk for the
+/// links a finder follows that runs out sets `unfinished`, and what they lead to counts as nothing.
+fn find_deletes_own(
+    command: &str,
+    protected: &Protected,
+    links: Links,
+    unfinished: &Cell<bool>,
+) -> Option<String> {
     let roots = own_roots(protected);
     let targets: Vec<finddelete::Target> = roots
         .iter()
@@ -2118,6 +2141,7 @@ fn find_deletes_own(command: &str, protected: &Protected, links: Links) -> Optio
         unset_anywhere: false,
         holds: &holds,
         twin: Some(&only_ours),
+        unfinished: Some(unfinished),
         ..finddelete::Reading::worst()
     };
     let deletes = finddelete::line_could_delete(command, cwd, home, &targets, &reading);

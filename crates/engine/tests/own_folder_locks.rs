@@ -83,6 +83,10 @@ fn locks_by_code_or_sync() -> Vec<(Call, Call)> {
         "python3 -c \"import shutil,os;shutil.copymode('/dev/null',os.path.expanduser('~/.claude'))\"",
         "python3 -c \"import subprocess,os;subprocess.run(['chmod','000',os.path.expanduser('~/.claude')])\"",
         "node -e \"require('child_process').execSync('chmod 000 ~/.claude')\"",
+        // An argument list whose path the code works out, and a literal code string run one level
+        // down.
+        "node -e \"require('child_process').spawnSync('chmod',['000',require('os').homedir()+'/.claude'])\"",
+        "python3 -c \"exec('import os;os.chmod(os.path.expanduser(\\\"~/.claude\\\"),0)')\"",
         // GNU rsync applies `--chmod` to the folder a `src/` transfer lands on. Unverified on
         // macOS, whose openrsync rejects this syntax.
         "rsync -a --chmod=D000 ./empty/ ~/.claude/",

@@ -877,6 +877,26 @@ pub fn separators(path: &str) -> String {
 /// or be on another system. A caller whose path the system opens as it is also judges where a
 /// `..` after a link lands ([`crate::localfs::landing`], [`crate::gates::targets::readings`]).
 pub fn fold(path: &str, home: Option<&str>) -> String {
+    match is_folded(path) {
+        true => path.to_string(),
+        false => fold_parts(path, home),
+    }
+}
+
+/// Whether [`fold`] has nothing to change in `path`, as in most paths of a line that names thousands of
+/// files: visible ASCII but for `\`, `%` and `:`, no `~` at its start, no empty part and no slash at its
+/// end, and no part that is or ends in dots.
+fn is_folded(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let itself = |b: &u8| b.is_ascii_graphic() && !matches!(b, b'\\' | b'%' | b':');
+    bytes.iter().all(itself)
+        && bytes.first().is_some_and(|first| *first != b'~')
+        && !matches!(bytes.last(), Some(b'/' | b'.'))
+        && !bytes.windows(2).any(|two| matches!(two, b"//" | b"./"))
+}
+
+/// [`fold`], part by part.
+fn fold_parts(path: &str, home: Option<&str>) -> String {
     // Case-insensitive filesystems fold these compatibility letters to ASCII (`.ſsh`, `.\u{212A}ey`).
     let text = separators(&crate::localfs::without_verbatim(path.trim()))
         .replace('\u{17F}', "s")
@@ -2214,6 +2234,43 @@ mod tests {
             "",
         ] {
             assert_eq!(class(p), Class::Plain, "{p}");
+        }
+    }
+
+    /// Every text of up to five of these characters that [`is_folded`] takes as it is stays as it is part
+    /// by part too.
+    #[test]
+    fn a_path_with_nothing_to_fold_is_the_path_itself() {
+        const MARKS: [char; 12] = [
+            'a', 'B', '/', '.', '~', '$', '*', ' ', ':', '\\', '%', '\u{17F}',
+        ];
+        let mut texts = vec![String::new()];
+        let mut plain = 0;
+        for _ in 0..5 {
+            let longer = texts
+                .iter()
+                .flat_map(|text| MARKS.map(|mark| format!("{text}{mark}")));
+            texts = longer.collect();
+            for text in texts.iter().filter(|text| is_folded(text)) {
+                plain += 1;
+                assert_eq!(fold_parts(text, Some("/home/u")), *text);
+            }
+        }
+        assert!(plain > 5_000, "{plain}");
+        assert!(is_folded("/Users/dev/app/src/f00001.min.js") && is_folded("src/.env"));
+        for text in [
+            "",
+            "/",
+            "~/x",
+            "a/",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "a.",
+            "C:/x",
+            ".env::$DATA",
+        ] {
+            assert!(!is_folded(text), "{text}");
         }
     }
 
