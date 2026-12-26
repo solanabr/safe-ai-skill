@@ -139,6 +139,24 @@ fn everyday_commands_on_a_list_are_silent_at_relaxed() {
         "printf '%s\\n' build dist | sort | xargs rm -rf",
         "git diff --name-only | xargs rm -f",
         "docker ps -aq | xargs docker rm",
+        // A finder whose names no folder of the home has, or in a folder that may go.
+        "find ~ -name '*.log' | xargs rm -rf",
+        "find ~ -name '*.log' > l; cat l | xargs rm -rf",
+        "find ~ -name node_modules -type d -prune | xargs rm -rf",
+        "find ~ -maxdepth 3 -type d -name dist -exec rm -rf {} +",
+        "find ~ -type d -empty -exec rmdir {} +",
+        "find ~/Downloads -mindepth 1 -maxdepth 1 -type d -mtime +30 | xargs rm -rf",
+        "find build -maxdepth 1 -type d | xargs rm -rf",
+        "find ~/Downloads -name '*.zip' | sort | xargs rm -rf",
+        "find ~/Downloads -type f | grep tmp | xargs rm -f",
+        "find . -type f -name '*.orig' | xargs rm -f",
+        "find . -type f | grep '\\.orig$' | xargs rm -f",
+        "find build -type f | xargs rm -f",
+        // Lists the line writes itself.
+        "echo build > l; cat l | xargs rm -rf",
+        "ls -d build/* > l; tail -n +3 l | xargs rm -rf",
+        "git diff --name-only > l; xargs rm -f < l",
+        "echo ~/Documents > l; cat list | xargs rm -rf",
     ];
     let mut wrong = Vec::new();
     for setting in settings().into_iter().filter(|s| quiet(s.tier)) {
@@ -173,6 +191,26 @@ fn what_the_line_shows_xargs_is_refused_from_relaxed() {
         "find ~ -maxdepth 1 | xargs rm -rf",
         "cat list | xargs -I{} rm -rf ~/Documents/{}/..",
         "rm -rf $(cat list)",
+        // A finder of the home that finds one of its folders by name, however it hands it on.
+        "find ~ -maxdepth 1 -name 'D*' | xargs rm -rf",
+        "find ~ -maxdepth 1 -name 'D*' | awk '{print $1}' | xargs rm -rf",
+        "find ~ -maxdepth 1 -name 'D*' | sort | head -3 | xargs rm -rf",
+        "find ~ -name 'Doc*' -print0 | xargs -0 rm -rf",
+        "find ~ -maxdepth 1 -type d | xargs rm -rf",
+        "find ~ -maxdepth 1 -type d | sed 's/x//' | xargs rm -rf",
+        "find ~ -maxdepth 1 -type d -exec rm -rf {} +",
+        "find ~ -maxdepth 1 -name 'D*' -exec rm -rf {} +",
+        "fd -d1 '^Doc' ~ | xargs rm -rf",
+        "cd ~ && find . -maxdepth 1 -name 'D*' | cut -c3- | xargs rm -rf",
+        "find ~ -name tier.json | head -1 | xargs rm -f",
+        // A list the line writes itself.
+        "echo ~/Documents > l; cat l | xargs rm -rf",
+        "echo ~/Documents > l; xargs rm -rf < l",
+        "echo build ~/Documents >> /tmp/l && sort -u /tmp/l | xargs rm -rf",
+        "echo ~/Documents | tee l; cat l | xargs rm -rf",
+        "(echo build; echo ~/Documents) > l; cat l | xargs rm -rf",
+        "ls -d ~/D* > l; cat l | xargs rm -rf",
+        "find ~ -maxdepth 1 -name 'D*' > l; awk '{print $1}' l | xargs rm -rf",
     ];
     let mut wrong = Vec::new();
     for setting in DECIDING {

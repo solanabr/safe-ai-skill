@@ -127,6 +127,12 @@ pub fn interpreter_at(words: &[Word]) -> Option<usize> {
     }
 }
 
+/// Whether `words` have uv run Python on the code on its input (`uv run -`), which names no
+/// interpreter ([`interpreter_at`]).
+pub fn uv_reads_code(words: &[Word]) -> bool {
+    carriers::uv_reads_code(words)
+}
+
 /// Reserved words stripped from the head of a simple command.
 const RESERVED: &[&str] = &[
     "!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case",
@@ -430,6 +436,8 @@ pub struct Parsed {
     /// The substitutions that stand among an `xargs` command's words for a list the line does not
     /// show (`$(cat list)` of `cat list | xargs rm`), as they are spelled there.
     pub(crate) lists: Vec<String>,
+    /// What the line writes to files that an `xargs` may read back.
+    pub(crate) listed: Vec<xargs::Written>,
     /// The next script read runs in this shell, as `eval`'s text does ([`Step::Enter`]).
     pub(crate) same_shell: bool,
 }

@@ -539,8 +539,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                     subs: &subs,
                 };
                 let mut lists = Vec::new();
-                let mut items =
-                    given.map_or_else(Vec::new, |stdin| piped_items(stdin, &handing, &mut lists));
+                let mut items = given.map_or_else(Vec::new, |stdin| {
+                    piped_items(stdin, &handing, out, &mut lists)
+                });
                 items.extend(own_items(fed, &handing, out, &mut lists));
                 out.lists.append(&mut lists);
                 let mut runs = handing.runs(&words, &items);
@@ -1421,10 +1422,11 @@ fn own_items<'a>(
         _ => here.text.clone(),
     };
     let mut items: Vec<Word> = texts.flat_map(|here| handing.items(&shown(here))).collect();
-    items.extend(
-        fed.files
-            .map(|file| xargs::listed_by(&format!("cat {file}"), lists)),
-    );
+    for file in fed.files {
+        let source = format!("cat {file}");
+        items.extend(xargs::read_back(&out.listed, &source, lists));
+        items.push(xargs::listed_by(&source, lists));
+    }
     if let Some(input) = fed.input {
         let printed = fed.procsubs.iter().find(|(text, _)| *text == input.text);
         let script = input.text.trim_start_matches("<(");
@@ -1445,7 +1447,12 @@ fn own_items<'a>(
 /// What `xargs` takes from the pipe `stdin`: the words it is known to hold, else a substitution of
 /// what writes it, which goes into `lists` too, after the words the line does spell for it. A finder's
 /// names are its own reader's.
-fn piped_items(stdin: &Stdin, handing: &xargs::Handing, lists: &mut Vec<String>) -> Vec<Word> {
+fn piped_items(
+    stdin: &Stdin,
+    handing: &xargs::Handing,
+    out: &Parsed,
+    lists: &mut Vec<String>,
+) -> Vec<Word> {
     if let Some(text) = stdin.text.text() {
         let items = handing.items(text).into_iter();
         return items.map(xargs::as_printed).collect();
@@ -1459,6 +1466,9 @@ fn piped_items(stdin: &Stdin, handing: &xargs::Handing, lists: &mut Vec<String>)
         false => {
             let mut items = stdin.prints.clone();
             let source = stdin.line.as_deref().unwrap_or("cat /dev/stdin");
+            let back = xargs::read_back(&out.listed, source, lists).into_iter();
+            let more: Vec<Word> = back.filter(|word| !items.contains(word)).collect();
+            items.extend(more);
             items.push(xargs::listed_by(source, lists));
             items
         }

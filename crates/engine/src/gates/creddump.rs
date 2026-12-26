@@ -4883,6 +4883,9 @@ fn python_or_node_code(parsed: &shell::Parsed) -> Option<Vec<(bool, &str)>> {
             return None;
         }
         let Some(at) = shell::interpreter_at(&cmd.words) else {
+            if shell::uv_reads_code(&cmd.words) {
+                languages.push(true);
+            }
             continue;
         };
         let program = shell::base_name(&cmd.words.get(at)?.text);

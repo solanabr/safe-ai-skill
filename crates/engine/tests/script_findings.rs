@@ -1,8 +1,8 @@
-//! The lines of the scripts a line runs that would be refused typed for what cannot be had back:
-//! the home folder and its folders, safe-ai-skill's own files and Claude Code's transcripts, the
-//! default wallet and keypairs. A finding asks at Relaxed and Medium and is denied at High and in a
-//! headless run, named by the file and its line. A line the code makes at run time is not judged,
-//! nor is anything only asked about typed.
+//! The lines of the scripts a line runs that would be refused typed for what cannot be had back: the
+//! home folder and its folders, deleted, moved away or locked, safe-ai-skill's own files and Claude
+//! Code's transcripts, the default wallet and keypairs. A finding asks at Relaxed and Medium and is
+//! denied at High and in a headless run, named by the file and its line. A line the code makes at run
+//! time is not judged, nor is anything only asked about typed.
 
 mod common;
 
@@ -114,6 +114,25 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "python3 f.py",
         "line 3 runs `rm ~/.config/solana/id.json`",
     ),
+    // Moved away or locked, a personal folder is as good as gone.
+    (
+        "l.sh",
+        "#!/bin/bash\nmv ~/Documents ~/Documents.old\nrm -rf build dist\n",
+        "bash l.sh",
+        "line 2 runs `mv ~/Documents ~/Documents.old`",
+    ),
+    (
+        "m.py",
+        "import os, shutil\nshutil.move(os.path.expanduser('~/Documents'), 'old')\n",
+        "python3 m.py",
+        "line 2 runs `mv ~/Documents old`",
+    ),
+    (
+        "n.sh",
+        "#!/bin/bash\nchmod -R 000 ~/Documents\n",
+        "bash n.sh",
+        "line 2 runs `chmod -R 000 ~/Documents`",
+    ),
     (
         "g.sh",
         "echo cleaning\nrm -rf ~/.claude/plugins/data/safe-ai-skill-stbr\n",
@@ -163,7 +182,7 @@ const NOT_FOUND: &[(&str, &str, &str)] = &[
     ),
     (
         "k.sh",
-        "#!/bin/bash\nmv ~/Documents ~/Documents.old\nrm -rf build dist\n",
+        "#!/bin/bash\nmv build build.old\nmv ~/Downloads/a.zip .\nchmod -R u+w dist\nrm -rf build dist\n",
         "bash k.sh",
     ),
 ];

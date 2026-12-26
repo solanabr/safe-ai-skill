@@ -4,7 +4,10 @@
 //! What a finder prints is left to the finder's own reader.
 
 use super::launchers::{WRAPPERS, XARGS_VALUES};
-use super::{assignment_name, base_name, is_interpreter, is_reserved, skip, Word, SHELLS};
+use super::{
+    assignment_name, base_name, is_interpreter, is_reserved, skip, Pending, SimpleCommand, Word,
+    SHELLS,
+};
 
 /// How many runs of one `-I` command are recorded each on its own; the rest share one.
 const MAX_RUNS: usize = 16;
@@ -254,6 +257,72 @@ pub(super) fn listed_by(source: &str, lists: &mut Vec<String>) -> Word {
     let list = printed_by(source);
     lists.push(list.text.clone());
     list
+}
+
+/// What a command writes to a file that an `xargs` may read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// The file's base name, lowercased.
+    name: String,
+    /// The words the line spells that it writes: `~/a` of `echo ~/a > l`.
+    words: Vec<Word>,
+    /// The command as a line spells it, where it lists what is on disk (`ls -d ~/D* > l`).
+    lists: Option<String>,
+}
+
+impl Written {
+    /// What `pending` writes to the files `targets` ([`super::written::targets`]), with `group` the
+    /// commands of a compound command it ends.
+    pub(super) fn of(
+        targets: &[Option<String>],
+        pending: &Pending,
+        group: &[SimpleCommand],
+    ) -> Vec<Written> {
+        let given = pending.stdin.as_deref().filter(|_| pending.piped_in);
+        let program = pending.words.first().map(|w| base_name(&w.text));
+        let tee = program.as_deref() == Some("tee");
+        let mut words = given.map_or_else(Vec::new, |stdin| stdin.prints.clone());
+        words.extend(emitted(&pending.words));
+        words.extend(group.iter().flat_map(|cmd| emitted(&cmd.words)));
+        if copies(&pending.words) {
+            let texts = pending.ahead.iter().chain(&pending.herestrings);
+            let items = texts.flat_map(|text| Handing::default().items(&text.text));
+            words.extend(items.take(MAX_RUNS));
+        }
+        let own = spelled(&pending.words).filter(|_| group.is_empty() && !tee);
+        let line = match (given.map(|stdin| stdin.line.clone()), own) {
+            (Some(before), Some(own)) => before.map(|before| format!("{before} | {own}")),
+            (Some(before), None) => before.filter(|_| tee),
+            (None, own) => own,
+        };
+        let lists = line.filter(|line| {
+            let first = base_name(line.split_whitespace().next().unwrap_or_default());
+            FINDERS.contains(&first.as_str()) || matches!(first.as_str(), "ls" | "gls")
+        });
+        if words.is_empty() && lists.is_none() {
+            return Vec::new();
+        }
+        let names = targets.iter().flatten().cloned();
+        let written = |name| Written {
+            name,
+            words: words.clone(),
+            lists: lists.clone(),
+        };
+        names.map(written).collect()
+    }
+}
+
+/// What the line wrote to the files that `source` names (`cat l`), as `xargs` reads it back from them:
+/// the words it spelled, and a substitution of a command that lists the rest, noted in `lists`.
+pub(super) fn read_back(files: &[Written], source: &str, lists: &mut Vec<String>) -> Vec<Word> {
+    let ends = |c: char| c.is_whitespace() || "'\"/()<|".contains(c);
+    let named: Vec<String> = source.split(ends).map(str::to_lowercase).collect();
+    let mut items = Vec::new();
+    for file in files.iter().filter(|file| named.contains(&file.name)) {
+        items.extend(file.words.iter().cloned());
+        items.extend(file.lists.as_ref().map(|line| listed_by(line, lists)));
+    }
+    items
 }
 
 /// The words the command `words` prints that the line spells, for one that prints its words (`echo

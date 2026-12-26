@@ -113,15 +113,102 @@ impl Question {
 /// `xargs` runs that deletes it (`find … -print0 | xargs -0 rm -rf`). The parse keeps that program
 /// with the word `$XARGS` for what `xargs` adds; `xargs` alone runs `echo`.
 pub(crate) fn feeds_deleter(parsed: &shell::Parsed, at: usize) -> bool {
-    let out = parsed.streams_of(at).is_some_and(|s| s.pipes_out);
-    let takes = parsed.streams_of(at + 1).is_some_and(|s| s.pipes_in);
-    let next = parsed.commands.get(at + 1);
-    out && takes
-        && next.is_some_and(|cmd| {
-            let xargs = |w: &Word| w.dynamic && w.text == "$XARGS";
-            let runs = cmd.words.first().is_some_and(|w| !xargs(w));
-            runs && cmd.words.iter().any(xargs) && expr::Run::of(&cmd.words, false).deletes
-        })
+    taker(parsed, at).is_some_and(|(cmd, _)| {
+        let runs = cmd.words.first().is_some_and(|w| !is_handed(w));
+        runs && cmd.words.iter().any(is_handed) && expr::Run::of(&cmd.words, false).deletes
+    })
+}
+
+/// Commands that pass on what a pipe hands them, line by line: all of the lines, some of them or a
+/// part of each.
+const FILTERS: &[&str] = &[
+    "awk", "cat", "cut", "egrep", "fgrep", "gawk", "ggrep", "ghead", "grep", "gsed", "gsort",
+    "gtail", "head", "mawk", "rg", "sed", "shuf", "sort", "tac", "tail", "tee", "tr", "uniq",
+];
+
+/// The word the parser keeps for what `xargs` adds.
+fn is_handed(word: &Word) -> bool {
+    word.dynamic && word.text == "$XARGS"
+}
+
+/// The command that takes what the one at `at` of `parsed` prints, through a pipe and past
+/// [`FILTERS`], and whether one of those stands between.
+fn taker(parsed: &shell::Parsed, at: usize) -> Option<(&SimpleCommand, bool)> {
+    let mut at = at;
+    let mut filtered = false;
+    loop {
+        let out = parsed.streams_of(at).is_some_and(|s| s.pipes_out);
+        let takes = parsed.streams_of(at + 1).is_some_and(|s| s.pipes_in);
+        let next = parsed.commands.get(at + 1).filter(|_| out && takes)?;
+        let filters = FILTERS.contains(&next.program().as_str());
+        if !filters || next.words.iter().any(is_handed) {
+            return Some((next, filtered));
+        }
+        (at, filtered) = (at + 1, true);
+    }
+}
+
+/// The finder at `at` of `parsed` with the deleter that an `xargs` runs on what it prints
+/// ([`feeds_deleter`]) run by the finder itself (`find ~ -name x | xargs rm -rf` as `find ~ \( -name
+/// x \) -exec rm -rf {} +`), and whether only some of the names get there.
+pub(crate) fn fed_deleter(parsed: &shell::Parsed, at: usize) -> Option<(SimpleCommand, bool)> {
+    let finder = parsed.commands.get(at)?;
+    Finder::read(finder).filter(|_| feeds_deleter(parsed, at))?;
+    let (deleter, filtered) = taker(parsed, at)?;
+    Some((running(finder, &deleter.words), filtered))
+}
+
+/// The finder `cmd` with the program and the options of `run` run on each name it prints.
+pub(crate) fn running(cmd: &SimpleCommand, run: &[Word]) -> SimpleCommand {
+    let option = |w: &&Word| w.text.starts_with('-');
+    let program = run.iter().take(1);
+    let program = program.chain(run.iter().skip(1).filter(option));
+    let program: Vec<Word> = program.cloned().collect();
+    let action = |starts: &str, ends: &[&str]| -> Vec<Word> {
+        let ends = ends.iter().map(|text| Word::spelled(text));
+        let mut words = vec![Word::spelled(starts)];
+        words.extend(program.iter().cloned().chain(ends));
+        words
+    };
+    let mut words = cmd.words.clone();
+    if FDS.contains(&cmd.program().as_str()) {
+        words.extend(action("-X", &[]));
+        return SimpleCommand {
+            words,
+            ..cmd.clone()
+        };
+    }
+    let action = action("-exec", &["{}", "+"]);
+    let prints = |w: &Word| matches!(w.text.as_str(), "-print" | "-print0");
+    if words.iter().any(prints) {
+        let each = words.into_iter().flat_map(|w| match prints(&w) {
+            true => action.clone(),
+            false => vec![w],
+        });
+        words = each.collect();
+    } else {
+        // Its options and starts, then the expression.
+        let leads = |w: &Word| {
+            matches!(
+                w.text.as_str(),
+                "-H" | "-L" | "-P" | "-E" | "-x" | "-X" | "-s"
+            )
+        };
+        let begins = |w: &Word| w.text.starts_with(['-', '(', '\\', '!']) && !leads(w);
+        let args = words.iter().skip(1);
+        let at = 1 + args.take_while(|w| !begins(w)).count();
+        let tests = words.split_off(at);
+        if !tests.is_empty() {
+            words.push(Word::spelled("("));
+            words.extend(tests);
+            words.push(Word::spelled(")"));
+        }
+        words.extend(action);
+    }
+    SimpleCommand {
+        words,
+        ..cmd.clone()
+    }
 }
 
 /// [`could_read`] for each finder of the line `command`, as [`line_could_delete`]: one that runs
@@ -423,11 +510,9 @@ fn line_reach(
         .any(|word| shell::base_name(word) == "xargs");
     let piped: Vec<&SimpleCommand> = (0..parsed.commands.len())
         .filter(|&at| {
-            let out = parsed.streams_of(at).is_some_and(|s| s.pipes_out);
-            let next = parsed.commands.get(at + 1);
-            let takes = parsed.streams_of(at + 1).is_some_and(|s| s.pipes_in);
             let shows = |next: &SimpleCommand| reads && (reading.shows)(&next.words);
-            xargs && out && takes && next.is_some_and(|next| reads_files(next) && !shows(next))
+            let next = || taker(&parsed, at);
+            xargs && next().is_some_and(|(next, _)| reads_files(next) && !shows(next))
         })
         .filter_map(|at| parsed.commands.get(at))
         .collect();
@@ -435,7 +520,7 @@ fn line_reach(
     let deleted: Vec<(&SimpleCommand, Takes)> = (0..parsed.commands.len())
         .filter(|&at| feeds_deleter(&parsed, at))
         .filter_map(|at| {
-            let deleter = parsed.commands.get(at + 1)?;
+            let (deleter, _) = taker(&parsed, at)?;
             let takes = expr::Run::of(&deleter.words, false).takes;
             Some((parsed.commands.get(at)?, takes))
         })
@@ -526,19 +611,34 @@ impl<'a> Line<'a> {
 /// Whether the finder `cmd`, which sees `scope`, could hand the folder `folder`, resolved on disk, or
 /// one above it that it finds by name, to a program that takes a folder with all in it.
 pub(crate) fn takes_folder(cmd: &SimpleCommand, scope: &targets::Scope, folder: &Path) -> bool {
-    let target = Target {
-        root: folder.to_path_buf(),
+    takes_one_of(cmd, scope, &[folder.to_path_buf()]).is_some()
+}
+
+/// Which of `folders` it could hand to such a program, as [`takes_folder`] asks of one. Where it
+/// follows more links than the hook looks up, what they lead to counts as nothing.
+pub(crate) fn takes_one_of(
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    folders: &[PathBuf],
+) -> Option<usize> {
+    let target = |folder: &PathBuf| Target {
+        root: folder.clone(),
         whole: false,
         files: Vec::new(),
     };
+    let targets: Vec<Target> = folders.iter().map(target).collect();
     let question = Question::Delete {
         piped: false,
         takes: Takes::Whole,
     };
-    let worst = Reading::worst();
+    let unfinished = std::cell::Cell::new(false);
+    let reading = Reading {
+        unfinished: Some(&unfinished),
+        ..Reading::worst()
+    };
     let names = LineNames::NEW;
     let line = Line::alone(&names);
-    reach(cmd, scope, &line, &[target], question, &worst).is_some()
+    reach(cmd, scope, &line, &targets, question, &reading).map(|reach| reach.target)
 }
 
 /// Whether `cmd`, the program an `xargs` runs on the names it is handed (the parse keeps that
@@ -1265,7 +1365,10 @@ impl Ask<'_> {
         // folder is in the target. A program it runs reads or changes all of it, the target's files
         // among them.
         let deletes = matches!(self.question, Question::Delete { .. });
-        if !self.finder.named && deletes && !place.real.starts_with(&target.root) {
+        // The delete guard asks about a folder itself ([`takes_one_of`]).
+        let itself = !target.whole && target.files.is_empty();
+        let elsewhere = !itself && !place.real.starts_with(&target.root);
+        if !self.finder.named && deletes && elsewhere {
             return false;
         }
         let counts = |candidate: &Candidate| {
@@ -1920,6 +2023,48 @@ mod tests {
         assert_eq!(h.deletes("find -L {T} -name '*.pyc' -delete"), None);
         crate::localfs::spend_run_lookups(false);
         assert_eq!(h.deletes("find -L {T} -name id.json -delete"), None);
+    }
+
+    /// A finder whose names reach the deleter an `xargs` runs, past filters too, as the finder that runs
+    /// it itself; and whether only some of them do.
+    #[test]
+    fn a_finder_that_feeds_a_deleter_reads_as_one_that_runs_it() {
+        let fed = |line: &str| {
+            let parsed = shell::parse(line);
+            fed_deleter(&parsed, 0).map(|(cmd, some)| {
+                let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+                (words.join(" "), some)
+            })
+        };
+        for (line, runs, some) in [
+            (
+                "find -L a b -name x | xargs rm -rf",
+                "find -L a b ( -name x ) -exec rm -rf {} +",
+                false,
+            ),
+            (
+                "find a -print0 | sort -z | xargs -0 rm -rf",
+                "find a -exec rm -rf {} +",
+                true,
+            ),
+            (
+                "find . -name x -print -o -name y | head -3 | awk '{print $1}' | xargs rm old",
+                "find . -name x -exec rm {} + -o -name y",
+                true,
+            ),
+            ("find a | xargs rm", "find a -exec rm {} +", false),
+            ("fd x a | xargs rm -r", "fd x a -X rm -r", false),
+        ] {
+            assert_eq!(fed(line), Some((runs.to_string(), some)), "{line}");
+        }
+        for line in [
+            "find a | xargs ls",
+            "find a | head -3",
+            "find a > l; cat l | xargs rm",
+            "ls a | xargs rm",
+        ] {
+            assert_eq!(fed(line), None, "{line}");
+        }
     }
 
     /// A guard may ask to be told that such a walk ran out instead.

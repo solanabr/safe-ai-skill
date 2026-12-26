@@ -493,6 +493,14 @@ pub(super) fn interpreter_at(words: &[Word]) -> Option<usize> {
     (carrier.runner && is_interpreter(&program)).then_some(at)
 }
 
+/// Whether `words` have uv run Python on the code on its input: `uv run -`, `uv run --script -`.
+pub(super) fn uv_reads_code(words: &[Word]) -> bool {
+    let given = Carrier::of(words)
+        .filter(|(carrier, _)| carrier.program == "uv")
+        .and_then(|(carrier, from)| carrier.given(words, from));
+    matches!(given, Some((at, None)) if words.get(at).is_some_and(|w| is_stdin_path(&w.text)))
+}
+
 /// The command or line that `words` run besides themselves. An interpreter behind a runner is not
 /// one: its words are its script's, and `words` count as running it ([`super::interpreter_at`]).
 /// `prose`: the text they are in may be no script ([`super::Parsed::prose`]).

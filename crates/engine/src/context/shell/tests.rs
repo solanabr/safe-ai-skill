@@ -2195,6 +2195,22 @@ fn a_list_xargs_reads_is_noted() {
             "rm a $HOME/b $(printf '%s\\n' a \"$HOME/b\" \"$c\" | sort | tee log) $XARGS",
         ),
         ("echo a b | xargs rm", &[], "rm a b $XARGS"),
+        // What the line wrote to the file that is read back.
+        (
+            "echo ~/a > l; cat l | xargs rm",
+            &["$(cat l)"],
+            "rm ~/a $(cat l) $XARGS",
+        ),
+        (
+            "ls -d ~/D* > /tmp/L; xargs rm < /tmp/L",
+            &["$(ls -d ~/D*)", "$(cat /tmp/L)"],
+            "rm $(ls -d ~/D*) $(cat /tmp/L) $XARGS",
+        ),
+        (
+            "echo ~/a > other; cat l | xargs rm",
+            &["$(cat l)"],
+            "rm $(cat l) $XARGS",
+        ),
         ("rm $(cat list)", &[], "rm $(cat list)"),
         ("find . -name x | xargs rm", &[], "rm $XARGS"),
     ] {

@@ -132,10 +132,26 @@ pub(super) fn other_spellings<'a>(
 
 /// Whether `before` ends in the call `call` (`fs.existsSync(`), not part of a longer name.
 pub(super) fn ends_in_call(before: &str, call: &str) -> bool {
-    before.strip_suffix(call).is_some_and(|rest| {
-        !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
-    })
+    let ends = |call: &str| {
+        before.strip_suffix(call).is_some_and(|rest| {
+            !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+        })
+    };
+    // `require('fs').existsSync(`
+    let required = call
+        .strip_prefix("fs.")
+        .filter(|rest| before.ends_with(rest));
+    ends(call)
+        || required.is_some_and(|rest| REQUIRED_FS.iter().any(|fs| ends(&format!("{fs}.{rest}"))))
 }
+
+/// Node's `fs` module as code fetches it where it uses it.
+pub(super) const REQUIRED_FS: &[&str] = &[
+    "require('fs')",
+    "require(\"fs\")",
+    "require('node:fs')",
+    "require(\"node:fs\")",
+];
 
 /// Where the string literal that is all of `code[at..end]` starts and ends, with its quotes and a
 /// prefix (`f"…"`).
@@ -440,8 +456,12 @@ fn module_held(code: &str, texts: &[Range<usize>], kind: Kind) -> bool {
                 .iter()
                 .flat_map(|module| ['\'', '"'].map(|quote| format!("{quote}{module}{quote}")))
                 .any(|m| {
-                    code.match_indices(&m)
-                        .any(|(at, _)| !binds_fs(statement_at(code, at)))
+                    code.match_indices(&m).any(|(at, _)| {
+                        // `require('fs').existsSync(…)` holds it only for that call.
+                        let called = code[..at].ends_with("require(")
+                            && code[at + m.len()..].starts_with(").");
+                        !called && !binds_fs(statement_at(code, at))
+                    })
                 });
             held || bound_elsewhere
         }

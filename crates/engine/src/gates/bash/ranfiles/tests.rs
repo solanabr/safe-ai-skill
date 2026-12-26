@@ -2281,8 +2281,8 @@ fn the_files_a_line_feeds_a_shell_on_its_input() {
         ("f() { cat p.sh | wc -l; }; f | sh", vec![]),
         ("f() { f; }; f | sh", vec![]),
         ("cat x | jq .; { cat p.sh; } | sh", vec!["p.sh"]),
-        // The parser does not record where a brace group begins: the cats just before it count.
-        ("cat x.txt; { cat p.sh; } | sh", vec!["x.txt", "p.sh"]),
+        // Only what the group prints.
+        ("cat x.txt; { cat p.sh; } | sh", vec!["p.sh"]),
         // Tee passes on its input, head and tail print part of a file (all of it at worst); a
         // filter that rewrites the text is not read.
         ("head p.sh | sh", vec!["p.sh"]),

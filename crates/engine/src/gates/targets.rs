@@ -1243,6 +1243,16 @@ impl<'a> Scope<'a> {
             .is_some_and(|after| matches!(after.as_str(), "" | "/" | "/*" | "/." | "/.*" | "/*/"))
     }
 
+    /// Whether `word` names all in a folder that the code typed on the line computes
+    /// ([`crate::gates::codeuse::CODE_PART`]): `"$__CODE_PART"/*`, but not the folder itself, which code
+    /// makes for itself and deletes (`shutil.rmtree(tmp)`), nor a part named in it.
+    pub(crate) fn computed_folder_all_of(&self, word: &Word) -> bool {
+        leading_expansion(word).is_some_and(|(spelled, after)| {
+            spelled == crate::gates::codeuse::CODE_PART.trim_matches('"')
+                && matches!(after.as_str(), "/" | "/*" | "/." | "/.*" | "/*/")
+        })
+    }
+
     /// The part `word` names inside a folder [`Scope::unknown_folder`] reads it to start with,
     /// without the slash before it: `.ssh` of `"$(cat d.txt)"/.ssh`, and of `"$PWD"/.ssh` after a
     /// `cd` into such a folder. A guard judges it as it judges that part after a `cd` into the
@@ -1293,14 +1303,14 @@ impl<'a> Scope<'a> {
         listers(&parsed).is_some_and(|lists| self.in_the_open(&lists))
     }
 
-    /// Whether a command of `code` lists what a guarded folder holds, whatever the ones after it make
-    /// of the names (`ls ~ | awk '{print $1}'`).
+    /// Whether an `ls` or a `grep -rl` of `code` lists what a guarded folder holds, whatever the ones
+    /// after it make of the names (`ls ~ | awk '{print $1}'`). A finder is its own reader's.
     pub(crate) fn lists_a_guarded_folder(&self, code: &str) -> bool {
         let parsed = shell::parse(code);
         let lister = |cmd: &&SimpleCommand| {
             let args = cmd.words.get(1..).unwrap_or_default();
             match cmd.program().as_str() {
-                "find" | "gfind" | "ls" | "gls" => true,
+                "ls" | "gls" => true,
                 "grep" | "egrep" | "fgrep" => lists_files(args),
                 _ => false,
             }

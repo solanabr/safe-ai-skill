@@ -1393,11 +1393,11 @@ fn read_as<'a>(program: &str, code: &'a str) -> Cow<'a, str> {
 }
 
 /// Whether `text` may hand an interpreter the code it types (`python3 -c`, `node -e`, `perl -e`,
-/// `ruby -e`, code on the input of one, of zx or of `anchor shell`): a cheap check before the
+/// `ruby -e`, code on the input of one, of `uv run -`, zx or `anchor shell`): a cheap check before the
 /// parse.
 fn may_hold_code(text: &str) -> bool {
     const NAMES: &[&str] = &[
-        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby", "zx", "anchor",
+        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby", "zx", "anchor", "uv",
     ];
     let lower = text.to_ascii_lowercase();
     NAMES.iter().any(|name| lower.contains(name))
@@ -1424,6 +1424,9 @@ fn typed_code(parsed: &shell::Parsed) -> Vec<(String, &str)> {
             continue;
         }
         let Some(at) = shell::interpreter_at(&cmd.words) else {
+            if shell::uv_reads_code(&cmd.words) {
+                programs.push("python3".to_string());
+            }
             continue;
         };
         let words = &cmd.words[at..];
@@ -2085,6 +2088,18 @@ fn ruinous(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
         Some(Verdict::Deny(reason)) => Some(reason),
         _ => None,
     };
+    wipe::home_refusal(line, dir)
+        .or_else(|| match tamper::own_files_bash(line, dir) {
+            Decision::Deny { reason } => Some(reason),
+            _ => None,
+        })
+        .or_else(|| refused(locks::decide_bash(line, dir, Tier::Relaxed)))
+        .or_else(|| secret_refusal(line, dir, typed))
+        .or_else(|| refused(wallet::decide_bash(line, dir, typed, Tier::Relaxed)))
+}
+
+/// The part of [`ruinous`] that the secrets gate and the credential-path rule have.
+fn secret_refusal(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let lower = line.to_ascii_lowercase();
     let names = [
         ".claude",
@@ -2093,29 +2108,22 @@ fn ruinous(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
         "keypair",
         "id.json",
         "solana",
-    ]
-    .iter()
-    .any(|name| lower.contains(name));
+    ];
+    if !names.iter().any(|name| lower.contains(name)) {
+        return None;
+    }
     let keypair = || line.split_whitespace().any(names_keypair_file);
-    wipe::home_refusal(line, dir)
-        .or_else(|| match tamper::own_files_bash(line, dir) {
-            Decision::Deny { reason } => Some(reason),
-            _ => None,
-        })
-        .or_else(|| refused(locks::decide_bash(line, dir, Tier::Relaxed)))
-        .or_else(|| {
-            if !names {
-                return None;
-            }
-            if let Decision::Deny { reason } = secrets::decide(line, dir, typed) {
-                return guarded_secret(&reason, keypair).then_some(reason);
-            }
-            let reason = refused(creddump::decide(line, dir, typed, Tier::Relaxed))?;
-            let guarded = GUARDED_PATHS.iter().any(|label| reason.starts_with(label))
-                || (reason.starts_with("Credential store blocked") && keypair());
-            guarded.then_some(reason)
-        })
-        .or_else(|| refused(wallet::decide_bash(line, dir, typed, Tier::Relaxed)))
+    if let Decision::Deny { reason } = secrets::decide(line, dir, typed) {
+        let sent = reason.starts_with("Uploading secret file") && keypair();
+        return (sent || guarded_secret(&reason, keypair)).then_some(reason);
+    }
+    let reason = match creddump::decide(line, dir, typed, Tier::Relaxed) {
+        Some(Verdict::Deny(reason)) => reason,
+        _ => return None,
+    };
+    let guarded = GUARDED_PATHS.iter().any(|label| reason.starts_with(label))
+        || (reason.starts_with("Credential store blocked") && keypair());
+    guarded.then_some(reason)
 }
 
 /// [`ruinous`] for `line` and, where it gives an interpreter code, for each line that code starts
@@ -2268,10 +2276,14 @@ fn tongue_verdict(
 /// A variable set to a keypair's path is filled in where a later line uses it, and setting it alone
 /// reads nothing (`WALLET=~/.config/solana/id.json`, then `solana balance --keypair "$WALLET"`). One
 /// that is given what a keypair file holds is a finding where a later line shows, writes or sends it
-/// ([`KeyText`]).
+/// ([`KeyText`]). A folder in a variable is filled in where that makes a keypair's path of a word
+/// (`cat "$D/id.json"`), and so is the default of one (`${W:-$HOME/.config/solana/id.json}`). A line
+/// that reads a keypair spelled out counts whatever else on it the script makes at run time
+/// ([`reads_a_keypair`]).
 fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let mut moved = false;
     let mut paths: Vec<(String, String)> = Vec::new();
+    let mut folders: Vec<(String, String)> = Vec::new();
     let mut keys: Vec<KeyText> = Vec::new();
     // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
     let lines = numbered_lines(text).into_iter().flat_map(|(at, line)| {
@@ -2283,20 +2295,36 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
         let line = paths
             .iter()
             .fold(line, |line, (name, path)| with_value(&line, name, path));
+        let line = set_by_default(&line).unwrap_or_else(|| with_defaults(&line));
+        let line = folders.iter().fold(line, |line, (name, folder)| {
+            let filled = with_value(&line, name, folder);
+            let names = filled != line && filled.split_whitespace().any(names_keypair_file);
+            if names {
+                filled
+            } else {
+                line
+            }
+        });
         let set = assignment_alone(&line);
         if let Some((name, value)) = &set {
             paths.retain(|(known, _)| known != name);
+            folders.retain(|(known, _)| known != name);
             keys.retain(|key| key.name != *name);
             let spelled = spelled_out(value) && !value.contains(char::is_whitespace);
             let bare = value.trim_matches(['"', '\'']);
-            if spelled && names_keypair_file(bare) && !bare.contains(['"', '\'']) {
+            if spelled && !bare.contains(['"', '\'']) {
                 // A `~` that starts the value is the home; in quotes, where it is used, it is not.
                 let path = match value.strip_prefix("~/") {
                     Some(rest) => format!("$HOME/{rest}"),
                     None => bare.to_string(),
                 };
-                paths.push((name.clone(), path));
-                continue;
+                if names_keypair_file(bare) {
+                    paths.push((name.clone(), path));
+                    continue;
+                }
+                if path.starts_with(['/', '$']) {
+                    folders.push((name.clone(), path));
+                }
             }
         }
         let key = keys.iter().find(|key| key.goes_out(&line));
@@ -2317,7 +2345,7 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
             (spelled_out(inner) && !(moved && has_relative(inner))).then(|| inner.to_string())
         };
         if let Some((name, value)) = &set {
-            let read = held(value).and_then(|inner| refused_typed(&inner, dir, typed));
+            let read = held(value).and_then(|inner| refused_typed(&as_read(&inner), dir, typed));
             if let Some((_, reason)) = read {
                 keys.push(KeyText {
                     name: name.clone(),
@@ -2326,6 +2354,16 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                     reason,
                 });
             }
+        }
+        let read = match judged || set.is_some() {
+            true => None,
+            false => reads_a_keypair(&line, dir, typed),
+        };
+        if let Some(reason) = read {
+            return Some(format!(
+                "line {at} runs `{}`, which is refused typed in Bash ({reason})",
+                shown(&line)
+            ));
         }
         moved |= has_word(&line, &["cd", "pushd", "popd"]);
         if !judged {
@@ -2339,6 +2377,136 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
         }
     }
     None
+}
+
+/// Why a shell `line` the script makes a part of at run time is refused typed for a keypair it names
+/// spelled out: one it reads in a command of its own whose output it shows, writes or sends (`echo
+/// "KEY=$(cat ~/x/id.json)" >> f`, [`KeyText::goes_out`]), or in a command that has the part
+/// (`cp ~/x/id.json "$OUT"`, `while read -r l; do echo "$l"; done < ~/x/id.json`). What a program gets of
+/// it in its environment is not followed (`KEY=$(cat ~/x/id.json) node send.js`).
+fn reads_a_keypair(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
+    // What stands for the text of the key, as a variable no script has.
+    const KEY: &str = "SAS_KEY_TEXT";
+    // A bare name may be one to leave out: `rsync --exclude id.json "$A" "$B"`.
+    let spelled = |word: &str| spelled_out(word) && word.contains('/') && names_keypair_file(word);
+    let ends = |c: char| c.is_whitespace() || "()<>`\"'=@;|&".contains(c);
+    if !line.split(ends).any(spelled) {
+        return None;
+    }
+    for inner in creddump::cut_substitutions(line, true).1 {
+        let read = refused_typed(&as_read(&inner), dir, typed);
+        let Some((_, reason)) = read.filter(|_| spelled_out(&inner)) else {
+            continue;
+        };
+        let given = line.replace(&format!("$({inner})"), &format!("${KEY}"));
+        let given = given.replace(&format!("`{inner}`"), &format!("${KEY}"));
+        let key = KeyText {
+            name: KEY.to_string(),
+            at: 0,
+            line: inner,
+            reason,
+        };
+        if key.goes_out(&given) {
+            return Some(key.reason);
+        }
+    }
+    let plain = without_values(line);
+    let read = secret_refusal(&plain, dir, typed);
+    // The end of a loop alone (`done < ~/x/id.json`) hands what it reads to the loop.
+    read.or_else(|| {
+        let end = plain.trim_start().strip_prefix("done")?;
+        secret_refusal(&as_read(end), dir, typed)
+    })
+}
+
+/// Shell `code` that is only an input (`< file`: `$(<file)`, or what follows the `done` of a loop) as the
+/// `cat` that reads it.
+fn as_read(code: &str) -> Cow<'_, str> {
+    let file = code.trim_start().strip_prefix('<');
+    match file.is_some_and(|file| !file.starts_with(['<', '('])) {
+        true => Cow::Owned(format!("cat {}", code.trim_start())),
+        false => Cow::Borrowed(code),
+    }
+}
+
+/// Shell `line` without its substitutions, and `x` for each variable but the home's: what is left of it
+/// is spelled out ([`spelled_out`]).
+fn without_values(line: &str) -> String {
+    let line = creddump::cut_substitutions(line, true).0;
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line.as_str();
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let len = match after.strip_prefix('{') {
+            Some(inner) => inner.find('}').map_or(after.len(), |end| end + 2),
+            None => after.find(|c| !part(c)).unwrap_or(after.len()).max(1),
+        };
+        let len = len.min(after.len());
+        // `$@`, `$?`: one character; a `$` before anything else is text.
+        let name = after.get(..len).unwrap_or_default();
+        match name.trim_matches(['{', '}']) {
+            "HOME" => out.push_str(&rest[at..at + 1 + len]),
+            _ => out.push('x'),
+        }
+        rest = after.get(len..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The variable that a shell `line` sets to its default and does nothing else, as setting it alone
+/// ([`assignment_alone`]): `W=$HOME/x/id.json` of `: "${W:=$HOME/x/id.json}"`.
+fn set_by_default(line: &str) -> Option<String> {
+    let word = line.trim().strip_prefix(':')?;
+    let word = word.trim().trim_end_matches(';').trim_matches('"');
+    let (name, rest) = word
+        .strip_prefix("${")?
+        .strip_suffix('}')?
+        .split_once('=')?;
+    let name = name.strip_suffix(':').unwrap_or(name);
+    is_name(name).then(|| format!("{name}={rest}"))
+}
+
+/// Shell `line` with the default of a variable in its place where that is a keypair's path spelled out:
+/// `W="${W:-$HOME/.config/solana/id.json}"`, `cat "${1:-~/x/id.json}"`.
+fn with_defaults(line: &str) -> String {
+    let mut out = line.to_string();
+    for (at, _) in line.match_indices("${") {
+        let inner = &line[at + 2..];
+        let name = inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        let Some(rest) = name.map(|len| &inner[len..]) else {
+            continue;
+        };
+        let given = [":-", ":=", "-", "="]
+            .iter()
+            .find_map(|op| rest.strip_prefix(op));
+        // `${HOME}` in it closes a brace of its own.
+        let end = given.and_then(|given| {
+            let mut depth = 1usize;
+            let close = given.char_indices().find(|(_, c)| {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            close.map(|(end, _)| &given[..end])
+        });
+        let Some(default) = end.filter(|d| names_keypair_file(d) && spelled_out(d)) else {
+            continue;
+        };
+        let used = &rest[..rest.len() - given.map_or(0, str::len) + default.len() + 1];
+        let all = &line[at..at + 2 + (inner.len() - rest.len()) + used.len()];
+        let path = match default.strip_prefix("~/") {
+            Some(rest) => format!("$HOME/{rest}"),
+            None => default.trim_matches(['"', '\'']).to_string(),
+        };
+        out = out.replace(all, &path);
+    }
+    out
 }
 
 /// What a shell script's variable was given of a keypair file: `K=$(cat ~/.config/solana/id.json)`.

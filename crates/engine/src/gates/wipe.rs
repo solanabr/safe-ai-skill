@@ -184,6 +184,8 @@ enum Kind {
     Made,
     /// All of a folder a command substitution names that the hook cannot work out.
     Unnamed,
+    /// All of a folder that the code typed on the line computes.
+    Computed,
     /// A personal folder's name spelled out below a folder a variable nothing in sight sets names.
     Unseen,
     /// All that `git ls-files` lists: what `git clean` deletes, or the files under git.
@@ -213,6 +215,7 @@ impl Kind {
             Kind::Unlooked => "a place a path past what the system follows leads to",
             Kind::Made => "a folder the line makes first",
             Kind::Unnamed => "a folder a command substitution names",
+            Kind::Computed => "a folder the code computes",
             Kind::Unseen => "a personal folder of the home, if that is what the variable names",
             Kind::GitFiles => "the files git lists in the project",
         }
@@ -223,6 +226,9 @@ impl Kind {
         matches!(self, Kind::HomeFolder | Kind::TopLevel)
     }
 }
+
+/// Most folders of a home a finder's names are asked about ([`Places::found_in_a_home`]).
+const MAX_HOME_FOLDERS: usize = 512;
 
 /// What a command does to the paths it is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,9 +461,9 @@ const HOME_KINDS: &[Kind] = &[
     Kind::Keypair,
 ];
 
-/// The refusal of a Bash `command` run in `cwd` at Relaxed ([`decide`]) when what it deletes is the
-/// home directory, holds it or is a folder of it, or holds a Solana keypair ([`HOME_KINDS`]): what
-/// a line of a script the agent runs is found for. A target the guard places only at its worst, or
+/// The refusal of a Bash `command` run in `cwd` at Relaxed ([`decide`]) when what it deletes or moves
+/// away is the home directory, holds it or is a folder of it, or holds a Solana keypair ([`HOME_KINDS`]):
+/// what a line of a script the agent runs is found for. A target the guard places only at its worst, or
 /// any other, is none.
 pub(crate) fn home_refusal(command: &str, cwd: &Path) -> Option<String> {
     if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
@@ -466,7 +472,7 @@ pub(crate) fn home_refusal(command: &str, cwd: &Path) -> Option<String> {
     if !shell::parse(command)
         .commands
         .iter()
-        .any(|c| deleter(c).is_some())
+        .any(|c| deleter(c).is_some() || mover(c).is_some())
     {
         return None;
     }
@@ -523,6 +529,14 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
             let hit = moved(&sources, scope, &places, &mut reads);
             found.extend(hit.map(|hit| (hit, how)));
         }
+        let discards = |hit: &Hit| hit.is_discard() || hit.kind == Kind::GitFiles;
+        let committed = kept.all && tier < Tier::Medium;
+        let lost = |(hit, _): &(Hit, How)| !(discards(hit) && committed);
+        // A finder that prints what an `xargs` deletes.
+        let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
+        if let Some((fed, some)) = at.and_then(|at| finddelete::fed_deleter(&parsed, at)) {
+            found.extend(find(&fed, scope, &places, some).filter(lost));
+        }
         let Some((how, args)) = deleter(cmd) else {
             return;
         };
@@ -532,14 +546,11 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
                 .or_else(|| keypair(&operands(), scope, &places, &mut reads))
                 .map(|hit| (hit, how)),
             How::Unlink => keypair(&operands(), scope, &places, &mut reads).map(|hit| (hit, how)),
-            How::Find => find(cmd, scope, &places),
+            How::Find => find(cmd, scope, &places, false),
             How::Rsync => rsync(args, scope, &places).map(|hit| (hit, how)),
             How::Move | How::Remove => None,
         };
-        let kept = kept.all && tier < Tier::Medium;
-        let discards = |hit: &Hit| hit.is_discard() || hit.kind == Kind::GitFiles;
-        let lost = hit.filter(|(hit, _)| !(discards(hit) && kept));
-        found.extend(lost);
+        found.extend(hit.filter(lost));
     });
     (found, reads.unread)
 }
@@ -899,6 +910,18 @@ impl Places {
         if unknown_folder_all_of(word, scope) {
             return (!self.is_a_list(word, scope)).then(|| Hit::unnamed(&word.text));
         }
+        // `os.system('rm -rf ' + sys.argv[1] + '/*')`: with nothing in it that is the root.
+        if scope.computed_folder_all_of(word) {
+            return Some(Hit {
+                kind: Kind::Computed,
+                ..Hit::unnamed(
+                    &word
+                        .text
+                        .replace(['"', '\''], "")
+                        .replace("$__CODE_PART", "…"),
+                )
+            });
+        }
         // A part named inside such a folder, as after a `cd` into it: `"$(cat d.txt)"/.ssh` as
         // `cd "$(cat d.txt)" && rm -rf .ssh`.
         if let Some(rest) = scope.unknown_folder_rest(word) {
@@ -928,13 +951,44 @@ impl Places {
     }
 
     /// Whether `word` is what a list the line does not show hands an `xargs` ([`Places::lists`]); not
-    /// where it lists what a guarded folder holds (`ls ~ | xargs rm -rf`).
+    /// where it lists what a guarded folder holds (`ls ~ | xargs rm -rf`), or a finder of it could find
+    /// what a delete is refused for.
     fn is_a_list(&self, word: &Word, scope: &Scope) -> bool {
+        let deleter = ["rm", "-rf"].map(Word::spelled);
+        let finds = |code: &str| {
+            let parsed = shell::parse(code);
+            let mut finders = parsed.commands.iter().filter(|c| Finder::read(c).is_some());
+            finders.any(|c| find(&finddelete::running(c, &deleter), scope, self, true).is_some())
+        };
         self.lists.iter().any(|list| {
             let code = list.strip_prefix("$(").and_then(|c| c.strip_suffix(')'));
             word.text.starts_with(list.as_str())
-                && !code.is_some_and(|code| scope.lists_a_guarded_folder(code))
+                && !code.is_some_and(|code| scope.lists_a_guarded_folder(code) || finds(code))
         })
+    }
+
+    /// The hit of the finder `cmd` that hands a folder of the home it finds by name to a program that
+    /// takes a folder with all in it, one whose own delete is refused: `find ~ -maxdepth 1 -name 'D*'
+    /// -exec rm -rf {} +` finds ~/Documents.
+    fn found_in_a_home(&self, cmd: &SimpleCommand, scope: &Scope) -> Option<Hit> {
+        let folders = self.homes.iter().filter_map(|home| {
+            let entries = crate::localfs::read_dir(home).ok()?.flatten();
+            let entries = entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+            let folders = entries.filter_map(|e| crate::localfs::canonicalize(e.path()).ok());
+            Some(folders.take(MAX_HOME_FOLDERS).collect::<Vec<PathBuf>>())
+        });
+        let mut folders: Vec<PathBuf> = folders.flatten().collect();
+        while let Some(at) = finddelete::takes_one_of(cmd, scope, &folders) {
+            let folder = Word {
+                text: folders.swap_remove(at).to_string_lossy().into_owned(),
+                quoted: true,
+                ..Word::default()
+            };
+            if let Some(hit) = self.target(&folder, scope, Act::Delete) {
+                return Some(hit);
+            }
+        }
+        None
     }
 
     /// The hit of a delete of `word` that is a personal folder's name spelled out below a folder that a
@@ -999,7 +1053,8 @@ impl Places {
                     words,
                     ..cmd.clone()
                 };
-                return find(&all, scope, self).filter(|_| any).map(|(hit, _)| hit);
+                let hit = find(&all, scope, self, false).filter(|_| any);
+                return hit.map(|(hit, _)| hit);
             }
             if cmd.program().ends_with("find") {
                 let starts = args
@@ -1016,7 +1071,7 @@ impl Places {
                     words,
                     ..cmd.clone()
                 };
-                return find(&deletes, scope, self).map(|(hit, _)| hit);
+                return find(&deletes, scope, self, false).map(|(hit, _)| hit);
             }
             let given = |letter: char| {
                 let has = |w: &Word| w.text.starts_with('-') && w.text.contains(letter);
@@ -1884,6 +1939,7 @@ fn refusal(hit: &Hit, how: How) -> String {
     let explained = matches!(
         hit.kind,
         Kind::Unnamed
+            | Kind::Computed
             | Kind::Made
             | Kind::AfterCd
             | Kind::Unplaced
@@ -1918,6 +1974,11 @@ fn refusal(hit: &Hit, how: How) -> String {
             "safe-ai-skill delete guard: this deletes `{shown}`, all of a folder a command \
              substitution names, which the hook cannot work out without running it; spell the \
              folder out, or ask the user to run it."
+        ),
+        _ if hit.kind == Kind::Computed => format!(
+            "safe-ai-skill delete guard: the code typed on the line deletes `{shown}`, all of a folder it \
+             computes, which the hook cannot know without running it; with nothing there it is \
+             everything in the filesystem root; spell the folder out, or ask the user to run it."
         ),
         _ if hit.kind == Kind::Unnamed => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, a part named inside a folder a \
@@ -2966,8 +3027,9 @@ fn holds_keypair(text: &str) -> bool {
 
 /// A finder `cmd` (`find`, `bfs`, `fd`, [`crate::gates::finddelete`]): its start points when it deletes
 /// all it finds there, or moves it away, in some branch of its expression ([`Finder::takes_all`]), and
-/// the `.git` it finds by name; with how it does so.
-fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places) -> Option<(Hit, How)> {
+/// the `.git` and the home's folders it finds by name; with how it does so. With `some`, only some of
+/// what it finds gets to the program that deletes it.
+fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places, some: bool) -> Option<(Hit, How)> {
     let finder = Finder::read(cmd)?;
     let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
     let starts = finder.start_words().into_iter();
@@ -2985,7 +3047,7 @@ fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places) -> Option<(Hit, How
         });
     let keeps_git = finder.skips_hidden() || leaves_git_out(&words);
     let taken = |act: Act, how: How| {
-        let hit = if finder.takes_all(act == Act::Move) {
+        let hit = if finder.takes_all(act == Act::Move) && !some {
             let hits = starts.iter().filter_map(|word| {
                 let hit = places.target_as(word, scope, finder.follows_starts(), act);
                 let unseen = || {
@@ -3015,8 +3077,14 @@ fn find(cmd: &SimpleCommand, scope: &Scope, places: &Places) -> Option<(Hit, How
                     .then(|| places.git_at(&git))
                     .flatten()
             };
+            let by_home = || {
+                let hit = (act == Act::Delete).then(|| places.found_in_a_home(cmd, scope));
+                let hit = hit.flatten();
+                hit.filter(|hit| !(by_age && hit.kind.is_one_folder()))
+            };
             by_name
                 .or_else(by_pattern)
+                .or_else(by_home)
                 .filter(|hit| act.loses(hit.kind))
         };
         hit.map(|hit| (hit, how))

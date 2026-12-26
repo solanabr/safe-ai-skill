@@ -684,6 +684,10 @@ impl Lexer<'_> {
         }
         let targets = written::targets(&pending.redirections, &pending.words);
         if !targets.is_empty() {
+            let since = group.as_ref().and_then(|group| group.since);
+            let own = since.and_then(|since| self.out.commands.get(since..));
+            let lists = xargs::Written::of(&targets, &pending, own.unwrap_or_default());
+            self.out.listed.extend(lists);
             // `{ echo …; } > x.sh`, and a function's `f > x.sh`
             let name = pending.words.first().map(|w| w.text.as_str());
             let called = name.and_then(|name| functions::called(self.out, name));

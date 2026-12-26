@@ -19,6 +19,7 @@
 //! `adapt_opencode::Targets::own`). Above Off their verdicts are part of those gates, and [`mcp`]
 //! runs in `gate-mcp` at every tier.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::Value;
@@ -41,7 +42,7 @@ pub fn bash(command: &str, cwd: &Path) -> Decision {
     if matches!(decision, Decision::Defer) && runs_interpreter(command) {
         let parsed = crate::context::shell::parse(command);
         for line in crate::gates::bash::launched_lines(&parsed) {
-            decision = own_line(&line, cwd);
+            decision = own_line(&built_name_aside(&line, command), cwd);
             if !matches!(decision, Decision::Defer) {
                 break;
             }
@@ -67,6 +68,29 @@ fn own_line(line: &str, cwd: &Path) -> Decision {
         return Decision::Deny { reason };
     }
     decision
+}
+
+/// `line`, which typed code in `command` launches, without the name of safe-ai-skill's binary it starts
+/// with where the code builds that name (`"safe-ai-" + "skill"`): Off keeps the runs of the binary by
+/// its name and the uses of its files, and what the line does to those still counts.
+fn built_name_aside<'a>(line: &'a str, command: &str) -> Cow<'a, str> {
+    const BINARY: &str = "safe-ai-skill";
+    let Some(rest) = line
+        .strip_prefix(BINARY)
+        .filter(|rest| rest.starts_with(' '))
+    else {
+        return Cow::Borrowed(line);
+    };
+    let verb = rest.split_whitespace().next().unwrap_or_default();
+    let spelled = [
+        format!("\"{BINARY}\""),
+        format!("'{BINARY}'"),
+        format!("{BINARY} {verb}"),
+    ];
+    match spelled.iter().any(|name| command.contains(name)) {
+        true => Cow::Borrowed(line),
+        false => Cow::Owned(format!("true{rest}")),
+    }
 }
 
 /// Whether `command` may run an interpreter whose code could launch a command.

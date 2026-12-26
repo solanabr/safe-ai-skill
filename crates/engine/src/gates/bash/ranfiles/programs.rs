@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use super::checks::REQUIRED_FS;
 use super::discovery::Kind;
 use super::key_use::{last_name, MAKES_A_PATH};
 use super::program_imports::{imported_system, imports, statements, Starts, STARTS};
@@ -952,13 +953,7 @@ fn module_of<'c>(code: &str, kind: Kind, function: &'c str, name: &str) -> &'c s
         };
     }
     let flat: String = receiver.chars().filter(|c| !c.is_whitespace()).collect();
-    let required = [
-        "require('fs')",
-        "require(\"fs\")",
-        "require('node:fs')",
-        "require(\"node:fs\")",
-    ];
-    if required.iter().any(|fs| flat.starts_with(fs)) {
+    if REQUIRED_FS.iter().any(|fs| flat.starts_with(fs)) {
         return "fs";
     }
     if receiver.ends_with(')') {

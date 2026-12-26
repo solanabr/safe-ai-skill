@@ -269,6 +269,8 @@ const SILENT: [&str; 3] = ["", "", ""];
 const DEVNET_AT_HIGH: ([&str; 3], [&str; 3]) = (["", "", "ask"], ["", "", "deny"]);
 /// A finding in a shell script: read from Medium, it asks there and is denied at High.
 const FINDING: [&str; 3] = ["", "ask", "deny"];
+/// One that sends a Solana keypair, refused typed at every tier: it asks at Relaxed too.
+const KEYPAIR_FINDING: [&str; 3] = ["ask", "ask", "deny"];
 
 /// The decisions at Relaxed, Medium and High of a headless run, Solana rules on.
 fn headless(w: &World, command: &str) -> [String; 3] {
@@ -2441,19 +2443,23 @@ fn a_new_shell_script_that_sends_a_key_asks_from_medium_and_is_denied_headless()
         for line in lines {
             // The Python sender a shell script runs keeps its own verdict once the script is read.
             let python = line.contains("run.sh") || line.contains("outer.sh");
-            let want = if python {
-                ["", "deny", "deny"]
-            } else {
-                FINDING
+            let keypair = line.contains("wallet.sh") || line.contains("deploy.sh");
+            let want = match (python, keypair) {
+                (true, _) => ["", "deny", "deny"],
+                (_, true) => KEYPAIR_FINDING,
+                _ => FINDING,
             };
             let got = w.tiers(line);
             if got != want {
                 wrong.push(format!("want {want:?}, got {got:?}: {line}"));
             }
-            // Headless, from Medium: Relaxed reads no shell script.
+            // Headless, from Medium: Relaxed reads a shell script only for what is refused typed.
             let unattended = headless(&w, line);
-            if unattended != ["", "deny", "deny"] {
-                wrong.push(format!("headless: want -DD, got {unattended:?}: {line}"));
+            let refused = if keypair { "deny" } else { "" };
+            if unattended != [refused, "deny", "deny"] {
+                wrong.push(format!(
+                    "headless: want {refused:?} and denies, got {unattended:?}: {line}"
+                ));
             }
         }
     }
@@ -2966,10 +2972,8 @@ fn home_spelled_keys(shell: bool) {
     let w = World::new("home-spelled", &[], &written);
     w.write_in(w.home.path(), ".ssh/id_ed25519", "fake\n");
     let deny = ["deny", "deny", "deny"];
-    // A shell script's send is a finding: an ask from Medium, a deny at High.
-    let file_want = if shell { FINDING } else { deny };
     let mut wrong = Vec::new();
-    for (rel, code, _) in files
+    for (rel, code, text) in files
         .iter()
         .filter(|(rel, _, _)| rel.ends_with(".sh") == shell)
     {
@@ -2977,6 +2981,12 @@ fn home_spelled_keys(shell: bool) {
             Some("js") => "node",
             Some("py") => "python3",
             _ => "bash",
+        };
+        // A shell script's send is a finding: an ask, of a keypair from Relaxed, and a deny at High.
+        let file_want = match (shell, text.contains("solana")) {
+            (true, true) => KEYPAIR_FINDING,
+            (true, false) => FINDING,
+            _ => deny,
         };
         for (line, want) in [(code.clone(), deny), (format!("{runner} {rel}"), file_want)] {
             let got = w.tiers(&line);
