@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use super::finds::{expands, is_name, line_with, only_shows, quoted};
+use super::finds::{expands, is_name, line_with, only_shows, quoted, with_names};
 use super::{subcommand, substitutions, METADATA, NAME_FILTERS, PATH_PRINTERS};
 use crate::context::shell::{self, Parsed, SimpleCommand, Step, Word};
 use crate::gates::finddelete::{self, Finder, Pick};
@@ -185,13 +185,15 @@ pub(super) fn lines(parsed: &Parsed, cwd: &Path) -> Vec<String> {
     let held = |text: &str| held_in(text, look);
     let set = variables(parsed, look);
     let taken = |word: &Word| -> Option<Vec<String>> {
-        let mut names = held(&word.text);
-        for (name, files) in &set {
-            if word.dynamic && expands(&word.text, name) {
-                names.extend(files.iter().cloned());
+        with_names(word, &|expansion| {
+            let mut names = held(expansion);
+            for (name, files) in &set {
+                if expands(expansion, name) {
+                    names.extend(files.iter().cloned());
+                }
             }
-        }
-        (!names.is_empty()).then_some(names)
+            names
+        })
     };
     let mut out = Vec::new();
     for (at, cmd) in parsed.commands.iter().enumerate() {

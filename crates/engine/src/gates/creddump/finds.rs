@@ -498,11 +498,15 @@ pub(super) fn handed_lines(parsed: &shell::Parsed, cwd: &Path) -> Vec<String> {
     }
     let set = names_set(parsed);
     let takes = |word: &Word| -> Option<Vec<String>> {
-        let taken = word.dynamic
-            && (word.text.contains("$XARGS")
-                || set.iter().any(|name| expands(&word.text, name))
-                || holds_finder(&word.text));
-        taken.then(|| printed.clone())
+        with_names(word, &|expansion| {
+            let taken = expansion == "$XARGS"
+                || set.iter().any(|name| expands(expansion, name))
+                || holds_finder(expansion);
+            match taken {
+                true => printed.clone(),
+                false => Vec::new(),
+            }
+        })
     };
     for (at, cmd) in parsed.commands.iter().enumerate() {
         let program = cmd.program();
@@ -782,6 +786,46 @@ pub(super) fn line_with(
         }
     }
     taken.then(|| out.join(" "))
+}
+
+/// Most words one with names put in it stands for ([`with_names`]).
+const MAX_NAMED: usize = 64;
+
+/// The word `word` with what `names` gives for an expansion in its place, one for each name, and the text
+/// around it kept: `f=@$f` as `f=@a.txt`. The names are shell words. `None` where it gives none for any.
+pub(super) fn with_names(word: &Word, names: &dyn Fn(&str) -> Vec<String>) -> Option<Vec<String>> {
+    if !word.dynamic {
+        return None;
+    }
+    let mut out = vec![String::new()];
+    let mut found = false;
+    let mut rest = word.text.as_str();
+    while let Some(at) = rest.find(['$', '`']) {
+        let (before, from) = rest.split_at(at);
+        let Some(expansion) = secretpath::expansion_at(from) else {
+            break;
+        };
+        let given = match expansion {
+            "$" => Vec::new(),
+            _ => names(expansion),
+        };
+        found |= !given.is_empty();
+        let given = match given.is_empty() {
+            true => vec![quoted(expansion, true)],
+            false => given,
+        };
+        let before = quoted(before, false);
+        let mut next = Vec::new();
+        for done in &out {
+            next.extend(given.iter().map(|name| format!("{done}{before}{name}")));
+        }
+        next.truncate(MAX_NAMED);
+        out = next;
+        rest = &from[expansion.len()..];
+    }
+    out.iter_mut()
+        .for_each(|done| done.push_str(&quoted(rest, false)));
+    found.then_some(out)
 }
 
 /// `text` as a shell word that stands for itself, or with `dynamic` for what its expansions give.
