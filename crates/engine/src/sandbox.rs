@@ -242,6 +242,7 @@ pub fn settings_files_with(
     config_dir: Option<PathBuf>,
     passwd_home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
+    let user = user_settings_with(config_dir, passwd_home.clone());
     let mut files: Vec<PathBuf> = MANAGED_SETTINGS.iter().map(PathBuf::from).collect();
     // In a linked worktree the local file is the main checkout's; one beside the project's own
     // settings is read after it.
@@ -250,10 +251,22 @@ pub fn settings_files_with(
     files.extend((local != beside).then_some(local));
     files.push(beside);
     files.push(root.join(".claude").join("settings.json"));
-    if let Some(dir) = config_dir.or_else(|| passwd_home.map(|h| h.join(".claude"))) {
-        files.push(dir.join("settings.json"));
-    }
+    files.extend(user);
     files
+}
+
+/// The user's settings file.
+pub fn user_settings() -> Option<PathBuf> {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
+    user_settings_with(config_dir.map(PathBuf::from), crate::datadir::passwd_home())
+}
+
+fn user_settings_with(
+    config_dir: Option<PathBuf>,
+    passwd_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let dir = config_dir.or_else(|| passwd_home.map(|h| h.join(".claude")))?;
+    Some(dir.join("settings.json"))
 }
 
 /// Whether Claude Code has a sandbox for this OS, whatever is installed: macOS, Linux and WSL2,

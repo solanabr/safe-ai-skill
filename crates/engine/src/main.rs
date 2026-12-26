@@ -393,7 +393,7 @@ fn deadline_decision(reason: &str) -> Decision {
         Some(deny @ Decision::Deny { .. }) => deny,
         _ => match reached::reached() {
             Some(reason) => Decision::Deny { reason },
-            None => headless::apply(
+            None => settle(
                 Decision::Ask {
                     reason: reason.to_string(),
                 },
@@ -424,7 +424,26 @@ fn permission_fallback(reason: &str) -> Option<serde_json::Value> {
         reason: reason.trim_start_matches("safe-ai-skill: ").to_string(),
         denied: false,
     };
-    permreq::render(&class, mode.as_deref(), headless::detect())
+    let out = permreq::render(&class, mode.as_deref(), headless::detect());
+    permission_answer(&class, out)
+}
+
+/// `out`, the answer to a permission request of `class`, unless it leaves a hard-guard call to a prompt
+/// that Claude Code's settings deny ([`headless::prompts_denied`]): then the deny, with its reason.
+fn permission_answer(
+    class: &safe_ai_skill::gates::permreq::Class,
+    out: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    use safe_ai_skill::gates::permreq::{self, Class};
+    let denied = out
+        .as_ref()
+        .is_some_and(|v| !v["hookSpecificOutput"]["decision"].is_null());
+    match class {
+        Class::HardGuard { reason, .. } if !denied && headless::prompts_denied() => {
+            Some(permreq::deny(headless::unanswered(reason)))
+        }
+        _ => out,
+    }
 }
 
 /// Run the gate `hook` under `budget`. Past it, or when the gate panics, emit an `ask` (the
@@ -866,11 +885,23 @@ fn refuse_unread(make: impl FnOnce(Tier) -> Decision, input: &HookInput, raw: &[
     let effective = load_effective_policy(&cwd, &dir);
     let decision = make(effective.tier());
     let decision = relax::apply(decision, &GateMeta::unreadable(), &effective, &dir);
-    let decision = headless::apply(decision, effective.runtime.headless);
+    let decision = settle(decision, effective.runtime.headless);
     record_decision(&decision);
     write_audit(&effective, &dir.path, input, raw, "unreadable", &decision);
     emit_gate(&decision, input, &dir, effective.runtime.headless, None);
     ExitCode::SUCCESS
+}
+
+/// `decision` as the hook answers it: an ask that nobody sees is a deny, in a headless session
+/// ([`headless::apply`]) and where Claude Code's settings deny what would wait on a prompt
+/// ([`headless::prompts_denied`]).
+fn settle(decision: Decision, headless: bool) -> Decision {
+    match headless::apply(decision, headless) {
+        Decision::Ask { reason } if headless::prompts_denied() => Decision::Deny {
+            reason: headless::unanswered(&reason),
+        },
+        decision => decision,
+    }
 }
 
 /// Emit a PreToolUse gate's decision, with what the person is told of a deny
@@ -1254,7 +1285,7 @@ fn finish_noted(
         Decision::Allow if waived.is_some() => Decision::Defer,
         decision => decision,
     };
-    let decision = headless::apply(decision, effective.runtime.headless);
+    let decision = settle(decision, effective.runtime.headless);
     let mut decision = session::count(dir, decision, &meta.session);
     let mut audit_reason = None;
     if let (Decision::Allow, Some(grant)) = (&decision, grant) {
@@ -1268,7 +1299,7 @@ fn finish_noted(
                 }
             }
             // The count remains conservative. Never return an ask to a headless caller.
-            Err(ask) => decision = headless::apply(ask, effective.runtime.headless),
+            Err(ask) => decision = settle(ask, effective.runtime.headless),
         }
     }
     if let (Decision::Defer, Some(sol), true) = (&decision, meta.amount_sol, meta.escaped) {
@@ -1961,14 +1992,19 @@ fn cmd_gate_permission() -> ExitCode {
     let cwd = cwd_of(&input);
     let dir = state_dir(&cwd);
     let effective = load_read_policy(&input, &cwd, &dir);
-    let out = safe_ai_skill::gates::permreq::decide(
+    let class = safe_ai_skill::gates::permreq::classify(
         tool,
         input.tool_input.as_ref(),
-        input.permission_mode.as_deref(),
         &cwd,
         &effective,
         &dir,
     );
+    let out = safe_ai_skill::gates::permreq::render(
+        &class,
+        input.permission_mode.as_deref(),
+        effective.runtime.headless,
+    );
+    let out = permission_answer(&class, out);
     if let Some(msg) = out
         .as_ref()
         .and_then(|v| v["hookSpecificOutput"]["decision"]["message"].as_str())
@@ -2385,7 +2421,7 @@ fn cmd_gate_tamper() -> ExitCode {
     let decision = grok_file_decision(&input, decision, &cwd, effective.tier());
     let decision = cut_text_decision(&input, decision, &cwd, effective.tier());
     // A tamper verdict is final: no grant or tier relaxes it, so it skips `relax::apply`.
-    let decision = headless::apply(decision, effective.runtime.headless);
+    let decision = settle(decision, effective.runtime.headless);
     record_decision(&decision);
     write_audit(&effective, &dir.path, &input, &raw, "tamper", &decision);
     emit_gate(&decision, &input, &dir, effective.runtime.headless, None);

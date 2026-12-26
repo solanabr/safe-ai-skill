@@ -36,6 +36,11 @@
 //! left into a deny. A grant the user confirmed interactively beforehand has already become an
 //! allow (below High, grantable scopes only).
 //!
+//! An interactive session whose user leaves it alone may have Claude Code deny what would wait on a
+//! prompt (`permissions.denyInsteadOfPrompting`, [`prompts_denied`]). Nobody sees an ask there, a
+//! routine one included, so each is a deny with its own reason, which the user is told of
+//! ([`unanswered`]). A headless session keeps to the rules above.
+//!
 //! [`session_check`] is a separate, wider test used only where a pending relaxation is
 //! announced or confirmed: besides the variables above, it walks the hook's process ancestry
 //! (through the shells between Claude Code and the engine) to the Claude Code CLI that ran the
@@ -47,6 +52,10 @@
 //! their argument words, which a nested session's launcher controls (`exec -a`): that residual
 //! is why `confirm` also binds each request to one Claude Code session.
 
+use std::path::{Path, PathBuf};
+
+use crate::firewall::client;
+use crate::firewall::json::Json;
 use crate::gate::Verdict;
 use crate::io::Decision;
 use crate::policy::tier::{Tier, TierContext};
@@ -79,6 +88,11 @@ pub const ENTRYPOINT_VAR: &str = "CLAUDE_CODE_ENTRYPOINT";
 pub const HEADLESS_SUFFIX: &str = "No interactive user can approve this (headless session): \
      approve it in an interactive session, confirm a grant there first where one applies, or \
      run it yourself.";
+
+/// Appended to the reason of an ask that nobody would see in an interactive session.
+const UNANSWERED_SUFFIX: &str = "Claude Code's settings deny what would wait on a question \
+     (permissions.denyInsteadOfPrompting), so nobody can approve this: the user can run it \
+     themselves, or turn that setting off.";
 
 /// What one signal says: headless, interactive, or nothing.
 fn signal(env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
@@ -878,9 +892,113 @@ pub fn apply(decision: Decision, headless: bool) -> Decision {
     }
 }
 
+/// `reason`, an ask's, as the deny it is where [`prompts_denied`].
+pub fn unanswered(reason: &str) -> String {
+    format!("{}. {UNANSWERED_SUFFIX}", sentence(reason))
+}
+
+/// Whether Claude Code denies what would wait on a prompt: `permissions.denyInsteadOfPrompting` is
+/// `true` in the user's settings or in managed ones (a `false` in the other does not undo it). Claude
+/// Code takes it from no project file. Not seen: what `--settings`, a device policy or the claude.ai
+/// console sets. The files are read once per hook, and only for one that is about to ask.
+pub fn prompts_denied() -> bool {
+    static DENIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Another client has settings of its own. The unit tests read none of the account's.
+    if cfg!(test) || crate::adapt::is_foreign() || crate::grok::running_under() {
+        return false;
+    }
+    *DENIED.get_or_init(|| {
+        let user = crate::sandbox::user_settings();
+        let managed = crate::sandbox::MANAGED_SETTINGS.iter().map(PathBuf::from);
+        let managed: Vec<PathBuf> = managed.chain([PathBuf::from(WINDOWS_MANAGED)]).collect();
+        denies_prompts(user.as_deref(), &managed)
+    })
+}
+
+/// Where Claude Code keeps managed settings on Windows.
+const WINDOWS_MANAGED: &str = r"C:\Program Files\ClaudeCode\managed-settings.json";
+
+/// [`prompts_denied`] of the settings file `user` and the managed ones `managed`.
+fn denies_prompts(user: Option<&Path>, managed: &[PathBuf]) -> bool {
+    let set = |doc: Json| match doc.at("permissions.denyInsteadOfPrompting") {
+        Some(Json::Bool(on)) => Some(*on),
+        _ => None,
+    };
+    let text = |file: &Path| match client::read(file) {
+        client::Text::Read(text) => Some(text),
+        _ => None,
+    };
+    let user = user.and_then(text);
+    let user = user.and_then(|text| set(client::settings(&text).ok()?));
+    // Claude Code keeps the rest of a managed file with a wrong value in it, and merges the files
+    // beside it over it, the last by name on top.
+    let deployed = |file: &PathBuf| {
+        let beside = std::fs::read_dir(file.with_extension("d")).into_iter();
+        let beside = beside.flatten().flatten().map(|entry| entry.path());
+        let is_settings = |path: &PathBuf| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.ends_with(".json") && !name.starts_with('.')
+        };
+        let mut files: Vec<PathBuf> = beside.filter(is_settings).collect();
+        files.sort();
+        files.insert(0, file.clone());
+        let mut values = files.iter().rev().filter_map(|file| {
+            let doc = crate::firewall::json::parse_lossy(&text(file)?).ok()?;
+            set(doc)
+        });
+        values.next() == Some(true)
+    };
+    user == Some(true) || managed.iter().any(deployed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Managed settings, with the files beside them that Claude Code merges in by name, and the user's:
+    /// `true` in either counts.
+    #[test]
+    fn the_switch_is_read_from_the_users_and_managed_settings() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let nanos = nanos.map_or(0, |d| d.as_nanos());
+        let name = format!("headless-switch-{}-{nanos}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let (user, managed) = (dir.join("settings.json"), dir.join("managed-settings.json"));
+        let beside = dir.join("managed-settings.d");
+        std::fs::create_dir_all(&beside).unwrap();
+        let put = |file: &Path, value: &str| {
+            let text = format!(r#"{{"permissions":{{"denyInsteadOfPrompting":{value}}}}}"#);
+            std::fs::write(file, text).unwrap();
+        };
+        let denied = || denies_prompts(Some(&user), std::slice::from_ref(&managed));
+        assert!(!denied(), "no file");
+        put(&user, "true");
+        assert!(denied());
+        put(&managed, "false");
+        assert!(denied(), "a managed `false` does not undo the user's");
+        put(&user, "false");
+        assert!(!denied());
+        put(&managed, "true");
+        assert!(denied());
+        put(&beside.join("20-a.json"), "false");
+        assert!(!denied(), "a later file replaces the value");
+        put(&beside.join("30-b.json"), "true");
+        put(&beside.join(".40-c.json"), "false");
+        put(&beside.join("50-d.txt"), "false");
+        assert!(
+            denied(),
+            "hidden files and others than `.json` do not count"
+        );
+        // A wrong value elsewhere: the user's file is ignored, the managed one is not.
+        std::fs::remove_dir_all(&beside).unwrap();
+        let wrong = r#"{"permissions":{"denyInsteadOfPrompting":true,"allow":"x"}}"#;
+        std::fs::write(&managed, wrong).unwrap();
+        assert!(denied());
+        std::fs::remove_file(&managed).unwrap();
+        std::fs::write(&user, wrong).unwrap();
+        assert!(!denied());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| {

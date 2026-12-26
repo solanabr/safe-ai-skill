@@ -319,6 +319,16 @@ pub fn unattended(permission_mode: Option<&str>, headless: bool, denied: bool) -
     }
 }
 
+/// The `PermissionRequest` output that denies the call with `message`.
+pub fn deny(message: String) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": { "behavior": "deny", "message": message }
+        }
+    })
+}
+
 /// The `PermissionRequest` output for a classified request; `None` emits nothing.
 pub fn render(class: &Class, permission_mode: Option<&str>, headless: bool) -> Option<Value> {
     let Class::HardGuard { reason, denied } = class else {
@@ -333,19 +343,11 @@ pub fn render(class: &Class, permission_mode: Option<&str>, headless: bool) -> O
                 }
                 _ => String::new(),
             };
-            Some(json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PermissionRequest",
-                    "decision": {
-                        "behavior": "deny",
-                        "message": format!(
-                            "{reason} (safe-ai-skill hard guard: {why}, so it is not left to an \
-                             automatic approval); run it yourself or approve it in an \
-                             interactive Manual-mode session.{report}"
-                        ),
-                    }
-                }
-            }))
+            Some(deny(format!(
+                "{reason} (safe-ai-skill hard guard: {why}, so it is not left to an automatic \
+                 approval); run it yourself or approve it in an interactive Manual-mode \
+                 session.{report}"
+            )))
         }
         None => Some(json!({
             "systemMessage": format!(
