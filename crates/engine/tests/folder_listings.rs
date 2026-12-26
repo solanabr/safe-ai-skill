@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{kept, BashWorld, Tier};
+use common::{kept, sh_path, BashWorld, Tier};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -52,7 +52,7 @@ fn naming_or_clearing_a_crowded_folder_says_nothing_at_once() {
     let crowded = crowded_world("crowded");
     // The same folder is the temporary one of another project.
     let outside = BashWorld::new("crowded-outside");
-    let tmp = crowded.proj.join(DEPS).display().to_string();
+    let tmp = sh_path(&crowded.proj.join(DEPS));
     let env = [("TMPDIR", tmp.as_str())];
     // macOS scans a new binary at its first start.
     outside.verdict(Tier::Relaxed, "ls");

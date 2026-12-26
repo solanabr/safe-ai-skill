@@ -585,6 +585,31 @@ fn a_value_is_read_as_the_line_leaves_it() {
     }
     let refused = pairs(&[
         ("declare -n R=HOME; rm -rf \"$R\"", spelled.clone()),
+        // A cut that takes a substitution with it leaves what the line spells.
+        (
+            "D=$HOME/x/$(cat s.txt); rm -rf \"${D%%/x*}\"",
+            spelled.clone(),
+        ),
+        (
+            "D=$HOME/Z/$(cat s.txt); rm -rf \"${D%%Z*}\"",
+            spelled.clone(),
+        ),
+        (
+            "D=$HOME/Z/$(cat s.txt); rm -rf \"${D/Z*/}\"",
+            spelled.clone(),
+        ),
+        (
+            "D=$HOME/x/$(cat s.txt); rm -rf \"${D/\\/x*/}\"",
+            spelled.clone(),
+        ),
+        (
+            "D=\"$HOME/x/$(cat s.txt)\"; rm -rf \"${D%%/x*}\"",
+            spelled.clone(),
+        ),
+        (
+            "D=~/Documents/`cat s.txt`; rm -rf \"${D%/*}\"",
+            folder.clone(),
+        ),
         ("typeset -n R=HOME; rm -rf \"$R\"/Documents", folder.clone()),
         ("D=cur; rm -rf \"${D:A}\"", folder.clone()),
         ("D=cur/x; rm -rf \"${D:A:h}\"", folder.clone()),
@@ -614,6 +639,11 @@ fn a_value_is_read_as_the_line_leaves_it() {
     let silent: Vec<Call> = [
         "D=cur; ls \"${D:A}\"",
         "OUT=build; declare -n R=OUT; rm -rf \"$R\"",
+        // What the cut leaves is harmless, or as unknown as the substitution.
+        "OUT=dist/app-$(cat VERSION); rm -rf \"${OUT%-*}\"",
+        "V=v$(cat VERSION); tar -czf \"dist/${V#v}.tgz\" build",
+        "F=$(basename \"$X\").txt; rm -f \"out/${F%.txt}.o\"",
+        "D=$HOME/projects/app/$(cat VERSION); rm -rf \"${D%/*}/old\"",
         "declare -n R=HOME; ls \"$R\"/projects",
         "D=$HOME/projects/app; rm -rf \"${D:A}/build\"",
         "f=src/components/Button.tsx; f=${f:t}; rm -rf \"out/$f\"",

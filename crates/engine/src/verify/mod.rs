@@ -9089,12 +9089,12 @@ mod scanner_state_tests {
             [state::STATE_FILE, trust::TRUST_FILE].map(|f| fs::read(d.path.join(f)).ok())
         };
         let before = files(&d);
-        let lock = FileLock::acquire(&d.path, "scanner.lock").unwrap();
         for (what, c) in ["the approval", "the trust"].iter().zip(&codes) {
+            // Taken anew: each waits 5 s, and off unix a lock file 10 s old counts as left behind.
+            let _lock = FileLock::acquire(&d.path, "scanner.lock").unwrap();
             assert!(confirmed_code(&d, c).is_err(), "{what} was applied");
             assert_eq!(files(&d), before, "{what}");
         }
-        drop(lock);
     }
 
     #[test]

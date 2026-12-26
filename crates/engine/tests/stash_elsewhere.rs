@@ -9,7 +9,7 @@ mod common;
 
 use std::process::Command;
 
-use common::{decision_label, Invocation, TempDir, Tier};
+use common::{decision_label, sh_path, Invocation, TempDir, Tier};
 
 /// A git repository with a committed policy, in a home of its own.
 fn project(home: &TempDir, proj: &TempDir) {
@@ -53,7 +53,7 @@ fn a_stash_with_git_pointed_elsewhere_by_the_hook_environment_asks() {
         TempDir::new("stash-env-data"),
     );
     project(&home, &proj);
-    let other = proj.join("../elsewhere/.git").display().to_string();
+    let other = sh_path(&proj.join("../elsewhere/.git"));
     let judge = |command: &str, env: Option<(&str, &str)>| {
         let input = serde_json::json!({
             "hook_event_name": "PreToolUse",

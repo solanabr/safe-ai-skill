@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{kept, BashWorld, Invocation, TempDir, Tier, TEST_HOOKS};
+use common::{kept, sh_path, BashWorld, Invocation, TempDir, Tier, TEST_HOOKS};
 
 /// A Solana keypair as the CLI writes it, from `seed`.
 fn keypair_json(seed: u8) -> String {
@@ -647,7 +647,7 @@ fn a_keypair_in_a_temporary_folder_gets_the_projects_verdicts() {
     std::fs::write(elsewhere.join("k/notes.json"), CONFIG).unwrap();
     std::fs::create_dir_all(elsewhere.join("plain")).unwrap();
     std::fs::write(elsewhere.join("plain/notes.json"), CONFIG).unwrap();
-    let tmp = elsewhere.path().display().to_string();
+    let tmp = sh_path(elsewhere.path());
     for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
         for command in [
             format!("cat {tmp}/k/wallet.json"),
@@ -690,7 +690,7 @@ fn a_read_past_what_is_read_in_a_temporary_folder_asks() {
         return;
     }
     let w = world();
-    let tmp = many_files().join("txt").display().to_string();
+    let tmp = sh_path(&many_files().join("txt"));
     let env = [
         ("SAFE_AI_SKILL_TEST_BUDGET_MS", "60000"),
         ("TMPDIR", tmp.as_str()),
@@ -715,7 +715,7 @@ fn a_keypair_spelled_through_the_temporary_folders_variable_is_read() {
     std::fs::write(elsewhere.join("k/wallet.json"), keypair_json(9)).unwrap();
     std::fs::create_dir_all(elsewhere.join("plain")).unwrap();
     std::fs::write(elsewhere.join("plain/notes.json"), CONFIG).unwrap();
-    let tmp = elsewhere.path().display().to_string();
+    let tmp = sh_path(elsewhere.path());
     let env = [("TMPDIR", tmp.as_str())];
     let mut wrong = Vec::new();
     for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {

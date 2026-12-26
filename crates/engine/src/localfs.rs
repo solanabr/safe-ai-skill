@@ -937,6 +937,8 @@ struct LineListings {
     entries: std::collections::HashMap<PathBuf, Rc<Entries>>,
     /// What [`program_once`] was told of a program's name on a search path.
     programs: std::collections::HashMap<(String, std::ffi::OsString), bool>,
+    /// What [`text_once`] read, by path and limit.
+    texts: std::collections::HashMap<(PathBuf, u64), Option<Rc<str>>>,
     unread: std::collections::HashSet<PathBuf>,
 }
 
@@ -962,6 +964,37 @@ pub(crate) fn unread(pattern: &Path) -> bool {
             .as_ref()
             .is_some_and(|line| line.unread.contains(pattern))
     })
+}
+
+/// The text of the regular file at `path`, links followed, of at most `most` bytes: read once a line,
+/// however many guards ask. `None` for one that is not there, is larger or is no text.
+pub(crate) fn text_once(path: &Path, most: u64) -> Option<Rc<str>> {
+    let key = (path.to_path_buf(), most);
+    let known = LISTINGS.with(|cache| cache.borrow().as_ref()?.texts.get(&key).cloned());
+    if let Some(known) = known {
+        return known;
+    }
+    let read = || {
+        use std::io::Read;
+        if is_foreign(path) || is_absent(path) {
+            return None;
+        }
+        // Opened without waiting, so a pipe does not hold the hook, and measured once it is open.
+        let file = crate::policy::tier::open_regular(path).ok()?;
+        if file.metadata().ok()?.len() > most {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(most).read_to_string(&mut text).ok()?;
+        Some(Rc::from(text))
+    };
+    let text: Option<Rc<str>> = read();
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            line.texts.insert(key, text.clone());
+        }
+    });
+    text
 }
 
 /// What `look` says of the program `name` that the search path `path` leads to, asked once a line: each
@@ -1800,6 +1833,31 @@ mod tests {
         dir
     }
 
+    /// A file is read once while a listing lives, and each time where none does; one that is not there, too
+    /// large, no text or no file has none.
+    #[test]
+    fn a_files_text_is_read_once_a_line() {
+        let dir = folder("text-once");
+        let file = dir.join("names.txt");
+        std::fs::write(&file, "app\n").unwrap();
+        std::fs::write(dir.join("binary"), [0xff, 0xfe]).unwrap();
+        let text = |path: &Path, most| text_once(path, most).map(|text| text.to_string());
+        for _ in 0..2 {
+            let _listings = Listings::enter();
+            assert_eq!(text(&file, 100).as_deref(), Some("app\n"));
+            std::fs::write(&file, "site\n").unwrap();
+            assert_eq!(text(&file, 100).as_deref(), Some("app\n"));
+            assert_eq!(text(&file, 2), None);
+            std::fs::write(&file, "app\n").unwrap();
+        }
+        std::fs::write(&file, "site\n").unwrap();
+        assert_eq!(text(&file, 100).as_deref(), Some("site\n"));
+        for name in ["none", "binary", "."] {
+            assert_eq!(text(&dir.join(name), 100), None, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A program is looked up once while a listing lives, again for another name or search path, and each
     /// time where none does.
     #[test]
@@ -1995,7 +2053,8 @@ mod tests {
 
     /// A pattern with a wildcard in its last part only is matched in the shared listing as the
     /// walk matches it: the same paths in the same order, names that start with a dot as the
-    /// options say, and all of them.
+    /// options say, and all of them. On Windows the walk matches every pattern ([`last_part`]).
+    #[cfg(not(windows))]
     #[test]
     fn an_expanded_pattern_matches_what_the_walk_finds() {
         let dir = folder("expand");

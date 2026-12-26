@@ -201,7 +201,7 @@ impl Places {
 
 /// Whether the command `words` shows only a file's name or how it is ([`METADATA`]), or sets a mode
 /// that leaves its owner able to read it: `chmod 600`, not `chmod 000` or `chown`.
-fn only_shows(words: &[Word]) -> bool {
+pub(super) fn only_shows(words: &[Word]) -> bool {
     let Some((program, args)) = words.split_first() else {
         return false;
     };
@@ -659,13 +659,13 @@ fn names_set(parsed: &shell::Parsed) -> Vec<String> {
     out
 }
 
-fn is_name(text: &str) -> bool {
+pub(super) fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether `text` expands the variable `name`.
-fn expands(text: &str, name: &str) -> bool {
+pub(super) fn expands(text: &str, name: &str) -> bool {
     [format!("${name}"), format!("${{{name}")]
         .iter()
         .any(|use_of| {
@@ -687,7 +687,10 @@ fn holds_finder(text: &str) -> bool {
 
 /// The command `words` as a line, each word `takes` gives files for as those; `None` when it gives
 /// none for any.
-fn line_with(words: &[Word], takes: &dyn Fn(&Word) -> Option<Vec<String>>) -> Option<String> {
+pub(super) fn line_with(
+    words: &[Word],
+    takes: &dyn Fn(&Word) -> Option<Vec<String>>,
+) -> Option<String> {
     let mut taken = false;
     let mut out = Vec::new();
     for word in words {
@@ -703,7 +706,7 @@ fn line_with(words: &[Word], takes: &dyn Fn(&Word) -> Option<Vec<String>>) -> Op
 }
 
 /// `text` as a shell word that stands for itself, or with `dynamic` for what its expansions give.
-fn quoted(text: &str, dynamic: bool) -> String {
+pub(super) fn quoted(text: &str, dynamic: bool) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
     match () {
         _ if text.chars().all(plain) => text.to_string(),

@@ -1443,7 +1443,8 @@ fn singles_put(text: &str, cwd: &Path, held: bool) -> Result<Vec<String>, TooMan
     });
     let put = once(once(moved));
     let pairs: Vec<(String, String)> = single.into_iter().chain(pattern_values(&effect)).collect();
-    let cuts = cut_readings(&put, &pairs, Some(cwd))?;
+    let mut cuts = cut_readings(&put, &pairs, Some(cwd))?;
+    cuts.extend(cuts_to_text(&put, &pairs, &mixed_values(&effect), cwd));
     Ok(std::iter::once(put).chain(cuts).collect())
 }
 
@@ -1563,7 +1564,8 @@ fn values_put(
     }));
     // A value with a pattern character (`D="Z*x"`) reads only in a cut: the line as written.
     let patterned = pattern_values(&effect);
-    if picks.is_empty() && !patterned.is_empty() {
+    let mixed = mixed_values(&effect);
+    if picks.is_empty() && !(patterned.is_empty() && mixed.is_empty()) {
         picks.push(vec![None; given.len()]);
     }
     let mut texts: Vec<String> = Vec::new();
@@ -1576,7 +1578,8 @@ fn values_put(
             .filter_map(|((name, values), at)| at.map(|at| (name.clone(), values[at].clone())))
             .chain(patterned.iter().cloned())
             .collect();
-        let read = cut_readings(&text, &pairs, Some(cwd))?;
+        let mut read = cut_readings(&text, &pairs, Some(cwd))?;
+        read.extend(cuts_to_text(&text, &pairs, &mixed, cwd));
         cuts += read.len();
         if cuts > MAX_WORST {
             return Err(TooMany);
@@ -3074,6 +3077,62 @@ pub(crate) fn cut_readings(
     Ok(out)
 }
 
+/// Each reading of `text` with one cut of a value in `mixed` ([`mixed_values`]) that takes the substitution
+/// with it: `D=$HOME/x/$(cat f); rm -rf "${D%%/x*}"` deletes `$HOME`, and `"${D%/*}"` deletes `$HOME/x`
+/// for a plain name in the file. A cut that leaves some of what the substitution prints is as unknown as
+/// that, and one by a pattern or a number the hook cannot read says nothing. `pairs` are the line's other
+/// values.
+fn cuts_to_text(
+    text: &str,
+    pairs: &[(String, String)],
+    mixed: &[(String, String)],
+    cwd: &Path,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let one = |name: &str| {
+        let mut values = pairs.iter().chain(mixed).filter(|(n, _)| n == name);
+        let value = values.next()?;
+        values.all(|v| v == value).then(|| value.1.clone())
+    };
+    let mut at = 0;
+    while let Some(found) = text[at..].find("${").filter(|_| !mixed.is_empty()) {
+        let start = at + found;
+        let Some(spelled) = secretpath::expansion_at(&text[start..]) else {
+            break;
+        };
+        let end = start + spelled.len();
+        at = end;
+        let inner = &spelled[2..spelled.len() - 1];
+        let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let (name, rest) = inner.split_at(inner.find(|c| !named(c)).unwrap_or(inner.len()));
+        let value = one(name).filter(|_| mixed.iter().any(|(n, _)| n == name));
+        let (Some(mut value), Some(cut)) = (value, Cut::of(rest)) else {
+            continue;
+        };
+        for (other, put) in pairs.iter().filter(|(n, _)| n != name) {
+            value = put_variable(&value, other, put);
+        }
+        let mut place = cut_place(text, name, start, &one, false, Some(cwd));
+        place.worst = match cut {
+            Cut::Trim { pattern, .. } | Cut::Swap { pattern, .. } => {
+                patterns(pattern, place.home.as_deref(), &one).is_some()
+            }
+            Cut::Slice { .. } => false,
+        };
+        let reads = match modified(cut, &value, &place) {
+            Some((zsh, _)) => vec![zsh],
+            None => read_cut(cut, &value, &place).map_or_else(Vec::new, |reads| reads.texts),
+        };
+        for read in reads.iter().filter(|read| !read.contains(['(', '`'])) {
+            let reading = format!("{}{read}{}", &text[..start], &text[end..]);
+            if !out.contains(&reading) {
+                out.push(reading);
+            }
+        }
+    }
+    out
+}
+
 /// The number the line `text` gives the variable `name` ([`givings`]), where it gives it no other
 /// value: one that only a slice reads (`${D:N}`) is in no word that names it.
 fn number_given(text: &str, name: &str) -> Option<String> {
@@ -3093,6 +3152,30 @@ fn pattern_values(effect: &[(String, String)]) -> Vec<(String, String)> {
         })
         .cloned()
         .collect()
+}
+
+/// The values of `effect` that hold a command substitution among other text the line spells out
+/// (`$HOME/x/$(cat f)`): [`cuts_to_text`] reads them, and nothing else does.
+fn mixed_values(effect: &[(String, String)]) -> Vec<(String, String)> {
+    let mixed = |value: &str| {
+        let (mut spelled, mut rest, mut holds) = (String::new(), value, false);
+        while let Some(at) = rest.find(['$', '`']) {
+            let (before, from) = rest.split_at(at);
+            let Some(expansion) = secretpath::expansion_at(from) else {
+                return false;
+            };
+            let code = expansion.starts_with('`')
+                || (expansion.starts_with("$(") && !expansion.starts_with("$(("));
+            holds |= code;
+            spelled.push_str(before);
+            spelled.push_str(if code { "" } else { expansion });
+            rest = &from[expansion.len()..];
+        }
+        spelled.push_str(rest);
+        holds && !spelled.is_empty() && known_text(&spelled)
+    };
+    let values = effect.iter().filter(|(_, value)| mixed(value));
+    values.cloned().collect()
 }
 
 #[cfg(test)]

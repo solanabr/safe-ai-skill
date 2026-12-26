@@ -10,7 +10,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{decision_label, Invocation, Run, TempDir};
+use common::{decision_label, sh_path, Invocation, Run, TempDir};
 use serde_json::{json, Value};
 
 const MAINNET_DEPLOY: &str = "solana program deploy x.so --url mainnet-beta";
@@ -522,7 +522,7 @@ fn an_agents_window_shell_read_of_an_ssh_key_is_denied() {
     let key = w.home.join(".ssh/id_ed25519");
     std::fs::create_dir_all(key.parent().unwrap()).unwrap();
     std::fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n").unwrap();
-    let command = format!("cat {}", key.display());
+    let command = format!("cat {}", sh_path(&key));
     let run = w.run(&["gate-bash-secrets"], &shell(w.proj.path(), &command));
     assert_eq!(decision_label(&run), "deny", "{}", run.stdout);
 }
@@ -552,7 +552,7 @@ fn at_off_the_agents_window_gets_no_opinion() {
         ("gate-bash", shell(w.proj.path(), MAINNET_DEPLOY)),
         (
             "gate-bash-secrets",
-            shell(w.proj.path(), &format!("cat {}", key.display())),
+            shell(w.proj.path(), &format!("cat {}", sh_path(&key))),
         ),
         ("gate-bash", delete(json!({ "path": wallet }))),
         ("gate-bash", delete(json!({ "files": [wallet] }))),

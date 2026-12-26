@@ -10,7 +10,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{decision_label, Invocation, TempDir, Tier};
+use common::{decision_label, sh_path, Invocation, TempDir, Tier};
 use serde_json::json;
 
 /// A home, the plugin's data folder and a project.
@@ -119,8 +119,8 @@ fn settings() -> Vec<Tier> {
 /// Code that writes, deletes or locks a file of the plugin's data folder (`data`) through a
 /// variable, or starts a delete of the folder: `(language, code)`.
 fn own_file_changes(data: &Path) -> Vec<(&'static str, String)> {
-    let file = data.join("grants.json").display().to_string();
-    let folder = data.display().to_string();
+    let file = sh_path(&data.join("grants.json"));
+    let folder = sh_path(data);
     vec![
         ("python", format!("p = \"{file}\"\nopen(p, \"w\").write(\"{{}}\")\n")),
         ("python", format!("import os\np = \"{file}\"\nos.remove(p)\n")),

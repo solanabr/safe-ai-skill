@@ -430,6 +430,10 @@ impl<'a> Scan<'a> {
         if noun && (name == "PASS" || first != pair.start) && !self.names_word(&pair) {
             return at;
         }
+        // "first-pass: `git status`": a name of a text, before a command.
+        if !pair.assigned && !pair.quoted && ends_in_pass(name) && self.quotes_words(&pair) {
+            return at;
+        }
         if self.either {
             let line = &self.text[pair.value..line_end(self.text, pair.value)];
             let exact = pair.assigned && pair.tight;
@@ -485,6 +489,13 @@ impl<'a> Scan<'a> {
         }
         // `echo "PASS: $1"`
         !value.starts_with('$') && self.is_setting(pair)
+    }
+
+    /// Whether the value of `pair` is more than one word in backticks.
+    fn quotes_words(&self, pair: &Pair) -> bool {
+        let string = string_at(self.text, pair.value);
+        let string = string.map(|(start, end)| &self.text[start..end]);
+        self.text[pair.value..].starts_with('`') && string.is_some_and(|s| s.contains(' '))
     }
 
     /// Whether the value of `pair` is one word, with nothing but a comment after it: `password: hunter2`.
@@ -735,6 +746,12 @@ impl<'a> Scan<'a> {
             from = marker.end.max(from);
         }
     }
+}
+
+/// Whether `name` is written as in a text and ends in the noun: `first-pass`, not `db_pass`.
+fn ends_in_pass(name: &str) -> bool {
+    let last = name.rsplit_once('-').map(|(_, last)| last);
+    last.is_some_and(|last| last.eq_ignore_ascii_case("pass"))
 }
 
 /// Whether a bracket is open at the end of `line`, of which the last part is read.

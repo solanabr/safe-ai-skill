@@ -69,6 +69,7 @@ mod beside;
 mod edits;
 mod finds;
 mod held;
+mod listed;
 mod output;
 mod project;
 pub(crate) mod records;
@@ -349,7 +350,8 @@ fn inspect(
     match held::spelled_out(command) {
         Ok(lines) => {
             // What a finder hands a program, by the names its tests give.
-            let handed = finds::handed_lines(parsed, cwd);
+            let mut handed = finds::handed_lines(parsed, cwd);
+            handed.extend(listed::lines(parsed, cwd));
             for line in lines.iter().chain(&remote_shells(parsed)).chain(&handed) {
                 if let Decision::Deny { reason } = secrets::decide(line, cwd, policy) {
                     return Ok(Some(Verdict::Deny(reason)));
@@ -4110,8 +4112,8 @@ pub(crate) fn relocation_destinations(words: &[&str]) -> Vec<usize> {
 /// non-metadata command's words, resolved like a credential path (pieces after `=`/`:`,
 /// braces, `~`, every cwd), a wildcard expanded against the filesystem (dotfiles only by a
 /// literal leading dot, as the shell does) and matched lexically against env names, plus the
-/// files named outside the words ([`EnvInputs`]). A search's pattern, a `find` with no `-exec` (it
-/// prints names) and a loop whose files are only listed ([`lists_in_loop`]) are skipped. A word is a
+/// files named outside the words ([`EnvInputs`]). A search's pattern, a finder that runs nothing (it
+/// prints names, [`listed::prints_names`]) and a loop whose files are only listed ([`lists_in_loop`]) are skipped. A word is a
 /// write for a remover, a relocator's destination (and `mv`'s source), `tee`/`truncate`, `dd of=`,
 /// and an in-place edit (`sed -i`, `perl -i`, `ruby -i`); otherwise a read.
 fn env_check(
@@ -4181,11 +4183,7 @@ fn env_check(
         }
         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
         let operands = operands(cmd);
-        if program == "find"
-            && !words
-                .iter()
-                .any(|w| matches!(*w, "-exec" | "-execdir" | "-ok" | "-okdir"))
-        {
+        if listed::prints_names(cmd) {
             continue;
         }
         let pattern_first = matches!(

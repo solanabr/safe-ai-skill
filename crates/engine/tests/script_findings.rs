@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{decision_label, Invocation, TempDir, Tier};
+use common::{decision_label, sh_path, Invocation, TempDir, Tier};
 
 /// A home with documents, a default wallet and the plugin's data folder in its config, and a
 /// project whose files are all new.
@@ -361,7 +361,7 @@ const KEYPAIR_CONTROLS: &[(&str, &str, &str)] = &[
 #[test]
 fn a_script_that_reads_or_copies_a_keypair_is_a_finding() {
     let w = keyed_world("keypair-reads");
-    let home = w.home.path().display().to_string();
+    let home = sh_path(w.home.path());
     let mut wrong = Vec::new();
     for (name, text, command, line) in KEYPAIR_READS {
         w.write(name, &text.replace("{home}", &home));
@@ -399,7 +399,7 @@ fn at_off_a_keypair_script_is_decided_as_typed() {
         return;
     }
     let w = keyed_world("keypair-off");
-    let home = w.home.path().display().to_string();
+    let home = sh_path(w.home.path());
     let mut wrong = Vec::new();
     for (name, text, command, _) in KEYPAIR_READS {
         let text = text.replace("{home}", &home);

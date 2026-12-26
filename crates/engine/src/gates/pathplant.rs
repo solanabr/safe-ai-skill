@@ -29,9 +29,10 @@
 //!
 //! What the hook does not see: a file that a program the line runs writes under a name the line
 //! does not give (a package manager, a build tool, a script, an archive unpacked there) or gives
-//! as an output of its own (`openssl … -out`, `go build -o`, `cc -o`, typed code), what `xargs` runs on
-//! names the hook cannot read (`git ls-files | xargs chmod +x`) and `parallel` on any, and a PATH the shell's startup files set differently from
-//! the hook's or that it cannot read (one a sourced file sets, `path[$i]=…`).
+//! in an option this guard does not know ([`output_option`] has the few it does) or in typed code;
+//! what `xargs`, `parallel` and a finder run on names the hook cannot read (`git ls-files | xargs
+//! chmod +x`); and a PATH the shell's startup files set differently from the hook's or that it cannot
+//! read (one a sourced file sets, `path[$i]=…`).
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -60,7 +61,8 @@ const MAX_LISTED: usize = 4096;
 /// Programs whose command line may write a file into a folder or make one runnable.
 const WRITERS: &[&str] = &[
     "cp", "mv", "install", "ln", "rsync", "ditto", "scp", "tee", "sponge", "dd", "curl", "wget",
-    "aria2c", "chmod", "gcp", "gmv", "ginstall", "gln", "gtee", "gdd", "gchmod",
+    "aria2c", "openssl", "go", "cc", "gcc", "g++", "c++", "clang", "clang++", "rustc", "chmod",
+    "gcp", "gmv", "ginstall", "gln", "gtee", "gdd", "gchmod",
 ];
 
 /// The tools whose name counts at Relaxed: the ones that shells, agents and hooks run all the time, or
@@ -228,11 +230,15 @@ fn forms(
             out.extend(files.iter().filter_map(|file| filled(run, file)));
         }
     }
-    // `find … | xargs chmod +x`: what the finder before it prints.
     let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
-    let before = marker.and(at).and_then(|at| at.checked_sub(1));
+    let before = at.and_then(|at| at.checked_sub(1));
     let feeds = before.filter(|at| parsed.streams_of(*at).is_some_and(|s| s.pipes_out));
-    if let Some(finder) = feeds.and_then(|at| parsed.commands.get(at)) {
+    let feeds = feeds.and_then(|at| parsed.commands.get(at));
+    if cmd.program() == "parallel" {
+        out.extend(parallel_runs(cmd, feeds));
+    }
+    // `find … | xargs chmod +x`: what the finder before it prints.
+    if let Some(finder) = marker.and(feeds) {
         let printed = finddelete::handed(finder, scope).into_iter();
         for handed in printed.filter(|handed| handed.run.is_none()) {
             let mut run = bare.words.clone();
@@ -246,6 +252,106 @@ fn forms(
     out
 }
 
+/// The commands that the `parallel` `cmd` runs, each with one of the values the line gives it: after
+/// `:::`, or as the lines that an `echo` or a `printf` before it (`fed`) prints. It hands a shell its
+/// words joined, with a value for each `{}`, or at the end. Values out of a file (`::::`, `-a`) are not
+/// read, and of several lists each value goes with every one of the others, up to [`MAX_RUNS`].
+fn parallel_runs(cmd: &SimpleCommand, fed: Option<&SimpleCommand>) -> Vec<SimpleCommand> {
+    let (command, fill) = targets::parallel_command(&cmd.words);
+    let command: Vec<&str> = command.iter().map(|w| w.text.as_str()).collect();
+    let mut lists: Vec<Vec<String>> = Vec::new();
+    let mut read = false;
+    for word in &cmd.words {
+        match word.text.as_str() {
+            ":::" | ":::+" => {
+                lists.push(Vec::new());
+                read = true;
+            }
+            "::::" | "::::+" => return Vec::new(),
+            text if read => {
+                if let Some(list) = lists.last_mut() {
+                    list.push(text.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if lists.is_empty() {
+        lists.extend(fed.and_then(printed_lines));
+    }
+    let mut runs: Vec<Vec<String>> = vec![Vec::new()];
+    for list in &lists {
+        let with = |run: &Vec<String>| {
+            let run = run.clone();
+            list.iter()
+                .map(move |value| [run.clone(), vec![value.clone()]].concat())
+        };
+        runs = runs.iter().flat_map(with).take(MAX_RUNS).collect();
+    }
+    let line = |values: &Vec<String>| {
+        let all = values.join(" ");
+        let mut line = command.join(" ");
+        let before = line.clone();
+        for (at, value) in values.iter().enumerate() {
+            line = line.replace(&format!("{{{}}}", at + 1), value);
+        }
+        line = line.replace(fill.as_deref().unwrap_or("{}"), &all);
+        match line == before {
+            true => format!("{line} {all}"),
+            false => line,
+        }
+    };
+    let runs = runs.iter().filter(|values| !values.is_empty());
+    runs.flat_map(|values| shell::parse(&line(values)).commands)
+        .collect()
+}
+
+/// Most commands of a `parallel` that are read.
+const MAX_RUNS: usize = 64;
+
+/// The lines that `cmd`, an `echo` or a `printf` of words the line spells out, prints.
+fn printed_lines(cmd: &SimpleCommand) -> Option<Vec<String>> {
+    let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    if cmd.words.iter().any(|w| w.dynamic) {
+        return None;
+    }
+    let text = match cmd.program().as_str() {
+        "echo" => words.join(" "),
+        "printf" => match words.as_slice() {
+            // `printf '%s\n' git ssh`: the format once for each word.
+            [format, values @ ..] if format.trim_end_matches("\\n") == "%s" => values.join("\n"),
+            [text] => text.replace("\\n", "\n"),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(text.lines().map(str::to_string).collect())
+}
+
+/// The file that `cmd` writes by an output option of its own, for programs most machines have: `openssl …
+/// -out F`, `go build -o F`, a compiler's `-o F`.
+fn output_option(cmd: &SimpleCommand) -> Option<Word> {
+    let words = &cmd.words;
+    let (name, attached) = match cmd.program().as_str() {
+        "openssl" => ("-out", false),
+        "go" if words.get(1).is_some_and(|w| w.text == "build") => ("-o", false),
+        "cc" | "gcc" | "g++" | "c++" | "clang" | "clang++" | "rustc" => ("-o", true),
+        _ => return None,
+    };
+    let at = words.iter().position(|w| match attached {
+        true => w.text.starts_with(name),
+        false => w.text == name || w.text.starts_with(&format!("{name}=")),
+    })?;
+    let rest = words[at].text.strip_prefix(name)?;
+    match rest.is_empty() {
+        true => words.get(at + 1).cloned(),
+        false => Some(Word {
+            text: rest.trim_start_matches('=').to_string(),
+            ..words[at].clone()
+        }),
+    }
+}
+
 /// What a launcher may add to the command it runs, as the parse marks it.
 const MARKERS: &[&str] = &["$XARGS", "$LAUNCHER"];
 
@@ -256,15 +362,16 @@ const MARKERS: &[&str] = &["$XARGS", "$LAUNCHER"];
 fn picked(cmd: &SimpleCommand, picks: &[Pick], scope: &targets::Scope, tier: Tier) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for pick in picks {
-        match pick {
-            Pick::Name(name) if !name.contains(['*', '?', '[', '\\']) => names.push(name.clone()),
-            Pick::Name(pattern) if tier >= Tier::Medium => {
-                let tools = RUN_ALL_THE_TIME
-                    .iter()
-                    .filter(|tool| glob_match(pattern, tool));
-                names.extend(tools.map(|tool| tool.to_string()));
-            }
-            _ => {}
+        // Of a path, its last part.
+        let (Pick::Name(asked) | Pick::Path(asked)) = pick;
+        let name = asked.rsplit('/').next().unwrap_or_default();
+        if !name.contains(['*', '?', '[', '\\']) {
+            names.push(name.to_string());
+        } else if tier >= Tier::Medium {
+            let tools = RUN_ALL_THE_TIME
+                .iter()
+                .filter(|tool| glob_match(name, tool));
+            names.extend(tools.map(|tool| tool.to_string()));
         }
     }
     if picks.is_empty() {
@@ -350,6 +457,9 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
             let redirects = streams.iter().filter(|_| form == 0);
             for word in redirects.flat_map(|s| s.written()) {
                 places.extend(at(word, scope, "puts"));
+            }
+            if let Some(word) = output_option(cmd) {
+                places.extend(at(&word, scope, "puts"));
             }
             let (named, any) = made_runnable(cmd, scope);
             places.extend(named);
@@ -453,7 +563,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
 fn concerns(text: &str) -> bool {
     text.contains('>')
         || text
-            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<'))
+            .split(|c: char| c.is_whitespace() || ";|&()<'\"".contains(c))
             .any(|word| WRITERS.contains(&word.rsplit('/').next().unwrap_or(word)))
 }
 

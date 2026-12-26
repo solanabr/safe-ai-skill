@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{decision_label, BashWorld, Invocation, TempDir, Tier, TEST_HOOKS};
+use common::{decision_label, sh_path, BashWorld, Invocation, TempDir, Tier, TEST_HOOKS};
 
 /// The settings that decide: each tier, and Relaxed and High headless.
 fn settings() -> Vec<(Tier, bool)> {
@@ -32,7 +32,7 @@ fn world() -> (BashWorld, TempDir) {
     }
     std::fs::write(
         w.proj.join("d.txt"),
-        format!("{}\n", w.home.path().display()),
+        format!("{}\n", sh_path(w.home.path())),
     )
     .unwrap();
     (w, TempDir::new("moves-away-data"))
@@ -67,7 +67,7 @@ fn verdict(w: &(BashWorld, TempDir), tier: Tier, headless: bool, command: &str) 
 #[test]
 fn a_move_away_of_a_protected_folder_is_refused_and_everyday_moves_stay_silent() {
     let w = world();
-    let h = w.0.home.path().display().to_string();
+    let h = sh_path(w.0.home.path());
     let refused = [
         format!("mv {h}/Documents \"$TMPDIR\"/d"),
         format!("mv {h}/Documents /tmp/d && rm -rf /tmp/d"),

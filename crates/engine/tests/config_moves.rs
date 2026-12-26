@@ -10,9 +10,9 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use common::{decision_label, Invocation, TempDir, Tier};
+use common::{decision_label, sh_path, Invocation, TempDir, Tier};
 use serde_json::json;
 
 struct World {
@@ -137,6 +137,7 @@ const MOVES: [&str; 4] = [
 fn an_env_entry_that_moves_the_config_or_the_plugins_is_refused() {
     let w = World::new("moves");
     let settings = w.settings();
+    let typed = sh_path(Path::new(&settings));
     let mut got = Vec::new();
     for (tier, headless) in SETTINGS {
         let at = format!("{tier:?}{}", if headless { " headless" } else { "" });
@@ -144,7 +145,7 @@ fn an_env_entry_that_moves_the_config_or_the_plugins_is_refused() {
             let text = json!({"env": {name: "/tmp/elsewhere"}}).to_string();
             let write = w.write(tier, headless, &settings, &text);
             got.push((format!("{at}: Write {name}"), write));
-            let command = format!("printf '%s' '{text}' > {settings}");
+            let command = format!("printf '%s' '{text}' > {typed}");
             got.push((format!("{at}: {command}"), w.bash(tier, headless, &command)));
         }
         // The control: the plugin turned off in the same file.
@@ -162,6 +163,7 @@ fn an_env_entry_that_moves_the_config_or_the_plugins_is_refused() {
 fn an_off_looking_value_of_a_path_variable_is_refused() {
     let w = World::new("moves-zero");
     let settings = w.settings();
+    let typed = sh_path(Path::new(&settings));
     let mut got = Vec::new();
     for (tier, headless) in SETTINGS {
         let at = format!("{tier:?}{}", if headless { " headless" } else { "" });
@@ -170,7 +172,7 @@ fn an_off_looking_value_of_a_path_variable_is_refused() {
                 let text = json!({"env": {name: value}}).to_string();
                 let write = w.write(tier, headless, &settings, &text);
                 got.push((format!("{at}: Write {text}"), write));
-                let command = format!("printf '%s' '{text}' > {settings}");
+                let command = format!("printf '%s' '{text}' > {typed}");
                 got.push((format!("{at}: {command}"), w.bash(tier, headless, &command)));
                 let fragment = format!("\"{name}\": \"{value}\"");
                 let input = json!({
@@ -404,6 +406,7 @@ fn the_config_change_guard_keeps_a_moved_config_out_and_off_is_unchanged() {
 fn a_write_that_takes_the_plugins_record_out_of_the_list_is_refused() {
     let w = World::new("list");
     let list = w.list();
+    let typed = sh_path(Path::new(&list));
     let empty = r#"{"version":2,"plugins":{}}"#;
     let mut got = Vec::new();
     for (tier, headless) in SETTINGS {
@@ -412,7 +415,7 @@ fn a_write_that_takes_the_plugins_record_out_of_the_list_is_refused() {
             format!("{at}: Write"),
             w.write(tier, headless, &list, empty),
         ));
-        let command = format!("printf '{empty}' > {list}");
+        let command = format!("printf '{empty}' > {typed}");
         got.push((format!("{at}: {command}"), w.bash(tier, headless, &command)));
     }
     let wrong = not_denied(got);

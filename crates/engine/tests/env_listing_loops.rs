@@ -82,6 +82,110 @@ fn a_count_in_a_loop_gets_the_verdict_of_the_count() {
     }
 }
 
+/// Env files whose names one command prints and another reads, by every way a name goes from one to the
+/// other.
+fn read_by_name() -> Vec<Call> {
+    [
+        r#"for f in $(ls .env*); do cat $f; done"#,
+        r#"for f in $(find . -name '.env*'); do cat "$f"; done"#,
+        r#"ls .env* | while read -r f; do cat "$f"; done"#,
+        "ls .env* | xargs cat",
+        "ls .env* | sort | head -1 | xargs -I{} cat {}",
+        "ls .env* | xargs -I{} sh -c 'cat {}'",
+        "ls .env* | parallel cat",
+        "cat $(ls .env*)",
+        "cat `ls .env*`",
+        r#"F=$(ls .env* | head -1); cat "$F""#,
+        r#"while read -r f; do cat "$f"; done < <(ls .env*)"#,
+        r#"mapfile -t L < <(ls .env*); cat "${L[@]}""#,
+        r#"for f in $(ls .env*); do while read -r l; do echo "$l"; done < "$f"; done"#,
+        r#"for f in $(ls */.env); do head -3 "$f"; done"#,
+        "find . -name .env | xargs grep TOKEN",
+        "find . -name '.env*' -print0 | xargs -0 cat",
+        r#"for f in $(fd -H '^\.env'); do cat "$f"; done"#,
+        r"ls -a | grep '^\.env' | xargs cat",
+        r"git ls-files | grep '\.env' | xargs cat",
+        "git ls-files '.env*' | xargs cat",
+        "rg --files --hidden -g '.env*' | xargs head -2",
+        r#"cat "$(realpath .env)""#,
+        "export $(cat $(ls .env) | xargs)",
+    ]
+    .map(Call::bash)
+    .to_vec()
+}
+
+/// Lines that list, count or test env files, or that read files no env file is among.
+fn named_only() -> Vec<Call> {
+    [
+        r#"for f in $(ls .env*); do echo "$f"; done"#,
+        r#"for f in $(ls .env*); do [ -f "$f" ] && echo "has $f"; done"#,
+        r#"for f in $(ls .env*); do git check-ignore "$f"; done"#,
+        "ls .env* | wc -l",
+        "ls .env* | xargs -n1 basename",
+        r#"ls .env* | while read -r f; do echo "$f"; done"#,
+        r#"N=$(ls .env* | wc -l); head -n "$N" README.md"#,
+        "ls .env* | wc -l; git ls-files src | xargs cat",
+        r#"ls .env*; while read -r f; do cat "$f"; done < names.txt"#,
+        r#"for f in $(ls .env* | grep example); do cat "$f"; done"#,
+        r#"for f in $(ls .env.example); do cat "$f"; done"#,
+        "find . -name '*.ts' -not -name '.env*' | xargs cat",
+        r"ls -a | grep -v '^\.env' | xargs cat",
+        "find . -name '.env*' -exec ls -la {} +",
+        r#"[ -n "$(ls .env* 2>/dev/null)" ] && echo yes"#,
+        r#"git commit -m "$(echo update .env handling)""#,
+        r#"D=$(dirname "$(realpath .env)"); cat "$D/README.md""#,
+        r"fd -H '^\.env'",
+        r"fd -H '^\.env' | wc -l",
+        "git ls-files '.env*'",
+        "git ls-files --error-unmatch .env",
+        "git check-ignore -v .env",
+        "rg --files -g '!.env*' | xargs cat",
+    ]
+    .map(Call::bash)
+    .to_vec()
+}
+
+/// At each setting, `cat .env`'s own verdict: silent at Relaxed, refused at Medium and High.
+#[test]
+fn env_files_read_by_a_name_another_command_prints_get_the_verdict_of_the_read() {
+    let w = world("env-names-read");
+    let settings = linkworld::DECIDING.into_iter();
+    let mut wrong = Vec::new();
+    for setting in settings.chain(common::TEST_HOOKS.then_some(linkworld::OFF)) {
+        let shown = linkworld::shown(setting);
+        let want = w.verdict(setting, &Call::bash("cat .env"));
+        println!("{shown:<18} {want:<5} cat .env");
+        for call in read_by_name() {
+            let (got, why) = w.decide(setting, &call);
+            println!("{shown:<18} {got:<5} {call}");
+            if got != want {
+                wrong.push(format!("{shown}: {call} is `{got}`, not `{want}`: {why}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn env_files_that_are_only_named_stay_silent() {
+    let w = world("env-names-only");
+    w.assert_silent(&named_only());
+    w.assert_off_silent(&named_only());
+}
+
+/// A finder's own delete is one, as `rm` is.
+#[test]
+fn env_files_a_finder_deletes_get_the_verdict_of_the_delete() {
+    let w = world("env-names-deleted");
+    for setting in linkworld::DECIDING {
+        let label = |line: &str| w.decide(setting, &Call::bash(line)).0;
+        let shown = linkworld::shown(setting);
+        let alone = label("rm .env");
+        println!("{shown:<18} {alone:<5} rm .env");
+        assert_eq!(label("find . -name .env -delete"), alone, "{shown}");
+    }
+}
+
 #[test]
 fn a_loop_that_reads_env_files_gets_the_verdict_of_the_read() {
     let w = world("env-loops-read");

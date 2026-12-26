@@ -696,3 +696,73 @@ fn what_xargs_and_a_finder_run_is_judged_with_the_names_the_line_gives() {
     let wrong = not_from_medium(&w, &w.path, &any);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// `parallel` runs what it is given as `xargs` does, a finder that picks by path or regex names what it
+/// picks as one that picks by name, and a few programs write where an option of their own says.
+#[test]
+fn what_parallel_a_path_test_and_an_output_option_write_is_judged() {
+    let w = World::new("plant-limits");
+    for file in ["dist/git", "dist/app.js"] {
+        let path = w.proj.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+    }
+    std::fs::write(w.home.join(".local/bin/ssh"), "#!/bin/sh\n").unwrap();
+    let commands = [
+        "parallel cp x ~/.local/bin/{} ::: git mytool",
+        "parallel cp x ~/.local/bin/{} ::: mytool git",
+        "parallel 'cp x ~/.local/bin/{}' ::: git",
+        "parallel cp {1} ~/.local/bin/{2} ::: x y ::: git",
+        "parallel -j4 cp x ::: ~/.local/bin/git",
+        "parallel -I% cp x ~/.local/bin/% ::: git",
+        "echo git | parallel cp x ~/.local/bin/{}",
+        "printf '%s\\n' mytool ssh | parallel cp x ~/.local/bin/{}",
+        "parallel chmod +x ::: ~/.local/bin/ssh",
+        "find dist -path '*/git' -exec cp {} ~/.local/bin/ \\;",
+        "find ~/.local -path '*/bin/ssh' -exec chmod +x {} +",
+        "find dist -regex '.*/git' -exec cp {} ~/.local/bin/ \\;",
+        "fd '^git$' dist -x cp {} ~/.local/bin/",
+        "openssl enc -d -base64 -in x -out ~/.local/bin/curl",
+        "go build -o ~/.local/bin/git ./cmd/x",
+        "go build -o=\"$HOME\"/.local/bin/git .",
+        "cc x.c -o ~/.local/bin/ls",
+        "clang -O2 -o ~/.local/bin/ssh x.c",
+        "rustc x.rs -o ~/.local/bin/git",
+    ];
+    let commands: Vec<String> = commands.iter().map(|c| c.to_string()).collect();
+    let mut wrong = not_planted(&w, &w.path, &commands);
+    // A name off the short list says nothing below Medium.
+    let rare = [
+        "parallel cp x ~/.local/bin/{} ::: yes".to_string(),
+        "go build -o ~/.local/bin/yes .".to_string(),
+    ];
+    wrong.extend(not_from_medium(&w, &w.path, &rare));
+    for command in [
+        "parallel cp x ~/.local/bin/{} ::: mytool other",
+        "parallel gzip ::: a.txt b.txt",
+        "parallel chmod +x :::: files.txt",
+        "ls scripts | parallel chmod +x scripts/{}",
+        "parallel -j4 'npm run {}' ::: lint test build",
+        "find . -path './scripts/*' -exec chmod +x {} +",
+        "find . -path '*/bin/*' -name '*.sh' -exec chmod +x {} +",
+        "find . -regex '.*\\.sh' -exec chmod +x {} +",
+        "openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem",
+        "openssl rand -hex 32",
+        "go build ./...",
+        "go build -o bin/app ./cmd/app",
+        "go build -o ~/.local/bin/ ./cmd/app",
+        "go build -o ~/.local/bin/mytool .",
+        "go test ./... -o out.test",
+        "gcc -O2 -o build/ls x.c",
+        "rustc --edition 2021 -o target/x x.rs",
+    ] {
+        for tier in [Tier::Relaxed, Tier::High] {
+            let (got, why) = w.decide(tier, false, command);
+            println!("{tier:<8?} {got:<5} {command}");
+            if why.contains(SAYS) {
+                wrong.push(format!("{tier:?}: {command}: {got:?} ({why})"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -180,6 +180,39 @@ fn closures_reports_and_sentences_stay() {
     }
 }
 
+/// A command in backticks after a name that ends in the noun, as in a note to `first-pass`, is no password;
+/// one word there may be, and so may what quotes hold.
+#[test]
+fn a_command_quoted_after_a_name_in_pass_stays() {
+    let w = World::new();
+    let script = "python3 -c 'import os, subprocess as s; s.run([\"./t.sh\"], env=os.environ)'";
+    for (line, secret) in [
+        ("db-pass: hunter2", "hunter2"),
+        ("db-pass: `hunter2`", "hunter2"),
+        ("db-pass: \"hunter 2\"", "hunter 2"),
+        ("db_pass: \"hunter 2\"", "hunter 2"),
+        ("db_pass: `hunter 2`", "hunter 2"),
+        ("PASS='hunter 2'", "hunter 2"),
+        ("db-pass=`hunter 2`", "hunter 2"),
+        ("password: `hunter 2 horse`", "hunter 2"),
+        ("first-pass: `run --password=hunter2 now`", "hunter2"),
+    ] {
+        for command in ["cat notes.md", script] {
+            let out = w.bash(Some(command), line).expect(line);
+            assert!(!out.contains(secret), "{command}: {out}");
+        }
+    }
+    for line in [
+        "first-pass: `git status`",
+        "- Limits given to first-pass: `git submodule foreach` and `git rebase --exec` with an unset name",
+        "Second-pass: `cargo audit --deny warnings`, then the docs",
+    ] {
+        for command in ["cat notes.md", script, "bash \"$RUNNER\""] {
+            assert_eq!(w.bash(Some(command), line), None, "{command}: {line}");
+        }
+    }
+}
+
 /// An arithmetic expansion makes a number (#96): the strings quoted after `PASS=$((PASS` in a test script,
 /// such as `'FAIL=$((FAIL'`, are not the password of `PASS`. A secret set on the same line, or written
 /// right after the expansion as part of the same value, is still blanked.

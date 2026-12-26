@@ -3190,7 +3190,7 @@ fn ln_target_dir(args: &[Word]) -> Option<(Option<usize>, Option<Word>)> {
     None
 }
 
-fn parallel_command(words: &[Word]) -> (&[Word], Option<String>) {
+pub(crate) fn parallel_command(words: &[Word]) -> (&[Word], Option<String>) {
     let mut fill = None;
     let mut at = 1;
     while let Some(word) = words.get(at) {
@@ -7010,7 +7010,8 @@ mod tests {
 
     /// A `..` after a name that is not there is taken at its worst only where the line could make a
     /// link there: `ln`, a copy of a link, or any command but those that never make one. Elsewhere
-    /// it folds as text.
+    /// it folds as text. Off unix no program is known as the system's own, so any may make one.
+    #[cfg(unix)]
     #[test]
     fn only_a_line_that_could_make_a_link_leaves_a_dotdot_unplaced() {
         let may = |line: &str| may_make_links(&shell::parse(line));

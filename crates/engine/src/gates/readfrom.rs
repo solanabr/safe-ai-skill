@@ -749,8 +749,8 @@ fn text_of(path: &Path) -> Text {
     }
     match crate::localfs::metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Text::Absent,
-        Ok(meta) if meta.is_file() => match crate::gates::fetchexec::read_capped(path, MAX_BYTES) {
-            Some(text) => Text::There(text),
+        Ok(meta) if meta.is_file() => match crate::localfs::text_once(path, MAX_BYTES) {
+            Some(text) => Text::There(text.to_string()),
             None => Text::Unread,
         },
         _ => Text::Unread,

@@ -2595,9 +2595,9 @@ mod tests {
         repo.write("README.md", "# changed\n", 0);
         let discards = ["git reset --hard", "git checkout .", "git restore ."];
         repo.expect(ASKS, &discards);
-        // The same size, another second.
+        // The same text, written in another second: nothing is lost where content is compared.
         repo.write("README.md", "# r\n", 30);
-        repo.expect(ASKS, &discards);
+        repo.expect(if cfg!(unix) { ASKS } else { SILENT }, &discards);
         fs::remove_file(repo.root.join("README.md")).unwrap();
         repo.expect(ASKS, &discards);
     }
@@ -2639,6 +2639,8 @@ mod tests {
         );
     }
 
+    /// Off unix the content is compared, so the time says nothing.
+    #[cfg(unix)]
     #[test]
     fn a_racily_clean_entry_asks() {
         let repo = Fixture::new("racy");

@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{decision_label, BashWorld, Invocation, TempDir, Tier, TEST_HOOKS};
+use common::{decision_label, sh_path, BashWorld, Invocation, TempDir, Tier, TEST_HOOKS};
 
 /// The settings that decide: each tier, and Relaxed and High headless.
 const SETTINGS: [(Tier, bool); 5] = [
@@ -48,7 +48,7 @@ fn a_link_made_after_a_delete_leaves_it_silent() {
     std::fs::create_dir_all(w.proj.join("src")).unwrap();
     std::fs::write(w.proj.join("gen.py"), "print(1)\n").unwrap();
     let data = TempDir::new("links-after-data");
-    let h = w.home.path().display().to_string();
+    let h = sh_path(w.home.path());
     let silent = [
         "python3 -I gen.py | tail -1; cd gone; bash -n c.sh.new && mv c.sh.new c.sh && \
          grep '^  # ' c.sh; python3 - <<'PY'\nfor a in [1]:\n    print(a)\nPY\nsed -n 5,12p c.sh"
