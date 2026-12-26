@@ -61,6 +61,7 @@ use crate::gates::codeuse::{self, names_home, Call};
 use crate::gates::copyargs::{self, Dest};
 use crate::gates::fetchexec::read_capped;
 use crate::gates::secretpath;
+use crate::gates::secrets;
 use crate::gates::targets::{self, LineLinks, Scope};
 use crate::gates::unknowns::LineNames;
 use crate::policy::tier::Tier;
@@ -294,12 +295,14 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         true => own_links(&parsed, &start),
         false => None,
     };
+    let read = archive_links(&parsed, cwd);
     let line = Line {
         homes: &homes,
         worst: &worst,
         names: &LineNames::of(&parsed),
         links: &links,
         own: own.as_ref(),
+        read: &read,
     };
     let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
         if found.is_some() {
@@ -352,6 +355,8 @@ struct Line<'l> {
     links: &'l LineLinks,
     /// Below Medium, the links it makes itself ([`own_links`]); `None` where all of `links` do.
     own: Option<&'l LineLinks>,
+    /// The links the archives it unpacks hold ([`archive_links`]).
+    read: &'l LineLinks,
 }
 
 /// The most bytes read of a file a line sources (`nvm.sh` has 150 KB).
@@ -443,6 +448,17 @@ pub(crate) fn own_links(parsed: &shell::Parsed, start: &Scope) -> Option<LineLin
         cmd.words = vec![Word::spelled("true")];
     }
     Some(targets::line_links(&rest, start))
+}
+
+/// The links that the archives on disk hold which the line `parsed`, run in `cwd`, unpacks: where each
+/// lands and where it leads. None of one the hook cannot read, which is most often ordinary folders and
+/// files.
+pub(crate) fn archive_links(parsed: &shell::Parsed, cwd: &Path) -> LineLinks {
+    let unpacks = |cmd: &SimpleCommand| UNPACKERS.contains(&cmd.program().as_str());
+    match parsed.commands.iter().any(unpacks) {
+        true => LineLinks::of_archives(secrets::copied_links(parsed, cwd).links),
+        false => LineLinks::default(),
+    }
 }
 
 /// Whether the line gives a command its standard input, and with it the answer to what it asks: a
@@ -816,6 +832,16 @@ impl Target {
         };
         let through: Vec<PathBuf> = out.iter().filter_map(through).collect();
         out.extend(through);
+        // Through a link that an archive the line unpacks holds: where it leads.
+        let read = |file: &PathBuf| match (itself, file.parent(), file.file_name()) {
+            (true, Some(folder), Some(name)) => {
+                let led = line.read.led(folder).unwrap_or_default();
+                led.iter().map(|to| to.join(name)).collect()
+            }
+            _ => line.read.led(file).unwrap_or_default(),
+        };
+        let read: Vec<PathBuf> = out.iter().flat_map(read).collect();
+        out.extend(read);
         // After a `..` that steps back from a name that is not there yet, on a line that may make a
         // link, or after a part the line makes or re-points a link at, the rest may be anywhere.
         // After what an archive or a clone may make, only a name spelled out counts
@@ -2304,6 +2330,7 @@ mod tests {
                 names: &LineNames::of(&parsed),
                 links: &links,
                 own: None,
+                read: &LineLinks::default(),
             };
             let mut found = false;
             targets::walk(&parsed, start, &mut |cmd, _, scope| {

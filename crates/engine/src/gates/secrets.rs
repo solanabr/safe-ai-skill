@@ -2276,13 +2276,19 @@ fn any_name_class(word: &str, policy: &Policy, cwd: Option<&Path>) -> Option<Arg
         };
         words.iter().any(|word| beside(word) || after(word))
     };
+    let names_nothing = unset.is_some();
     if store && unset.is_none_or(spelled) {
         return Some(ArgClass::Secret("credential store".to_string()));
     }
     let rests = any
         .rests
         .iter()
-        .map(|rest| PathBuf::from(past_steps_up(rest)));
+        .map(|rest| past_steps_up(rest))
+        .filter(|rest| {
+            let own = rest.rsplit('/').next() == Some(unknowns::PROJECT_STORE);
+            !(own && names_nothing)
+        })
+        .map(PathBuf::from);
     let mut places = rests.flat_map(|rest| {
         let places = home.iter().map(|home| home.join(&rest)).collect::<Vec<_>>();
         places.into_iter().chain([rest])
@@ -3193,7 +3199,10 @@ fn through_copied<'a>(
 /// What the line `parsed` (`command`), which starts in `cwd`, places ([`Placed`]).
 fn line_placed(parsed: &Parsed, command: &str, cwd: &Path) -> Placed {
     use crate::gates::targets;
-    let names = LineNames::of(parsed);
+    let env = |name: &str| std::env::var(name).ok();
+    let homes = targets::session_homes();
+    let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, false);
+    let names = unknowns::names_of(command, parsed, &start);
     let (dirs, unknown) = match parsed.cwd_changed {
         true => line_dirs(parsed, cwd, &names),
         false => (Vec::new(), false),

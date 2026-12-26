@@ -2259,3 +2259,99 @@ fn a_sourced_file_that_moves_to_its_own_folder_is_followed_there() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Where an archive on disk that the line unpacks holds a link, a mount of it or through it and a write
+/// through it are judged where it leads. An archive the hook has not read, and a link in it that nothing
+/// goes through, say nothing: a container finds no folder of this machine behind a link inside what it
+/// mounts. A mount that a sourced file's variable names is one of what the file sets.
+#[test]
+fn a_link_in_an_archive_the_line_unpacks_is_followed_where_it_leads() {
+    use std::os::unix::fs::symlink;
+    let w = World::new("sites-archives");
+    let from = w.temp.join("pack");
+    std::fs::create_dir_all(from.join("pkg/bin")).unwrap();
+    std::fs::create_dir_all(from.join("other")).unwrap();
+    std::fs::create_dir_all(w.home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(w.proj.join("x")).unwrap();
+    std::fs::write(from.join("pkg/tool.js"), "x\n").unwrap();
+    std::fs::write(from.join("other/a.txt"), "x\n").unwrap();
+    symlink("../tool.js", from.join("pkg/bin/tool")).unwrap();
+    symlink(w.home.join(".ssh"), from.join("out")).unwrap();
+    symlink(&w.home, from.join("h")).unwrap();
+    for (archive, names) in [
+        ("keys.tar", &["out", "other"][..]),
+        ("home.tar", &["h"]),
+        ("plain.tar", &["pkg"]),
+    ] {
+        let packed = std::process::Command::new("tar")
+            .arg("-cf")
+            .arg(w.proj.join(archive))
+            .arg("-C")
+            .arg(&from)
+            .args(names)
+            .status()
+            .unwrap();
+        assert!(packed.success(), "{archive}");
+    }
+    let h = w.home.display();
+    std::fs::write(w.proj.join("home.sh"), format!("N={h}/.ssh\n")).unwrap();
+    std::fs::write(w.proj.join("plain.sh"), "N=build\n").unwrap();
+    std::fs::write(w.proj.join("a.pub"), "k\n").unwrap();
+    let mut wrong = Vec::new();
+    for (spelled, through) in [
+        (
+            format!("docker run --rm -v {h}/.ssh:/w alpine true"),
+            vec![
+                "tar -xf keys.tar && docker run --rm -v ./out/:/w alpine true",
+                "tar -xf keys.tar && docker run --rm -v \"$PWD/out\":/w alpine true",
+                "tar -xf keys.tar && cd out && docker run --rm -v .:/w alpine true",
+                "tar -xf keys.tar -C x && docker run --rm -v ./x/out:/w alpine true",
+                "tar -xf home.tar && docker run --rm -v ./h/.ssh:/w alpine true",
+                ". ./home.sh && docker run --rm -v \"$N\":/w alpine true",
+            ],
+        ),
+        (
+            format!("docker run --rm -v {h}:/w alpine true"),
+            vec![
+                "tar -xf home.tar && docker run --rm -v ./h:/w alpine true",
+                "tar -xf home.tar && cd h && docker run --rm -v \"$PWD\":/w alpine true",
+            ],
+        ),
+        (
+            format!("echo k >> {h}/.ssh/authorized_keys"),
+            vec![
+                "tar -xf keys.tar && echo k >> out/authorized_keys",
+                "tar -xf keys.tar && cp a.pub out/authorized_keys",
+                "tar -xf keys.tar -C x && cp a.pub x/out/authorized_keys",
+                "tar -xf home.tar && cp a.pub h/.ssh/authorized_keys",
+            ],
+        ),
+    ] {
+        let want = w.bash(&spelled);
+        assert_ne!(want, "", "{spelled}");
+        for command in through {
+            let got = w.bash(command);
+            println!("{got:5} (spelled out: {want:5}) {command}");
+            if got != want {
+                wrong.push(format!("{command}: {got:?}, spelled out {want:?}"));
+            }
+        }
+    }
+    for command in [
+        "tar -xf plain.tar && docker run --rm -v ./pkg:/w alpine true",
+        "tar -xf plain.tar && cd pkg && docker run --rm -v \"$PWD\":/w alpine true",
+        "tar -xf plain.tar && cd pkg && cd .. && docker run --rm -v .:/w alpine true",
+        "tar -xf plain.tar && echo x >> pkg/bin/tool",
+        "tar -xf missing.tar && docker run --rm -v ./out:/w alpine true",
+        "tar -xf keys.tar && docker run --rm -v ./other:/w alpine true",
+        "tar -xf keys.tar && cp a.pub other/",
+        ". ./plain.sh && docker run --rm -v \"$N\":/w alpine true",
+    ] {
+        let got = w.bash(command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -230,6 +230,10 @@ fn by_name(w: &World) -> Vec<(Call, Call)> {
             format!("cat {app}/certs/server.pem"),
         ),
         (
+            "find H -name '*.p[e]m' -exec cat {} +",
+            format!("cat {app}/certs/server.pem"),
+        ),
+        (
             "find H -name '*.key' -exec cat {} +",
             format!("cat {app}/certs/server.key"),
         ),
@@ -373,6 +377,7 @@ fn everyday(w: &World) -> Vec<Call> {
         "find H/.ssh -name known_hosts -exec wc -l {} +",
         "find H/.claude/skills -name SKILL.md -exec head -5 {} +",
         "find . -name '*.json' -exec jq . {} +",
+        "find -L -P . -name '*.md' -exec cat {} +",
         "find . -name '*.json' | xargs grep -l foo",
         "find . -type f -exec grep -l foo {} +",
         "find . -name '*.ts' -exec sed -i '' 's/a/b/' {} +",
@@ -389,6 +394,29 @@ fn a_find_whose_test_spells_a_guarded_name_is_refused() {
     let w = named_world("find-names");
     w.assert_refused(&by_name(&w));
     w.assert_refused(&by_place(&w));
+}
+
+/// A transcript is found among 16,500 others that lie nearer the folder, by its name alone.
+#[test]
+fn a_transcript_below_thousands_of_others_is_refused() {
+    let many = common::kept("transcripts-16501", 16_501, |n| {
+        let at = match n {
+            0 => "projects/a/deep/er/zzlog.jsonl".to_string(),
+            n => format!("projects/a/f{n:05}.jsonl"),
+        };
+        (at, "{}\n".to_string())
+    });
+    let dir = many.path().display();
+    let w = named_world("find-many").with_env("CLAUDE_CONFIG_DIR", &dir.to_string());
+    let twin = Call::bash(format!("cat {dir}/projects/a/deep/er/zzlog.jsonl"));
+    let rows = [
+        format!("find {dir} -name zzlog.jsonl -exec cat {{}} +"),
+        format!("find {dir} -name zzlog.jsonl | xargs cat"),
+    ];
+    w.assert_refused(&rows.map(|line| (Call::bash(line), twin.clone())));
+    w.assert_silent(&[Call::bash(format!(
+        "find {dir} -name '*.md' -exec wc -l {{}} +"
+    ))]);
 }
 
 #[test]

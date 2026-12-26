@@ -1256,22 +1256,23 @@ pub fn link_reading(path: &Path, literal: &Path) -> Option<PathBuf> {
     (real != path).then_some(real)
 }
 
+/// Whether this line has listed the folder `dir` and none of the entries it read there is a link, by the
+/// types the listing gives.
+pub(crate) fn listed_without_links(dir: &Path) -> bool {
+    LISTINGS.with(|cache| {
+        let cache = cache.borrow();
+        let folder = cache.as_ref().and_then(|cache| cache.folders.get(dir));
+        folder.is_some_and(|folder| !folder.borrow().seen.may_hold_links)
+    })
+}
+
 /// The paths `found` that `pattern` matched, each followed by its [`link_reading`] where that is
 /// elsewhere, each once.
 pub fn with_link_readings(found: Vec<PathBuf>, pattern: &str) -> Vec<PathBuf> {
     // A pattern with a wildcard in its last part only, over a folder this line has listed whose
     // entries hold no link by the types the listing gives: no match leads elsewhere, and none needs
     // a lookup of its own (tens of thousands of files in an archive's sources).
-    let listing = |dir: &str| {
-        LISTINGS.with(|cache| {
-            let cache = cache.borrow();
-            let folder = cache.as_ref()?.folders.get(Path::new(dir))?.clone();
-            let seen = folder.borrow().seen.clone();
-            Some(seen)
-        })
-    };
-    let plain = last_part(pattern).and_then(|(dir, _)| listing(dir));
-    if plain.is_some_and(|listed| !listed.may_hold_links) {
+    if last_part(pattern).is_some_and(|(dir, _)| listed_without_links(Path::new(dir))) {
         return found;
     }
     let literal = literal_prefix(pattern);

@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 /// Most folders one line's walks list.
 pub(crate) const MAX_FOLDERS: usize = 4_096;
 
-/// Longest one line's walks run, well inside the hook's deadline; a `test-hooks` build may replace
-/// it ([`crate::gate::allowance`]).
+/// The most CPU time one line's walks use, so what they find does not depend on how busy the machine is,
+/// and the longest they may take in all, well inside the hook's deadline; a `test-hooks` build may
+/// replace both ([`crate::gate::allowance`]).
 pub(crate) const MAX_TIME: Duration = Duration::from_millis(500);
+const MAX_WAIT: Duration = Duration::from_secs(2);
 
 /// Most entries of a git index read for the links it lists, as many as the keyfiles gate reads.
 const MAX_INDEX_ENTRIES: usize = 200_000;
@@ -40,14 +42,28 @@ fn most_folders() -> usize {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Cap {
     folders: usize,
-    began: Option<Instant>,
+    /// When, and the CPU time the thread had used by then.
+    began: Option<(Instant, Duration)>,
+    /// The folders that a follower's walk went all through and found nothing in, where the disk has
+    /// them: a command is judged more than once, and from the folder a `cd` left too.
+    clear: Vec<PathBuf>,
 }
 
 impl Cap {
     /// Whether the walks may list one more folder.
     fn room(&mut self) -> bool {
-        let began = *self.began.get_or_insert_with(Instant::now);
-        self.folders < most_folders() && began.elapsed() < crate::gate::allowance(MAX_TIME)
+        let now = || (Instant::now(), crate::gate::thread_time());
+        let (began, used) = *self.began.get_or_insert_with(now);
+        self.folders < most_folders()
+            && crate::gate::thread_time().saturating_sub(used) < crate::gate::allowance(MAX_TIME)
+            && began.elapsed() < crate::gate::allowance(MAX_WAIT)
+    }
+}
+
+impl Cap {
+    /// Forgets which folders were clear, for a cap that outlives a line.
+    pub(crate) fn forget(&mut self) {
+        self.clear.clear();
     }
 }
 
@@ -91,13 +107,20 @@ fn walk_links<T>(
     through: bool,
     mut judge: impl FnMut(&Path) -> Option<T>,
 ) -> Inside<T> {
-    let mut folders = vec![dir.to_path_buf()];
+    // Each folder, and whether the walk came to it through no link.
+    let mut folders = vec![(dir.to_path_buf(), true)];
     // Where the walk has been, as the disk has it.
     let mut walked: Vec<PathBuf> = Vec::new();
-    if through {
-        walked.extend(crate::localfs::canonicalize(dir));
+    let root = match through {
+        true => crate::localfs::canonicalize(dir).ok(),
+        false => None,
+    };
+    let clear = |cap: &Cap, real: &Path| cap.clear.iter().any(|done| real.starts_with(done));
+    if root.as_deref().is_some_and(|root| clear(cap, root)) {
+        return Inside::Nothing;
     }
-    while let Some(folder) = folders.pop() {
+    walked.extend(root.clone());
+    while let Some((folder, direct)) = folders.pop() {
         if !cap.room() {
             return past_cap(dir, &mut judge);
         }
@@ -121,10 +144,18 @@ fn walk_links<T>(
                 },
             };
             if kind.is_dir() {
-                folders.push(path);
+                let real = root.as_deref().filter(|_| direct && !cap.clear.is_empty());
+                let real = real.zip(path.strip_prefix(dir).ok());
+                if !real.is_some_and(|(root, below)| clear(cap, &root.join(below))) {
+                    folders.push((path, direct));
+                }
             } else if kind.is_symlink() {
                 if !crate::localfs::take_lookup() {
                     return Inside::Unfinished;
+                }
+                // What a link inside `dir` leads to there is walked itself.
+                if through && direct && stays_inside(&path, dir) {
+                    continue;
                 }
                 if let Some(found) = judge(&path) {
                     return Inside::Reaches(path, found);
@@ -139,12 +170,45 @@ fn walk_links<T>(
                 let real = real.filter(|real| crate::localfs::is_dir(real));
                 if let Some(real) = real.filter(|r| !walked.iter().any(|w| r.starts_with(w))) {
                     walked.push(real);
-                    folders.push(path);
+                    folders.push((path, false));
                 }
             }
         }
     }
+    cap.clear.extend(root);
     Inside::Nothing
+}
+
+/// Whether the link `link`, in a folder reached from `root` through no link, leads to a place in `root`,
+/// by its text alone: `..` at its start and then names, as a package manager links a package of the same
+/// workspace. A part of it that is a link is an entry of `root` too.
+fn stays_inside(link: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    let (Some(folder), Ok(to)) = (link.parent(), std::fs::read_link(link)) else {
+        return false;
+    };
+    let mut place = match to.is_absolute() {
+        true => PathBuf::new(),
+        false => folder.to_path_buf(),
+    };
+    let mut named = false;
+    for part in to.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if named => return false,
+            Component::ParentDir => {
+                if !place.pop() {
+                    return false;
+                }
+            }
+            Component::Normal(name) => {
+                named = true;
+                place.push(name);
+            }
+            root => place.push(root.as_os_str()),
+        }
+    }
+    named && place.starts_with(root) && place != root
 }
 
 /// [`walk`] stopped at its cap, or at a folder too large to list, in `dir`: the links the git index
@@ -192,6 +256,67 @@ pub(crate) fn tracked_links<T>(
 mod tests {
     use super::*;
 
+    /// A follower's walk passes over a link that stays in the tree by its text, and judges one that
+    /// leads out of it, one that steps back after a name, and one reached through a link.
+    #[test]
+    fn a_link_that_stays_in_the_tree_is_not_judged() {
+        let dir = std::env::temp_dir().join(format!("sas-innerstay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["t/a/b", "t/c", "out/inner"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let t = dir.join("t");
+        for (to, link) in [
+            (PathBuf::from("../c"), "a/in"),
+            (t.join("c"), "a/abs"),
+            (PathBuf::from("../../out"), "a/up"),
+            (PathBuf::from("b/../../../out"), "a/back"),
+            (PathBuf::from(".."), "a/all"),
+        ] {
+            std::os::unix::fs::symlink(to, t.join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink("../inner", dir.join("out/inner/again")).unwrap();
+        let _listings = crate::localfs::Listings::enter();
+        let mut seen = Vec::new();
+        let all = walk_through(&t, &mut Cap::default(), |link| {
+            seen.push(link.strip_prefix(&t).unwrap().to_path_buf());
+            None::<()>
+        });
+        assert_eq!(all, Inside::Nothing);
+        let judged = |link: &str| seen.contains(&PathBuf::from(link));
+        assert!(!judged("a/in") && !judged("a/abs"), "{seen:?}");
+        assert!(
+            judged("a/up") && judged("a/back") && judged("a/all"),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().any(|link| link.ends_with("inner/again")),
+            "{seen:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder a line's walk found clear is not walked again, by itself or in the one above it.
+    #[test]
+    fn a_folder_found_clear_is_walked_once_a_line() {
+        let dir = std::env::temp_dir().join(format!("sas-innerclear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("t/a/b")).unwrap();
+        std::fs::create_dir_all(dir.join("t/c")).unwrap();
+        let _listings = crate::localfs::Listings::enter();
+        let mut cap = Cap::default();
+        let mut walk = |at: &str| {
+            let found = walk_through(&dir.join(at), &mut cap, |_| None::<()>);
+            assert_eq!(found, Inside::Nothing);
+            cap.folders
+        };
+        assert_eq!(walk("t/a"), 2);
+        assert_eq!(walk("t/a/."), 2);
+        assert_eq!(walk("t/a/b"), 2);
+        assert_eq!(walk("t"), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Each link inside a folder is handed to the judge once, a link to a folder is not gone into,
     /// and a path that is no folder costs nothing; past the cap the walk is unfinished.
     #[test]
@@ -227,7 +352,7 @@ mod tests {
         assert_eq!(cap.folders, 0);
         let mut cap = Cap {
             folders: MAX_FOLDERS,
-            began: None,
+            ..Cap::default()
         };
         assert_eq!(
             walk(&dir.join("t"), &mut cap, |_| Some(())),

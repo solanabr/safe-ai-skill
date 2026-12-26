@@ -221,10 +221,9 @@ pub fn allowance(budget: std::time::Duration) -> std::time::Duration {
     budget
 }
 
-/// Test-only: the CPU time this thread has used. Waiting for a core does not add to it, as it
-/// adds to the time that passes, so a unit test bounds work with it on a busy machine. Outside
-/// unix, the time that has passed since a fixed instant.
-#[cfg(test)]
+/// The CPU time this thread has used. Waiting for a core does not add to it, as it adds to the time that
+/// passes, so work bounded with it is the same on a busy machine. Outside unix, the time that has
+/// passed since a fixed instant.
 pub(crate) fn thread_time() -> std::time::Duration {
     #[cfg(unix)]
     {

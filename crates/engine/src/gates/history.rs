@@ -339,12 +339,18 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, _tier: Tier) -> 
     let homes = targets::session_homes();
     let names = homes.iter().map(|h| h.to_string_lossy().into_owned());
     let parsed = shell::parse(command);
+    let made = secretpath::Made::of(&parsed, cwd);
+    let unpacked = match made.any() {
+        true => crate::gates::secrets::copied_links(&parsed, cwd).links,
+        false => Vec::new(),
+    };
     let judge = Judge {
         cwd,
         names: names.collect(),
         homes,
         places: std::cell::OnceCell::new(),
-        made: std::cell::RefCell::new(secretpath::Made::of(&parsed, cwd)),
+        made: std::cell::RefCell::new(made),
+        unpacked,
         line: LineNames::of(&parsed),
         tail: std::cell::RefCell::new(None),
     };
@@ -454,6 +460,9 @@ struct Judge<'a> {
     places: std::cell::OnceCell<Vec<(PathBuf, String)>>,
     /// The parts the line makes ([`secretpath::Made`]): a path through one is taken at its worst.
     made: std::cell::RefCell<secretpath::Made>,
+    /// The links that the archives the line unpacks hold, each as where it lands and where it leads
+    /// ([`crate::gates::secrets::copied_links`]).
+    unpacked: Vec<(PathBuf, PathBuf)>,
     /// What the line sets, for the parts of a word that name nothing by themselves.
     line: LineNames,
     /// Where the command runs in a folder only such a part leads to: what is spelled of it after
@@ -598,7 +607,12 @@ impl Judge<'_> {
                 .filter_map(|(text, dir)| made.led(text, dir))
                 .flatten()
                 .collect();
+            let unpacked: Vec<Text> = dirs
+                .iter()
+                .flat_map(|dir| texts.iter().flat_map(|text| self.unpacked(text, *dir)))
+                .collect();
             texts.extend(led);
+            texts.extend(unpacked);
             dirs.iter().any(|dir| {
                 let dir = *dir;
                 texts.iter().any(|text| {
@@ -841,7 +855,9 @@ impl Judge<'_> {
         };
         // From each directory the command may be in: as the shell spells it, and where the system
         // has it after a `cd` through a link.
-        if led.iter().flatten().flatten().any(|led| {
+        let unpacked = dirs.iter().flat_map(|dir| self.unpacked(text, *dir));
+        let unpacked: Vec<Text> = unpacked.collect();
+        if led.iter().flatten().flatten().chain(&unpacked).any(|led| {
             let paths = led.paths(None);
             paths.iter().any(history) || through_links(led, None, &paths).iter().any(history)
         }) {
@@ -892,6 +908,33 @@ impl Judge<'_> {
         let parts: Vec<&str> = text.text.split('/').filter(|p| !p.is_empty()).collect();
         let mut rests = (0..parts.len()).map(|at| PathBuf::from(parts[at..].join("/")));
         rests.any(|rest| self.may_be_history(&rest, text.pattern))
+    }
+
+    /// The places `text`, for a command in `dir`, names through the links of an archive the line
+    /// unpacks ([`Judge::unpacked`]), one link after another.
+    fn unpacked(&self, text: &Text, dir: Option<&Path>) -> Vec<Text> {
+        const MOST: usize = 4;
+        let mut found: Vec<PathBuf> = Vec::new();
+        let mut from: Vec<PathBuf> = match self.unpacked.is_empty() {
+            true => return Vec::new(),
+            false => targets::absolute(&text.text, dir).into_iter().collect(),
+        };
+        for _ in 0..MOST {
+            let through = |path: &PathBuf| {
+                let links = self.unpacked.iter();
+                let led = links.filter_map(|(at, to)| Some(to.join(path.strip_prefix(at).ok()?)));
+                led.collect::<Vec<_>>()
+            };
+            from = from.iter().flat_map(through).collect();
+            from.retain(|path| !found.contains(path));
+            found.extend(from.iter().cloned());
+        }
+        let named = |path: PathBuf| Text {
+            text: path.to_string_lossy().into_owned(),
+            pattern: text.pattern,
+            ..Text::default()
+        };
+        found.into_iter().map(named).collect()
     }
 
     /// Whether `text`, for a command in `dir`, goes through a part the line makes
@@ -1624,6 +1667,7 @@ mod tests {
             homes,
             places: std::cell::OnceCell::new(),
             made: std::cell::RefCell::default(),
+            unpacked: Vec::new(),
             line: LineNames::default(),
             tail: std::cell::RefCell::default(),
         };
@@ -1703,6 +1747,7 @@ mod tests {
                 homes: homes.clone(),
                 places: std::cell::OnceCell::new(),
                 made: std::cell::RefCell::new(secretpath::Made::of(&parsed, &proj)),
+                unpacked: Vec::new(),
                 line: LineNames::of(&parsed),
                 tail: std::cell::RefCell::default(),
             };

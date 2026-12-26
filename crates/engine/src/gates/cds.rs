@@ -302,7 +302,7 @@ fn piped_into(parsed: &Parsed, first: usize) -> Option<Fed> {
 }
 
 /// What `text` spells after its last part that holds an [`UNSET`] one, `..` folded as text.
-fn after_unset(text: &str) -> PathBuf {
+pub(crate) fn after_unset(text: &str) -> PathBuf {
     let after = match text.rfind(UNSET) {
         Some(at) => text[at..].split_once('/').map_or("", |(_, rest)| rest),
         None => text,
@@ -312,7 +312,7 @@ fn after_unset(text: &str) -> PathBuf {
 
 /// `path` with its `..` folded as text; one above where it starts leads to a folder that is named by
 /// nothing either.
-fn folded(path: &Path) -> PathBuf {
+pub(crate) fn folded(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {

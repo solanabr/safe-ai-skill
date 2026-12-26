@@ -244,9 +244,12 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         .cloned()
         .chain([cwd.to_path_buf(), PathBuf::from("/")])
         .collect();
+    let read = sshdir::archive_links(&parsed, cwd);
     let line = Here {
         dir: cwd.to_path_buf(),
         left: None,
+        seen: None,
+        read: &read,
         links,
         links_may,
         own: &own,
@@ -297,6 +300,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         let mut label = what;
         for here in &mut dirs {
             here.left = scope.oldpwd().map(Path::to_path_buf);
+            here.seen = Some(scope.clone());
             if ran {
                 here.steps_may = steps_may_after;
             }
@@ -869,23 +873,26 @@ fn store_at(raw: &str, here: &Here, word: bool) -> Option<PathBuf> {
     let homes = targets::session_homes();
     let home = homes.first().map(PathBuf::as_path);
     let scope = targets::Scope::new(&env, home, here.root, &here.dir, false);
-    let texts = scope.texts(&Word::spelled(raw)).into_iter();
+    let texts = scope.texts(&Word::spelled(raw));
+    // The credential guard has not seen a value that a sourced file gives.
+    let given = given(&Word::spelled(raw), here, &texts);
     let from_here = !raw.starts_with(['/', '~', '$', '`']) || spells_this_folder(raw);
     let spelled_out = |text: &targets::Text| {
         word && !from_here && credpaths::is_credential(&lexical(Path::new(&text.text)))
     };
+    let texts = texts.into_iter();
     let mut places = texts
         .filter(|text| text.empty.is_empty() && !text.pattern && !spelled_out(text))
+        .chain(given)
         .flat_map(|text| {
             let path = here.dir.join(&text.text);
             let landed = crate::localfs::landing_of(&path).into_place();
             let real = crate::localfs::canonicalize(&path).ok();
-            // Through a link the line makes and spells out.
-            let led = led(&lexical(&path), here.own).unwrap_or_default();
+            let made = made_leads(&path, here);
             [Some(lexical(&path)), landed, real]
                 .into_iter()
                 .flatten()
-                .chain(led)
+                .chain(made)
         });
     places.find(|place| credpaths::is_credential(place))
 }
@@ -1020,9 +1027,13 @@ fn cd_dirs<'a>(
             };
             let through_a_link = text.made_part(Some(dir), links).is_some() || (may && unknown);
             // A link the line makes and says where to is followed there.
-            let led =
-                led(&path, links).filter(|_| through_a_link && !over_cap && from == Placed::Here);
+            let led = links
+                .led(&path)
+                .filter(|_| through_a_link && !over_cap && from == Placed::Here);
             for place in led.iter().flatten() {
+                enter(&mut out, here, place, Placed::Here, None);
+            }
+            for place in here.read.led(&lexical(&path)).iter().flatten() {
                 enter(&mut out, here, place, Placed::Here, None);
             }
             let placed = match (through_a_link && led.is_none()) || over_cap {
@@ -1125,28 +1136,6 @@ fn expanded(text: &str, pattern: bool, dir: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Where `path` leads through the first link in it that the line makes, when the line says where
-/// each such link leads ([`LineLinks::leads_of`]): `current/..` after `ln -sfn app current`.
-fn led(path: &Path, links: &LineLinks) -> Option<Vec<PathBuf>> {
-    let mut at = PathBuf::new();
-    let mut parts = path.components();
-    while let Some(part) = parts.next() {
-        match part {
-            Component::ParentDir => {
-                at.pop();
-            }
-            Component::CurDir => {}
-            other => at.push(other),
-        }
-        if links.made.contains(&at) {
-            let rest = parts.as_path();
-            let leads = links.leads_of(&at)?;
-            return Some(leads.iter().map(|to| lexical(&to.join(rest))).collect());
-        }
-    }
-    None
-}
-
 /// Take `dir` into `out`, the folders a command may run in, as entered from `here`.
 fn enter<'a>(
     out: &mut Vec<Here<'a>>,
@@ -1210,6 +1199,10 @@ struct Here<'a> {
     dir: PathBuf,
     /// The folder it was in before the last `cd` (`$OLDPWD`), where the hook knows it.
     left: Option<PathBuf>,
+    /// What the command sees, the values the line gives its variables among it.
+    seen: Option<targets::Scope<'a>>,
+    /// The links that the archives the line unpacks hold ([`sshdir::archive_links`]).
+    read: &'a LineLinks,
     /// The links the line makes or re-points ([`targets::line_links`]).
     links: &'a LineLinks,
     /// A command of the line may make a link ([`targets::may_make_links`]).
@@ -1240,6 +1233,8 @@ impl<'a> Here<'a> {
         Here {
             dir: dir.to_path_buf(),
             left: self.left.clone(),
+            seen: self.seen.clone(),
+            read: self.read,
             links: self.links,
             links_may: self.links_may,
             own: self.own,
@@ -1318,6 +1313,7 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
     if sshdir::says_nothing(&word, &scope, here.names) {
         texts.retain(|text| text.empty.is_empty());
     }
+    texts.extend(given(&word, here, &texts));
     for text in texts {
         let path = match Path::new(&text.text).has_root() {
             true => PathBuf::from(&text.text),
@@ -1351,9 +1347,9 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
             }
             Landing::Unknown { .. } | Landing::Plain => {}
         }
-        // Through a link the line makes and spells out (`ln -s ~ out/m && docker run -v ./out/m:/w`),
-        // or to that link itself: the place it leads to.
-        for place in led(&lexical(&path), here.own).iter().flatten() {
+        // Through a link the line makes and spells out (`ln -s ~ out/m && docker run -v ./out/m:/w`), or
+        // that an archive it unpacks holds, or to that link itself: the place it leads to.
+        for place in made_leads(&path, here).iter() {
             risk = stricter(risk, place_risk(raw, &place.to_string_lossy()));
             if let Ok(real) = crate::localfs::canonicalize(place) {
                 risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
@@ -1436,6 +1432,25 @@ fn in_folder(raw: &str, rooted: bool, scope: &targets::Scope, dir: &Path) -> Vec
         rests.next().map(|rest| rest.to_string_lossy().into_owned())
     };
     texts.iter().filter_map(rest).collect()
+}
+
+/// What the values the line, or a file it sources, gives its variables make of `word`, beside `known`.
+fn given(word: &Word, here: &Here, known: &[targets::Text]) -> Vec<targets::Text> {
+    let seen = here.seen.as_ref().filter(|_| word.text.contains('$'));
+    let texts = seen.map(|scope| scope_in(scope, &here.dir).texts(word));
+    let mut texts = texts.unwrap_or_default();
+    texts.retain(|text| text.empty.is_empty() && !text.pattern && !known.contains(text));
+    texts
+}
+
+/// Where `path` leads through a link that the line makes and spells out, or that an archive it
+/// unpacks holds; itself such a link included.
+fn made_leads(path: &Path, here: &Here) -> Vec<PathBuf> {
+    let path = lexical(path);
+    let led = [here.own, here.read]
+        .into_iter()
+        .filter_map(|l| l.led(&path));
+    led.flatten().collect()
 }
 
 /// What follows the first part of `text`, for a command running in `dir`, that the line makes or

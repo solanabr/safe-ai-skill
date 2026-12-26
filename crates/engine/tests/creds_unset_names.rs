@@ -42,6 +42,13 @@ fn everyday() -> Vec<Call> {
         r#"X=$(cd "$(cat README.md)" && ls); cat config.json"#,
         r#"(cd "$DIR" && npm test); find . -name '*.log' -delete"#,
         r#"cd "$WORK/$NAME" && cat ./src/*.json"#,
+        // Folders and a file that a project has of its own beside those of a home.
+        r#"cd "$WORK/$NAME" && cp -r Library ../lib"#,
+        r#"cd "$WORK" && cp -r Library ../lib"#,
+        r#"cd "$WORK/$NAME" && tar czf ../x.tgz .config"#,
+        r#"cd "$WORK/$NAME" && cat .npmrc"#,
+        r#"cat "$WORK/$NAME/.npmrc""#,
+        r#"cd "$WORK" && cat credentials"#,
     ]
     .map(Call::bash)
     .to_vec()
@@ -71,6 +78,14 @@ fn spelled(w: &World) -> Vec<(Call, Call)> {
         ("(cd \"$(cat d.txt)\" && cat .aws/credentials); ls", &aws),
         ("cd \"$WORK/$NAME\" && cat .aws/credentials", &aws),
         ("cd \"$WORK/$NAME\" && cd app && cat .ssh/id_ed25519", &id),
+        ("cd \"$D/..\" && cat .aws/credentials", &aws),
+        ("cat \"${D:-x}\"/../.aws/credentials", &aws),
+        ("tar czf x.tgz \"$D\"/../.aws", &aws),
+        ("cd \"$(cat d.txt)\" && cat credentials", &aws),
+        ("cd \"$(cat d.txt)\" && cat id_ed25519", &id),
+        ("cat H/$(cat d.txt)", &id),
+        (": ${D:=.aws}; cat H/$D/credentials", &aws),
+        ("cat d.txt | xargs -I{} cat H/{}/credentials", &aws),
         ("cat \"H/$(cat d.txt)\"", &id),
         ("cd \"$(cat d.txt)\" && cat .ssh/id_ed25519", &id),
         ("cd \"$(cat d.txt)\" && cat .aws/credentials", &aws),

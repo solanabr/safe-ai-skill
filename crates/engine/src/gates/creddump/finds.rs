@@ -16,14 +16,26 @@ use std::path::{Path, PathBuf};
 
 use super::{resolve_all, Matched, METADATA};
 use crate::context::shell::{self, SimpleCommand, Step, Word};
+use crate::gates::cds::{folded, folder_after, ByCd, Folder};
 use crate::gates::finddelete::{self, Finder, Handed, Pick, Reading, Target};
+use crate::gates::unknowns::LineNames;
 use crate::gates::{credpaths, secretpath, targets};
 
-/// Most entries looked at in one store or transcripts tree.
-const MAX_LISTED: usize = 16_384;
+/// Most entries looked at in one store or transcripts tree, those nearest its folder first; and in a
+/// browser's profile, which holds its keys near its folder and a cache of many thousands below.
+const MAX_LISTED: usize = 65_536;
+const MAX_PROFILE: usize = 16_384;
 
 /// Where browsers keep their profiles, wallet extensions' storage among them, below a home.
 const PROFILES: &[&str] = &["Library/Application Support", ".config", "AppData/Local"];
+
+/// Browsers that keep theirs in `.config` or a folder of their own, by a part of its name.
+const BROWSERS: &[&str] = &[
+    "chrom", "mozilla", "firefox", "edge", "brave", "opera", "vivaldi",
+];
+
+/// A folder that nothing in sight names, as a shell word.
+const NOWHERE: &str = "\"$UNSET_FOLDER\"";
 
 /// How an extension's storage (`**/Local Extension Settings/`) names its tables.
 const TABLE: &str = "000003.ldb";
@@ -121,20 +133,44 @@ impl Places {
     /// `ask` with how these places are read: a program that shows only names and modes ([`only_shows`])
     /// reads nothing, and a start that a variable nothing in sight sets names is nowhere. A walk of the
     /// links a finder follows that runs out asks for the line, as an archive's does.
-    fn ask<T>(&self, ask: impl FnOnce(&[Target], &Reading) -> T) -> T {
-        let counts = |at: usize, path: &Path| self.counts(at, path);
+    fn ask(
+        &self,
+        ask: impl Fn(&[Target], &Reading) -> Option<finddelete::Reach>,
+    ) -> Option<finddelete::Reach> {
         let unfinished = std::cell::Cell::new(false);
-        let reading = Reading {
-            counts: &counts,
-            most: MAX_LISTED,
-            shows: &only_shows,
-            unset_anywhere: false,
-            holds: &|_| false,
-            twin: None,
-            above: None,
-            unfinished: Some(&unfinished),
+        let profile = |target: &Target| {
+            let mut places = credpaths::home_dirs().into_iter().flat_map(|home| {
+                let places = PROFILES.iter().filter(|place| **place != ".config");
+                places
+                    .map(move |place| home.join(place))
+                    .collect::<Vec<_>>()
+            });
+            let browser = target.root.components().any(|part| {
+                let part = part.as_os_str().to_string_lossy().to_lowercase();
+                BROWSERS.iter().any(|name| part.contains(name))
+            });
+            browser || places.any(|place| target.root.starts_with(place))
         };
-        let answer = ask(&self.targets, &reading);
+        let (profiles, stores): (Vec<usize>, Vec<usize>) =
+            (0..self.targets.len()).partition(|at| profile(&self.targets[*at]));
+        let asked = |among: &[usize], most: usize| {
+            let targets: Vec<Target> = among.iter().map(|at| self.targets[*at].clone()).collect();
+            let counts = |at: usize, path: &Path| self.counts(among[at], path);
+            let reading = Reading {
+                counts: &counts,
+                most,
+                shows: &only_shows,
+                unset_anywhere: false,
+                holds: &|_| false,
+                twin: None,
+                above: None,
+                unfinished: Some(&unfinished),
+            };
+            let mut reach = ask(&targets, &reading)?;
+            reach.target = *among.get(reach.target)?;
+            Some(reach)
+        };
+        let answer = asked(&stores, MAX_LISTED).or_else(|| asked(&profiles, MAX_PROFILE));
         if unfinished.get() {
             super::follower_unfinished("find -L");
         }
@@ -379,9 +415,19 @@ fn each_handed(
     let home = homes.first().map(PathBuf::as_path);
     let start = targets::Scope::new(&env, home, None, cwd, false);
     let mut printed: Vec<String> = Vec::new();
+    let names = LineNames::of(parsed);
+    let mut cds: ByCd<Folder> = ByCd::default();
     targets::walk(parsed, start, &mut |cmd, _, scope| {
+        let folder = cds.at(scope);
+        match cmd.program().as_str() {
+            "cd" | "chdir" | "pushd" => {
+                cds.then(folder_after(cmd, scope, &names, &folder, &|_| false));
+            }
+            "popd" => cds.then(Folder::default()),
+            _ => {}
+        }
         for handed in finddelete::handed(cmd, scope) {
-            let files = files_of(cmd, scope, cwd, &handed);
+            let files = files_of(cmd, scope, cwd, &folder, &handed);
             match &handed.run {
                 Some(run) => runs(run, &files),
                 None => printed.extend(files),
@@ -395,12 +441,14 @@ fn each_handed(
 
 /// The files the finder `cmd` that sees `scope` picks by its name and path tests (`handed`), each as
 /// a shell word: its start with the test's pattern after it, or with no such test any name in it. A
-/// start the hook cannot place stays as written. A test that spells a name guarded wherever it is
+/// start the hook cannot place stays as written, and one in a `folder` that names nothing by itself is
+/// below [`NOWHERE`]. A test that spells a name guarded wherever it is
 /// ([`credpaths::spelled_anywhere`]) adds that one, with the folders it is known by.
 fn files_of(
     cmd: &SimpleCommand,
     scope: &targets::Scope,
     cwd: &Path,
+    folder: &Folder,
     handed: &Handed,
 ) -> Vec<String> {
     let Some(finder) = Finder::read(cmd) else {
@@ -415,13 +463,29 @@ fn files_of(
         // Each as a shell word, as the finder prints it, and where it is.
         let mut starts: Vec<(String, String, Option<PathBuf>)> = Vec::new();
         for text in texts.iter().filter(|text| text.empty.is_empty()) {
-            let at = targets::absolute(&text.text, scope.dir.as_deref());
-            let shown = match &at {
-                Some(at) if at == cwd => ".".to_string(),
-                Some(at) => glob_word(&at.to_string_lossy()),
-                None => glob_word(&text.text),
+            let relative = !Path::new(&text.text).has_root();
+            if let (Folder::Unset(tail), true) = (folder, relative) {
+                let below = folded(&tail.join(&text.text));
+                let shown = match below.as_os_str().is_empty() {
+                    true => NOWHERE.to_string(),
+                    false => format!("{NOWHERE}/{}", glob_word(&below.to_string_lossy())),
+                };
+                starts.push((shown, text.text.clone(), Some(cwd.to_path_buf())));
+                continue;
+            }
+            let dirs: Vec<Option<&Path>> = match folder {
+                Folder::Among(dirs) if relative => dirs.iter().map(|d| Some(d.as_path())).collect(),
+                _ => vec![scope.dir.as_deref()],
             };
-            starts.push((shown, text.text.clone(), at));
+            for dir in dirs {
+                let at = targets::absolute(&text.text, dir);
+                let shown = match &at {
+                    Some(at) if at == cwd => ".".to_string(),
+                    Some(at) => glob_word(&at.to_string_lossy()),
+                    None => glob_word(&text.text),
+                };
+                starts.push((shown, text.text.clone(), at));
+            }
         }
         if starts.is_empty() {
             starts.push((quoted(&word.text, true), word.text.clone(), None));
@@ -445,6 +509,7 @@ fn files_of(
                         (rest.to_string(), path.split('/').collect())
                     }
                 };
+                let rest = one_letter_sets(&rest);
                 let rest = if rest.is_empty() { "_" } else { &rest };
                 match rest.starts_with('/') || matches!(pick, Pick::Path(p) if p.starts_with('/')) {
                     true => {
@@ -468,6 +533,26 @@ fn files_of(
     }
     out.sort();
     out.dedup();
+    out
+}
+
+/// `pattern` with each bracket of one letter as that letter: `*.p[e]m` is `*.pem`.
+fn one_letter_sets(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(c) = chars.get(at) {
+        match (c, chars.get(at + 1), chars.get(at + 2)) {
+            ('[', Some(letter), Some(']')) if letter.is_alphanumeric() => {
+                out.push(*letter);
+                at += 3;
+            }
+            _ => {
+                out.push(*c);
+                at += 1;
+            }
+        }
+    }
     out
 }
 

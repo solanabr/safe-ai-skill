@@ -188,13 +188,10 @@ fn an_expression_that_keeps_the_wallet_in_every_deleting_branch_stays_silent() {
 #[test]
 fn find_l_over_a_large_tree_decides_within_the_run_lookups() {
     let w = world("expr-large");
-    for folder in 0..400 {
-        let dir = w.proj.join(format!("big/d{folder}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        for file in 0..100 {
-            std::fs::write(dir.join(format!("f{file}.pyc")), "").unwrap();
-        }
-    }
+    let big = common::kept("pyc-40000", 40_000, |n| {
+        (format!("d{}/f{}.pyc", n / 100, n % 100), String::new())
+    });
+    let big = big.path().display();
     // The hook's first run after a build is slow on its own: not what the reader costs.
     w.decide(DECIDING[0], &Call::bash("true"));
     let timed = |line: &str| {
@@ -204,11 +201,11 @@ fn find_l_over_a_large_tree_decides_within_the_run_lookups() {
         println!("{got:<5} {:>6} ms  {line}", took.as_millis());
         (got, why, took)
     };
-    let (got, why, _) = timed("find -L . -name '*.pyc' -delete");
+    let (got, why, _) = timed(&format!("find -L {big} -name '*.pyc' -delete"));
     assert!(got.is_empty(), "{why}");
-    let (got, why, _) = timed("find . -name tier.json -delete");
+    let (got, why, _) = timed(&format!("find {big} -name tier.json -delete"));
     assert!(got.is_empty(), "{why}");
-    let (got, why, took) = timed("find -L . -name tier.json -delete");
+    let (got, why, took) = timed(&format!("find -L {big} -name tier.json -delete"));
     assert_eq!(got, "deny", "{why}");
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
 }

@@ -2171,6 +2171,8 @@ impl<'a> Scope<'a> {
                     self.left = std::mem::replace(&mut self.dir, back);
                     self.left_physical = std::mem::replace(&mut self.physical, physical);
                     self.unseen_cd = false;
+                    // Back in a folder the hook knows, whatever the one it left was.
+                    self.unknown_cd &= self.dir.is_none();
                     self.moves_on();
                 }
             }
@@ -2324,6 +2326,40 @@ impl LineLinks {
         self.made.extend_from_slice(&other.made);
         self.within.extend_from_slice(&other.within);
         self.leads.extend_from_slice(&other.leads);
+    }
+
+    /// The links that an archive on disk holds, read by [`crate::gates::secrets::copied_links`], each as
+    /// (where it lands, where it leads).
+    pub(crate) fn of_archives(links: Vec<(PathBuf, PathBuf)>) -> LineLinks {
+        let mut read = LineLinks::default();
+        for (at, to) in links {
+            read.makes = true;
+            read.made.push(at);
+            read.leads.push(vec![to]);
+        }
+        read
+    }
+
+    /// Where `path` leads through the first of these links in it, itself one included, when each says
+    /// where it leads ([`LineLinks::leads_of`]): `current/..` after `ln -sfn app current`.
+    pub(crate) fn led(&self, path: &Path) -> Option<Vec<PathBuf>> {
+        let mut at = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::ParentDir => {
+                    at.pop();
+                }
+                Component::CurDir => {}
+                other => at.push(other),
+            }
+            if self.made.contains(&at) {
+                let rest = parts.as_path();
+                let leads = self.leads_of(&at)?;
+                return Some(leads.iter().map(|to| lexical(&to.join(rest))).collect());
+            }
+        }
+        None
     }
 
     /// Where the link at `part` leads, when each command that makes one there spells it out; `None`
@@ -2548,14 +2584,9 @@ impl LinksByThen {
     /// say which command unpacks them. Those the line itself makes, moves or copies count from their
     /// own commands already.
     pub(crate) fn add_read(&mut self, links: Vec<(PathBuf, PathBuf)>) {
-        let mut read = LineLinks::default();
-        for (at, to) in links {
-            if !self.line.made.contains(&at) {
-                read.makes = true;
-                read.made.push(at);
-                read.leads.push(vec![to]);
-            }
-        }
+        let new = links.into_iter();
+        let new = new.filter(|(at, _)| !self.line.made.contains(at));
+        let read = LineLinks::of_archives(new.collect());
         self.line.join(&read);
         self.inner.join(&read);
         self.by_then.join(&read);
@@ -3336,7 +3367,23 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
             let links: Vec<&&Word> = sources
                 .iter()
                 .filter(taken_itself)
-                .filter(|w| paths(w).iter().any(is_link))
+                .filter(|w| {
+                    // The matches of a pattern come from a listing, which may tell that none is one.
+                    let wild = scope.texts(w).iter().all(|text| text.pattern);
+                    let mut folder = PathBuf::new();
+                    let mut plain = false;
+                    paths(w).iter().any(|path| {
+                        let parent = path.parent().unwrap_or(path);
+                        if wild && parent != folder {
+                            folder = parent.to_path_buf();
+                            plain = crate::localfs::listed_without_links(parent);
+                        }
+                        match wild && plain {
+                            true => made.contains(path),
+                            false => is_link(path),
+                        }
+                    })
+                })
                 .collect();
             match (links.is_empty(), dest.is_empty()) {
                 (true, _) => None,
@@ -7272,6 +7319,8 @@ mod tests {
             "cd \"$(get-dir)\" && show",
             "cd \"$(mktemp -d)\" && show",
             "cd \"$(get-dir)\" && cd /x && show",
+            "pushd \"$(get-dir)\" && popd && show",
+            "cd \"$(get-dir)\" && pushd \"$(get-dir)\" && popd && show",
         ] {
             targets_walk(line, scope(&env, false), &mut |cmd, scope| {
                 if cmd.program() == "show" {
@@ -7279,7 +7328,7 @@ mod tests {
                 }
             });
         }
-        assert_eq!(inside, [true, false, false]);
+        assert_eq!(inside, [true, false, false, false, true]);
         std::fs::remove_dir_all(&base).unwrap();
     }
 

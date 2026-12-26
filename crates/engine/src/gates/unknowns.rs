@@ -12,6 +12,10 @@ use crate::gates::{secretpath, targets};
 /// Stands in a word for a part that names nothing by itself. No file name has this character.
 pub(crate) const UNSET: char = '\u{E000}';
 
+/// The store file of a home that a project keeps one of its own of: below a folder that names nothing
+/// it is the project's.
+pub(crate) const PROJECT_STORE: &str = ".npmrc";
+
 /// Most spellings one word is read as, for the values of its known expansions.
 const MAX_SPELLINGS: usize = 16;
 
@@ -313,6 +317,15 @@ impl LineNames {
         out.iter_mut().for_each(|done| done.push_str(rest));
         found.then_some(out)
     }
+}
+
+/// The variables the line `command`, read as `parsed` and starting as `start` has it, sets, with those
+/// that a file it sources gives a value that may name a guarded place ([`sshdir::with_sourced`]). What
+/// else such a file sets names nothing by itself.
+pub(crate) fn names_of(command: &str, parsed: &Parsed, start: &targets::Scope) -> LineNames {
+    let loud = |value: &str| !LineNames::NEW.quiet(value) || value.contains("HOME");
+    let sourced = crate::gates::sshdir::with_sourced(command, parsed.clone(), start, &loud);
+    LineNames::of(&sourced)
 }
 
 /// Whether `path` ends in the name of an ssh key as `ssh-keygen` gives it (`id_ed25519`).

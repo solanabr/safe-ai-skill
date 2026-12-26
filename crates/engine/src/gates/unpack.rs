@@ -31,7 +31,7 @@ const MAX_ARCHIVE_BYTES: usize = 32 << 20;
 /// The most bytes read of all the archives a line unpacks, and the longest their reading runs; a
 /// `test-hooks` build may replace the time ([`crate::gate::allowance`]).
 const MAX_LINE_BYTES: usize = 2 * MAX_ARCHIVE_BYTES;
-const MAX_LINE_TIME: Duration = Duration::from_millis(1_000);
+const MAX_LINE_TIME: Duration = Duration::from_millis(300);
 
 /// What the archives of one line have cost to read so far. Past it one is read in no part.
 #[derive(Debug, Default)]
@@ -53,12 +53,14 @@ impl Budget {
 
 /// An archive as it was read: its length, when it was changed, and what it held for which unpacker. A
 /// line is taken apart more than once in a run, and opens each archive once.
-type Known = (
-    std::path::PathBuf,
-    Unpacker,
-    (u64, Option<SystemTime>),
-    Entries,
-);
+struct Known {
+    archive: std::path::PathBuf,
+    by: Unpacker,
+    stamp: (u64, Option<SystemTime>),
+    /// The bytes it took, which each line that asks for it again counts too.
+    read: usize,
+    entries: Entries,
+}
 
 /// The most archives whose entries are kept.
 const MAX_KNOWN: usize = 64;
@@ -135,14 +137,14 @@ pub(crate) fn link_entries(archive: &Path, by: Unpacker, budget: &mut Budget) ->
     let stamp = (meta.len(), meta.modified().ok());
     let known = KNOWN.with(|known| {
         let known = known.borrow();
-        let mut same = known
-            .iter()
-            .filter(|(path, unpacker, _, _)| path == archive && *unpacker == by);
-        same.find(|(_, _, at, _)| *at == stamp)
-            .map(|(_, _, _, entries)| entries.clone())
+        let same =
+            |known: &&Known| known.archive == archive && known.by == by && known.stamp == stamp;
+        let known = known.iter().find(same);
+        known.map(|known| (known.read, known.entries.clone()))
     });
-    if let Some(known) = known {
-        return known;
+    if let Some((read, entries)) = known {
+        budget.bytes = budget.bytes.saturating_add(read);
+        return entries;
     }
     let most = budget.left().min(MAX_ARCHIVE_BYTES);
     if most == 0 {
@@ -156,7 +158,15 @@ pub(crate) fn link_entries(archive: &Path, by: Unpacker, budget: &mut Budget) ->
         KNOWN.with(|known| {
             let mut known = known.borrow_mut();
             known.truncate(MAX_KNOWN - 1);
-            known.insert(0, (archive.to_path_buf(), by, stamp, entries.clone()));
+            let (archive, entries) = (archive.to_path_buf(), entries.clone());
+            let now = Known {
+                archive,
+                by,
+                stamp,
+                read,
+                entries,
+            };
+            known.insert(0, now);
         });
     }
     entries
