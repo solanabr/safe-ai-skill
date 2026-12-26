@@ -34,7 +34,7 @@ use crate::gates::creddump::option_letters;
 use crate::gates::fetchexec;
 use crate::gates::secretpath;
 use crate::gates::secrets::READER_COMMANDS;
-use crate::gates::tamper::TEMP_ROOTS;
+use crate::gates::tamper::{self, TEMP_ROOTS};
 use crate::gates::trusted::{may_rebind, trusted_name};
 use crate::localfs::Landing;
 
@@ -488,6 +488,9 @@ pub(crate) struct Scope<'a> {
     /// [`walk`] sets it for the line; elsewhere it stays on. With [`Scope::in_order`], for each
     /// command from what runs before it and itself.
     links_may: bool,
+    /// A `cd` may step back by a `..` to another folder than the shell spells ([`cds_by_links`]).
+    /// [`walk`] sets it for the line; elsewhere it stays on.
+    cds_by_links: bool,
     /// At tier Off: what could make a link or a folder counts only from where it runs on
     /// ([`Scope::in_order`]). [`walk`] turns it off for a line that may run its commands out of the
     /// order it spells them ([`runs_in_order`]).
@@ -596,6 +599,7 @@ impl<'a> Scope<'a> {
             tested: HashSet::new(),
             open: part,
             links_may: true,
+            cds_by_links: true,
             in_order: false,
             folders_may: true,
             containers_later: false,
@@ -770,16 +774,32 @@ impl<'a> Scope<'a> {
     /// line could make a link there ([`may_make_links`]), or past what the kernel takes
     /// ([`crate::localfs::Landed::over_cap`]).
     pub(crate) fn landings(&self, word: &Word) -> Vec<Landing> {
+        self.landings_by(word, &|_| self.links_may)
+    }
+
+    /// [`Scope::landings`] of the folder a `cd` or `pushd` names. A shell steps back from the folder it
+    /// spells, whatever a link there leads to: where `cd ..` lands is not known only on a line that
+    /// goes by its links ([`cds_by_links`]), and where `cd new/..` does, as elsewhere.
+    pub(crate) fn cd_landings(&self, word: &Word) -> Vec<Landing> {
+        self.landings_by(word, &|text| {
+            self.links_may && (self.cds_by_links || !only_steps_back(&text.text))
+        })
+    }
+
+    /// [`Scope::landings`], where `links_may` says whether a part of a text that is not there may be a
+    /// link.
+    fn landings_by(&self, word: &Word, links_may: &dyn Fn(&Text) -> bool) -> Vec<Landing> {
         if !word.dynamic && !names_parent(&word.text) {
             return Vec::new();
         }
         let texts = self.texts(word);
         let dirs = self.dirs();
-        let rooted = dirs
-            .iter()
-            .flat_map(|dir| texts.iter().filter_map(|t| rooted(&t.text, *dir)));
+        let rooted = dirs.iter().flat_map(|dir| {
+            let places = texts.iter();
+            places.filter_map(|t| Some((rooted(&t.text, *dir)?, t)))
+        });
         let mut found = Vec::new();
-        for path in rooted {
+        for (path, text) in rooted {
             let landed = crate::localfs::landing_of(&path);
             let held = landed.landing.is_unknown() && there_in_a_temp(&path, &landed);
             if let Some(pointed) = landed.pointed {
@@ -788,7 +808,7 @@ impl<'a> Scope<'a> {
             match landed.landing {
                 Landing::Plain => {}
                 Landing::Unknown { .. } if held => {}
-                Landing::Unknown { .. } if !self.links_may && !landed.over_cap => {}
+                Landing::Unknown { .. } if !links_may(text) && !landed.over_cap => {}
                 landing => found.push(landing),
             }
         }
@@ -2254,7 +2274,10 @@ impl<'a> Scope<'a> {
         let real = match landed.landing {
             Landing::Moved(real) => real,
             Landing::Unknown { .. } if held => lexical(&path),
-            Landing::Unknown { .. } if self.links_may || landed.over_cap => {
+            Landing::Unknown { .. }
+                if (self.links_may && (self.cds_by_links || !only_steps_back(&text.text)))
+                    || landed.over_cap =>
+            {
                 return (logical, Physical::Unknown)
             }
             // A link to what is not there yet, from where it points.
@@ -2586,6 +2609,26 @@ fn names_a_link(text: &str) -> bool {
         || text
             .split(|c: char| !is_name(c))
             .any(|word| word == "ln" || word.starts_with("ln_s"))
+}
+
+/// Whether each `..` of `text`, the folder a `cd` names, comes before any name in it (`..`, `../../x`):
+/// it steps back from the folder the line is in, not from one it names (`new/..`).
+pub(crate) fn only_steps_back(text: &str) -> bool {
+    let mut parts = Path::new(text).components();
+    parts.any(|part| !matches!(part, Component::ParentDir | Component::CurDir));
+    parts.all(|part| part != Component::ParentDir)
+}
+
+/// Whether a `cd` of the line `parsed` may step back by a `..` from where a link leads, not from the
+/// folder the shell spells: with `-P`, after `set -P` or zsh's `chaselinks`, or where a script the
+/// parse does not see into may set it. So too on a line that names a way to make a link, for a shell
+/// that its user has set so. A build tool, an unpacker or a clone makes ordinary folders far more
+/// often: `cd build && cmake .. && make && cd ..` is back where it was.
+pub(crate) fn cds_by_links(parsed: &Parsed) -> bool {
+    let by_system = |cmd: &SimpleCommand| tamper::cd_is_physical(cmd) || tamper::sets_physical(cmd);
+    !parsed.opaque_shell_scripts.is_empty()
+        || names_a_link(&parsed.source)
+        || parsed.commands.iter().any(by_system)
 }
 
 /// Programs that run code typed on the line, beside the interpreters.
@@ -3748,6 +3791,7 @@ pub(crate) fn walk<'a>(
         false => may_make_links(parsed),
     };
     start.in_order = start.in_order && ordered;
+    start.cds_by_links = cds_by_links(parsed);
     if parsed.substitution {
         start.retooled = Rc::new(Retooled::of(parsed));
     }

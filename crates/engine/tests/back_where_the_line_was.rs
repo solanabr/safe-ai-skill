@@ -1,0 +1,71 @@
+//! For a `cd` back: a plain `cd ..` takes a shell to the folder it spells, the one the line left, also
+//! out of a link. So `cd build && cmake .. && make && cd ..` is back in the project, and a search or an
+//! archive of it there is an everyday line, whatever `build` is by then: a build tool, an unpacker or a
+//! clone makes ordinary folders. Where the system steps back instead (`cd -P`, `set -P`), or the line
+//! names a way to make a link, the place is taken at its worst as before. The verdicts print with
+//! `--nocapture`. Owner: targets.rs.
+
+#![cfg(unix)]
+
+mod common;
+mod linkworld;
+
+use linkworld::{Call, World};
+
+/// Lines that go into a folder that is not there yet and come back, `<>` being what runs there.
+const BACK: &[&str] = &[
+    "mkdir build && cd build && cmake .. && make && cd .. && <>",
+    "mkdir -p build && cd build && cmake .. && make; cd ..; <>",
+    "npm create vite@latest web && cd web && npm i && cd .. && <>",
+    "git clone https://example.org/x.git r && cd r/app && npm i && cd .. && <>",
+    "python3 gen.py && cd out && npm test && cd .. && <>",
+    "mkdir -p build && pushd build && make; popd; <>",
+    "if [[ -d app ]]; then cd app; npm test; cd ..; fi; <>",
+];
+
+const EVERYDAY: &[&str] = &[
+    "grep -rn TODO .",
+    "tar -czf \"$TMPDIR\"/app.tgz .",
+    "cp -r . \"$TMPDIR\"/app-copy",
+    "find . -name '*.json' | xargs cat",
+    "find . -name '*.o' -delete",
+    "rm -rf dist",
+    "docker run --rm -v \"$PWD\":/w alpine true",
+];
+
+/// Loops that go into each folder and come back.
+const LOOPS: &[&str] = &[
+    "mkdir -p app; for d in app; do cd $d; grep -rn TODO .; cd ..; done",
+    "mkdir -p app && for d in app; do cd \"$d\" && grep -rn TODO . && cd ..; done",
+    "mkdir app site && for d in app site; do cd $d; rm -rf *; cd ..; done",
+    "git clone https://example.org/x.git r && cd r && for d in app; do cd $d; grep -rn TODO .; cd ..; done",
+];
+
+#[test]
+fn a_line_that_comes_back_to_its_folder_works_there() {
+    let w = World::new("back-where-it-was");
+    let lines = BACK.iter().flat_map(|line| {
+        let filled = EVERYDAY.iter().map(|run| line.replace("<>", run));
+        filled.collect::<Vec<String>>()
+    });
+    let loops = LOOPS.iter().map(|line| line.to_string());
+    let quiet: Vec<Call> = lines.chain(loops).map(Call::bash).collect();
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
+}
+
+#[test]
+fn a_step_back_by_the_system_or_beside_a_made_link_is_taken_at_its_worst() {
+    let w = World::new("back-by-the-system");
+    let home = w.home.display().to_string();
+    let spelled = || Call::bash(format!("rm -rf {home}/.claude"));
+    let rows: Vec<(Call, Call)> = [
+        "tar -xzf r.tgz && cd -P r/.. && rm -rf .claude",
+        "set -P; tar -xzf r.tgz; cd r; cd ..; rm -rf .claude",
+        "ln -s \"$(cat t.txt)\" nl && cd nl/.. && rm -rf .claude",
+    ]
+    .iter()
+    .map(|line| (Call::bash(line.to_string()), spelled()))
+    .collect();
+    w.assert_refused(&rows);
+}

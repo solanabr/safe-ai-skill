@@ -7272,11 +7272,11 @@ impl Cwds {
             }
             for dir in resolve_all(&variant, &placed) {
                 opens &= crate::localfs::is_dir(&dir);
-                found.extend(cd_places(&dir));
+                found.extend(cd_places(&dir, &variant));
             }
             for dir in &placed {
                 if let Searched::In(listed) = cdpath_search(&variant, Some(dir), cdpath) {
-                    found.extend(listed.iter().flat_map(|path| cd_places(path)));
+                    found.extend(listed.iter().flat_map(|path| cd_places(path, &variant)));
                 }
             }
         }
@@ -7589,19 +7589,23 @@ fn spelled_places(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// Where a `cd` to `dir` may leave the shell: where its text folds, as the shell's own `cd` folds
-/// `..` ([`fold_text`]), and where it physically resolves, as `cd -P`, a shell set to follow links
-/// and bash's fallback when the folded place is not there take it ([`crate::localfs::landing_of`]), a
-/// link to what is not there yet from where it points. Where a `..` steps back from a name that is
-/// not there, on a line that may make a link there, or past the bounds of the walk, the place cannot
-/// be known ([`UNPLACED`]).
-fn cd_places(dir: &Path) -> Vec<PathBuf> {
+/// Where a `cd` to `dir` may leave the shell: where its text folds, as the shell's own `cd` folds `..`
+/// ([`fold_text`]), and where it physically resolves, as `cd -P`, a shell set to follow links and
+/// bash's fallback when the folded place is not there take it ([`crate::localfs::landing_of`]), a link
+/// to what is not there yet from where it points. Where a `..` steps back from a name that is not
+/// there, on a line that may make a link there, or past the bounds of the walk, the place cannot be
+/// known ([`UNPLACED`]); but a `cd` `spelled` to step back first (`cd ..`) goes back as the shell
+/// spells it, unless the line's go by its links ([`crate::gates::targets::cds_by_links`]).
+fn cd_places(dir: &Path, spelled: &str) -> Vec<PathBuf> {
     use crate::localfs::Landing;
+    let by_links = |line: &LineFacts| {
+        line.may_link && (line.cds_by_links || !crate::gates::targets::only_steps_back(spelled))
+    };
     let mut places = vec![fold_text(dir)];
     let landed = crate::localfs::landing_of(dir);
     match landed.landing {
         Landing::Moved(real) => places.push(crate::localfs::canonicalize(&real).unwrap_or(real)),
-        Landing::Unknown { .. } if landed.over_cap || line_facts(|line| line.may_link) => {
+        Landing::Unknown { .. } if landed.over_cap || line_facts(by_links) => {
             places.push(PathBuf::from(UNPLACED));
         }
         Landing::Unknown { .. } => places.extend(landed.pointed),
@@ -8405,6 +8409,9 @@ struct LineFacts {
     /// A command of it could make a link ([`crate::gates::targets::may_make_links`]): only then is a
     /// `..` after a name that is not there taken at its worst.
     may_link: bool,
+    /// A `cd` of it may step back by a `..` to another folder than the shell spells
+    /// ([`crate::gates::targets::cds_by_links`]).
+    cds_by_links: bool,
     /// It makes a link ([`crate::gates::targets::makes_links`]): a path through a part that is not
     /// there yet may lead anywhere ([`made_hit`]).
     links: bool,
@@ -8454,6 +8461,7 @@ thread_local! {
     static LINE: std::cell::RefCell<LineFacts> = const {
         std::cell::RefCell::new(LineFacts {
             may_link: true,
+            cds_by_links: true,
             links: false,
             vars: Vec::new(),
             project: None,
@@ -8585,6 +8593,7 @@ impl LineFacts {
         let names = unknowns::names_of(command, parsed, &start);
         let facts = LineFacts {
             may_link: crate::gates::targets::may_make_links(parsed),
+            cds_by_links: crate::gates::targets::cds_by_links(parsed),
             links: crate::gates::targets::makes_links(parsed, &start),
             vars: shell::same_line_assignments(command),
             project: Some(cwd.to_path_buf()),
@@ -11096,7 +11105,7 @@ mod cd_tests {
         assert_eq!(landed_places(&path), [home.join(".vault-token")]);
         crate::localfs::spend_run_lookups(true);
         let worst = landed_places(&path);
-        let unplaced = cd_places(&root.join("temp/link/.."));
+        let unplaced = cd_places(&root.join("temp/link/.."), "link/..");
         crate::localfs::spend_run_lookups(false);
         assert_eq!(worst.last(), Some(&PathBuf::from(".vault-token")));
         for home in credpaths::home_dirs() {

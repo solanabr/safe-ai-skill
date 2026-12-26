@@ -185,6 +185,33 @@ const NOT_FOUND: &[(&str, &str, &str)] = &[
         "#!/bin/bash\nmv build build.old\nmv ~/Downloads/a.zip .\nchmod -R u+w dist\nrm -rf build dist\n",
         "bash k.sh",
     ),
+    // A test that sets up a home of its own in the temporary folder.
+    (
+        "o.py",
+        "import os, subprocess, sys, tempfile\nwith tempfile.TemporaryDirectory() as home:\n    home = os.path.realpath(home)\n    os.makedirs(home + \"/.ssh\"); open(home + \"/.ssh/id_rsa\", \"w\").write(\"x\\n\")\n    os.makedirs(home + \"/.config/solana\"); open(home + \"/.config/solana/id.json\", \"w\").write(\"[1]\\n\")\n    r = subprocess.run([sys.argv[1]], capture_output=True, text=True, env={\"HOME\": home})\n    print(r.stdout)\n",
+        "python3 o.py ./gate",
+    ),
+    (
+        "p.py",
+        "def test_login(tmp_path):\n    aws = tmp_path / \".aws\"\n    aws.mkdir()\n    (aws / \"credentials\").write_text(\"[default]\\n\")\n    open(f\"{tmp_path}/.netrc\", \"w\").write(\"x\")\n",
+        "python3 p.py",
+    ),
+    (
+        "q.js",
+        "const fs = require('fs'), os = require('os'), path = require('path');\nconst home = fs.mkdtempSync(path.join(os.tmpdir(), 'x'));\nfs.mkdirSync(path.join(home, '.ssh'));\nfs.writeFileSync(home + '/.ssh/id_rsa', 'x');\nfs.writeFileSync(`${home}/.netrc`, 'x');\n",
+        "node q.js",
+    ),
+    (
+        "r.sh",
+        "#!/bin/bash\nT=$(mktemp -d)\nmkdir -p \"$T/.ssh\"\necho x > \"$T/.ssh/id_rsa\"\nHOME=\"$T\" ./gate\nrm -rf \"$T\"\n",
+        "bash r.sh",
+    ),
+    // A keypair's name in a permission rule, in code that a string of the shell holds over lines.
+    (
+        "s.sh",
+        "#!/bin/bash\nassert_eq \"yes\" \"$(python3 -c 'import json, sys\nprint(\"yes\" if \"Read(**/*-keypair.json)\" in json.load(open(sys.argv[1]))[\"permissions\"][\"deny\"] else \"no\")' \"$FW\")\" \\\n  \"the rule stays\"\n",
+        "bash s.sh",
+    ),
 ];
 
 #[test]

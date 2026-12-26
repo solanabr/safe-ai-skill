@@ -1914,7 +1914,7 @@ fn everyday_folder(tail: &Path) -> bool {
 
 /// Whether the `cd` `cmd` takes a `..` as the system does: `-P`, alone or in a cluster; the last of
 /// `-L` and `-P` counts.
-fn cd_is_physical(cmd: &SimpleCommand) -> bool {
+pub(crate) fn cd_is_physical(cmd: &SimpleCommand) -> bool {
     let options = cmd.words.iter().skip(1).map(|w| w.text.as_str());
     let options = options.take_while(|text| text.len() > 1 && text.starts_with('-'));
     let letters = options.filter(|text| *text != "--").flat_map(str::chars);
@@ -1923,7 +1923,7 @@ fn cd_is_physical(cmd: &SimpleCommand) -> bool {
 
 /// Whether `cmd` has every later `cd` take a `..` as the system does: bash's `set -P` and `set -o
 /// physical`, zsh's `setopt chaselinks` and `chasedots`.
-fn sets_physical(cmd: &SimpleCommand) -> bool {
+pub(crate) fn sets_physical(cmd: &SimpleCommand) -> bool {
     let program = cmd.program();
     if program != "set" && program != "setopt" {
         return false;

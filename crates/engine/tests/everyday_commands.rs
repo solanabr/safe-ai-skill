@@ -9,6 +9,10 @@
 //! - **[`ON_FOLDERS`] and [`FOLDERS`]** are combined too: each command that is given a folder runs with
 //!   every way of naming one (spelled out, through a variable, the project's root, a script's own
 //!   folder, a loop's word).
+//! - **[`THERE_AND_BACK`], [`INSIDE`] and [`AFTER`]** are combined: a line goes into a folder, runs a tool
+//!   there, comes back and works on in the project.
+//! - **[`RUNS`]** are tools that run in between: with [`THEN`] in the project's folder, and with [`INTO`]
+//!   and [`UP`] from a folder below it. **[`SERVERS`]** keep running during [`WHILE_IT_RUNS`].
 //! - **[`PENDING`]** holds lines that are not silent yet, each with the decision that changes it. They
 //!   are printed, not asserted; move a line to [`ROWS`] when its change lands.
 //!
@@ -1087,6 +1091,168 @@ const FOLDERS: &[(&str, &str)] = &[
     ("step() {\n  local d=\"$1\"\n  {}\n}\nstep app", "\"$d\""),
 ];
 
+/// Ways into a folder and back out of it.
+const THERE_AND_BACK: &[(&str, &str)] = &[
+    ("cd app", "cd .."),
+    ("cd app", "cd -"),
+    ("cd packages/ui", "cd ../.."),
+    ("mkdir -p build && cd build", "cd .."),
+    // A folder that is not there yet.
+    ("mkdir build-new && cd build-new", "cd .."),
+    ("mkdir -p out/cmake && cd out/cmake", "cd ../.."),
+    ("mkdir build-new && cd build-new", "cd -"),
+    (
+        "git clone https://github.com/example/tool.git && cd tool",
+        "cd ..",
+    ),
+    ("tar -xzf release.tgz && cd release", "cd .."),
+    ("cd \"$PKG_DIR\"", "cd -"),
+    ("pushd app > /dev/null", "popd > /dev/null"),
+];
+
+/// Tools a line runs in the folder it went into; the hook does not know what they do there.
+const INSIDE: &[&str] = &[
+    "npm install && npm run build",
+    "pnpm install",
+    "cmake .. && make",
+    "make -j8",
+    "cargo build --release",
+    "go build ./...",
+    "python3 gen.py",
+    "pip install -r requirements.txt",
+    "docker compose up -d",
+    "git pull --rebase",
+];
+
+/// What a line does in the project once it is back.
+const AFTER: &[&str] = &[
+    "grep -rn TODO .",
+    "rg -n TODO",
+    "find . -name '*.log' -delete",
+    "find . -name '*.ts' | xargs wc -l",
+    "tar -czf /tmp/app.tgz .",
+    "tar -czf out/app.tgz app",
+    "cp -r app/dist out/",
+    "cp README.md out/ && ls out",
+    "rm -rf build",
+    "rm -rf dist && npm run build",
+    "cat package.json",
+    "jq . data/*.json",
+    "docker build -t app .",
+    "git add -A && git commit -m 'build'",
+];
+
+/// Tools that run in the project: the hook does not know what they leave there.
+const RUNS: &[&str] = &[
+    "npm run build",
+    "npm ci",
+    "make",
+    "cargo build --release",
+    "go build ./...",
+    "python3 scripts/gen.py",
+    "python3 tools/report.py",
+    "bash tools/pack.sh",
+    "node tools/seed.mjs",
+    "node -e \"require('fs').mkdirSync('out', { recursive: true })\"",
+    "python3 -c \"import os; os.makedirs('out', exist_ok=True)\"",
+    "docker run --rm -v \"$PWD\":/w -w /w node:20 npm run build",
+    "git pull --rebase",
+    "git checkout -b feat/x",
+    "tar -xzf release.tgz",
+    "unzip -qo src.zip -d out",
+    "git clone https://github.com/example/tool.git",
+    "npx degit example/template out/t",
+    "ln -sfn app current",
+    "npm run build > logs/build.log 2>&1",
+];
+
+/// What a line does with the output of one of [`RUNS`], from the project's folder.
+const THEN: &[&str] = &[
+    "rm -rf dist",
+    "rm -rf build/*",
+    "rm -rf node_modules/.cache",
+    "rm -f out/*.log",
+    "find dist -name '*.map' -delete",
+    "mv dist site/public/app",
+    "mv dist ../site-dist",
+    "mv out/report.txt docs/",
+    "mv dist dist-old && mkdir dist",
+    "cp -r dist/. site/public/",
+    "cp target/release/app ~/bin/",
+    "cp -r dist ../site/",
+    "rsync -a --delete dist/ site/public/",
+    "install -m 755 target/release/app ~/.local/bin/app",
+    "cp package.json dist/",
+    "tar -czf out/app.tgz dist",
+    "tar -czf ../app.tgz .",
+    "zip -qr out/app.zip dist",
+    "scp -r dist deploy@example.com:/srv/app/",
+    "tar -czf - dist | ssh deploy@example.com 'tar -xzf - -C /srv/app'",
+    "ls -la dist && du -sh dist",
+    "cat dist/index.html",
+    "grep -rn TODO .",
+    "jq . config/settings.json",
+    "tail -20 logs/app.log",
+    "cd dist && ls && cd .. && git status",
+    "(cd dist && zip -qr ../app.zip .)",
+    "cd app && rm -rf ../out && cd ..",
+    "docker build -t app .",
+    "docker run --rm -v \"$PWD/dist\":/w alpine ls /w",
+    "git add -A && git commit -m 'build'",
+    "chmod +x dist/app.js",
+    "chmod -R u+w dist",
+    "bash scripts/build.sh",
+];
+
+/// Ways into the folder that a line of [`UP`] works from.
+const INTO: &[&str] = &[
+    "cd app",
+    "cd \"$PKG_DIR\"",
+    "mkdir -p out/work && cd out/work",
+];
+
+/// What a line does from that folder with what is above it, after one of [`RUNS`].
+const UP: &[&str] = &[
+    "cp -r dist ../site/",
+    "rm -rf ../out && mv dist ../out",
+    "mv dist ../site-dist",
+    "tar -czf ../app.tgz dist",
+    "zip -qr ../app.zip .",
+    "rsync -a dist/ ../site/public/",
+    "cat ../package.json",
+    "cp ../config.json .",
+    "grep -rn TODO ..",
+    "rm -rf ../build",
+    "ls ../..",
+    "find .. -name '*.log' -delete",
+];
+
+/// Programs a line starts and leaves running.
+const SERVERS: &[&str] = &[
+    "npm run dev &",
+    "npm run dev > logs/dev.log 2>&1 &",
+    "python3 -m http.server 8000 &",
+    "nohup npm start > logs/app.log 2>&1 &",
+    "docker compose up -d;",
+    "(npm run dev > /dev/null 2>&1 &);",
+];
+
+/// What a line does while one of [`SERVERS`] runs, and how it stops it.
+const WHILE_IT_RUNS: &[&str] = &[
+    "sleep 3 && curl -s localhost:3000 && kill %1",
+    "sleep 3; curl -sf http://localhost:3000/health; kill $!",
+    "PID=$!; sleep 2; npm test; kill $PID",
+    "sleep 2; npx playwright test; kill %1",
+    "until curl -s localhost:3000; do sleep 1; done; rm -rf dist; kill %1",
+    "sleep 5; tail -5 logs/dev.log; pkill -f 'next dev'",
+    "sleep 2; rm -rf out && mv dist out; kill %1",
+    "sleep 3; grep -rn TODO .; kill $!",
+    "jobs; kill %1; cat logs/app.log",
+    "wait",
+    "sleep 2; tar -czf out/app.tgz dist; kill %1",
+    "cd app && npm test && cd .. && kill %1",
+];
+
 /// Lines that are not silent yet, each with the decision that changes it.
 const PENDING: &[(&str, &str)] = &[];
 
@@ -1575,6 +1741,47 @@ fn commands_are_silent_however_their_folder_is_named() {
         })
         .collect();
     World::new("folders", true, true).assert_silent(&lines);
+}
+
+#[test]
+fn lines_that_come_back_from_a_folder_are_silent() {
+    let lines: Vec<String> = THERE_AND_BACK
+        .iter()
+        .flat_map(|(there, back)| {
+            let tools = INSIDE.iter();
+            tools.flat_map(move |tool| {
+                let after = AFTER.iter();
+                after.map(move |then| format!("{there} && {tool} && {back} && {then}"))
+            })
+        })
+        .collect();
+    World::new("back", true, true).assert_silent(&lines);
+}
+
+#[test]
+fn what_a_tool_made_is_moved_copied_and_removed_silently() {
+    let root = RUNS
+        .iter()
+        .flat_map(|tool| THEN.iter().map(move |then| format!("{tool} && {then}")));
+    let below = INTO.iter().flat_map(|into| {
+        let tools = RUNS.iter();
+        tools.flat_map(move |tool| UP.iter().map(move |up| format!("{into} && {tool} && {up}")))
+    });
+    let lines: Vec<String> = root.chain(below).collect();
+    World::new("made", true, true).assert_silent(&lines);
+}
+
+#[test]
+fn a_line_works_on_while_a_server_runs() {
+    let lines: Vec<String> = SERVERS
+        .iter()
+        .flat_map(|server| {
+            WHILE_IT_RUNS
+                .iter()
+                .map(move |then| format!("{server} {then}"))
+        })
+        .collect();
+    World::new("server", true, true).assert_silent(&lines);
 }
 
 /// Prints what the lines of [`PENDING`] get.

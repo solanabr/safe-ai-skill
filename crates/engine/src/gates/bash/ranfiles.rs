@@ -51,6 +51,7 @@
 mod checks;
 mod discovery;
 mod key_use;
+mod made_homes;
 mod modules;
 mod perl_ruby;
 mod program_imports;
@@ -844,6 +845,7 @@ fn keys_sent(
     let named = paths
         .iter()
         .filter(|path| !is_keypair(path) || keypair_sent(&all, &read, path, kind, &calls, &cli))
+        .filter(|path| !made_homes::only_in_a_made_home(&read, path, kind))
         .find_map(|path| creddump::code_path_deny(path, dir))
         .map(Verdict::Deny);
     let sent = named.or_else(|| match sends {
@@ -2439,8 +2441,14 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
 fn reads_a_keypair(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     // What stands for the text of the key, as a variable no script has.
     const KEY: &str = "SAS_KEY_TEXT";
-    // A bare name may be one to leave out: `rsync --exclude id.json "$A" "$B"`.
-    let spelled = |word: &str| spelled_out(word) && word.contains('/') && names_keypair_file(word);
+    // A bare name may be one to leave out: `rsync --exclude id.json "$A" "$B"`, and a pattern from any
+    // folder is a rule or a filter (`Read(**/*-keypair.json)`).
+    let spelled = |word: &str| {
+        spelled_out(word)
+            && word.contains('/')
+            && !word.starts_with('*')
+            && names_keypair_file(word)
+    };
     let ends = |c: char| c.is_whitespace() || "()<>`\"'=@;|&".contains(c);
     if !line.split(ends).any(spelled) {
         return None;
