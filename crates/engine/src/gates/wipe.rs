@@ -34,6 +34,14 @@
 //! empty. A word that cannot be known (`${V:?}`, a command substitution, a `read` variable) is no
 //! target, and of several it may stand for the worst counts.
 //!
+//! A move away of what a delete would lose counts as that delete, whatever the destination: a later
+//! delete where it went cannot be tied back to it. That is `mv` (`mv ~/Documents /tmp/d`,
+//! `mv ~/Documents/* x`, a keypair's file), a move to the trash or a remote's (`rclone move`), a
+//! `find … -exec mv`, and a copy or an archive that removes its sources
+//! (`rsync --remove-source-files`, `tar --remove-files`, `zip -m`, `7z a -sdel`). Its sources are
+//! read as a recursive delete's targets are, but for the project and a `.git`, which a move renames
+//! within the work the session does ([`Act::loses`]).
+//!
 //! A delete by `rm` (recursive or not) or `unlink` of a file the line names that holds a Solana
 //! keypair, whatever it is called, is denied too, as one of a `*-keypair.json` is ([`keypair`]): only
 //! the files named, or a pattern matches, are read, each at most [`MAX_KEYPAIR_BYTES`], never a
@@ -74,6 +82,10 @@ const DOCUMENT_DIRS: &[&str] = &[
     "icloud drive",
     "google drive",
 ];
+
+/// Folders of a home with keys or settings in them whose names projects and builds have too
+/// (lowercase): below a folder the hook cannot see, such a name says nothing of a home.
+const SHARED_NAMES: &[&str] = &[".claude", ".config", ".local", "library"];
 
 /// Top-level directories a system has (lowercase).
 const SYSTEM_DIRS: &[&str] = &[
@@ -168,6 +180,8 @@ enum Kind {
     Made,
     /// All of a folder a command substitution names that the hook cannot work out.
     Unnamed,
+    /// A personal folder's name spelled out below a folder a variable nothing in sight sets names.
+    Unseen,
 }
 
 impl Kind {
@@ -193,12 +207,38 @@ impl Kind {
             Kind::Unlooked => "a place a path past what the system follows leads to",
             Kind::Made => "a folder the line makes first",
             Kind::Unnamed => "a folder a command substitution names",
+            Kind::Unseen => "a personal folder of the home, if that is what the variable names",
         }
     }
 
     /// Whether it is one folder of the user's among others.
     fn is_one_folder(self) -> bool {
         matches!(self, Kind::HomeFolder | Kind::TopLevel)
+    }
+}
+
+/// What a command does to the paths it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Delete,
+    /// Takes them away from where they are.
+    Move,
+}
+
+impl Act {
+    /// Whether it loses a place of `kind`: a move only renames the project, or a `.git`, within the
+    /// work the session does (`mv * app/`, `mv .git .git-old`).
+    fn loses(self, kind: Kind) -> bool {
+        self == Act::Delete || !matches!(kind, Kind::Project | Kind::Git)
+    }
+
+    /// Whether `program` does it to each path it is given.
+    fn by(self, program: &str) -> bool {
+        let name = shell::base_name(program);
+        match self {
+            Act::Delete => matches!(name.as_str(), "rm" | "unlink" | "shred" | "srm" | "grm"),
+            Act::Move => matches!(name.as_str(), "mv" | "gmv"),
+        }
     }
 }
 
@@ -211,16 +251,19 @@ struct Hit {
     empty: Option<(String, String)>,
     /// The project's `.git` is left out.
     keeps_git: bool,
+    /// Read through a part the hook cannot work out, as any name there ([`any_name_texts`]).
+    any_name: bool,
 }
 
 impl Hit {
     /// A delete of `shown`, where a `..` steps back from a name that is not there yet
-    /// ([`Text::unplaced`]): a link the line makes there may lead it anywhere. Past what the kernel
-    /// takes, where it lands is not known at all ([`Hit::unlooked`]). A delete of the relative
-    /// `shown` after a `cd` the hook cannot place, which in a folder the command could be in at
-    /// worst deletes what cannot be undone.
+    /// ([`Text::unplaced_of`]): a link the line makes there may lead it anywhere. Past what the kernel
+    /// takes, where it lands is not known at all ([`Hit::unlooked`]). A delete of the relative `shown`
+    /// after a `cd` the hook cannot place, which in a folder the command could be in at worst deletes
+    /// what cannot be undone.
     fn after_cd(shown: &str) -> Hit {
         Hit {
+            any_name: false,
             shown: shown.to_string(),
             kind: Kind::AfterCd,
             all: false,
@@ -234,6 +277,7 @@ impl Hit {
             return Hit::unlooked(shown);
         }
         Hit {
+            any_name: false,
             shown: shown.to_string(),
             kind: Kind::Unplaced,
             all: false,
@@ -246,6 +290,7 @@ impl Hit {
     /// lookup ([`crate::localfs::Landed::over_cap`]): it may lead anywhere.
     fn unlooked(shown: &str) -> Hit {
         Hit {
+            any_name: false,
             shown: shown.to_string(),
             kind: Kind::Unlooked,
             all: false,
@@ -257,6 +302,7 @@ impl Hit {
     /// A delete through `part`, which is not there yet, on a line that makes links: it may be one.
     fn made(part: &Path) -> Hit {
         Hit {
+            any_name: false,
             shown: part.display().to_string(),
             kind: Kind::Made,
             all: false,
@@ -269,11 +315,31 @@ impl Hit {
     /// out.
     fn unnamed(shown: &str) -> Hit {
         Hit {
+            any_name: false,
             shown: shown.to_string(),
             kind: Kind::Unnamed,
             all: true,
             empty: None,
             keeps_git: false,
+        }
+    }
+
+    /// A delete of `shown`, a personal folder's name spelled out below a folder that a variable
+    /// nothing in sight sets names.
+    fn unseen(shown: &str) -> Hit {
+        Hit {
+            all: false,
+            kind: Kind::Unseen,
+            ..Hit::unnamed(shown)
+        }
+    }
+
+    /// A delete of `shown`, a part named inside such a folder (`"$(cat d.txt)"/.ssh`), that in a
+    /// folder the command could be in at worst deletes what cannot be undone.
+    fn in_unnamed(shown: &str) -> Hit {
+        Hit {
+            all: false,
+            ..Hit::unnamed(shown)
         }
     }
 
@@ -324,7 +390,8 @@ pub fn decide(
     let parsed = shell::parse(command);
     let mut commands = parsed.commands.iter();
     if parsed.opaque_shell_scripts.is_empty()
-        && !commands.any(|c| deleter(c).is_some() || dynamic_script(c).is_some())
+        && !commands
+            .any(|c| deleter(c).is_some() || mover(c).is_some() || dynamic_script(c).is_some())
     {
         return None;
     }
@@ -350,34 +417,9 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
         return None;
     }
     let tier = runtime.tier;
-    let env = |k: &str| std::env::var(k).ok();
-    let home = session.homes.first().map(PathBuf::as_path);
-    let root = session.root.as_deref();
-    let parsed = shell::parse(command);
-    let start = || Scope::new(&env, home, root, &session.cwd, session.part);
-    let mut places = Places::new(session);
-    places.links = targets::line_links(&parsed, &start());
-    let mut found: Vec<(Hit, How)> = Vec::new();
-    let mut kept = Kept::default();
-    let mut reads = Reads::default();
-    targets::walk(&parsed, start(), &mut |cmd, _, scope| {
-        kept.after(cmd);
-        let Some((how, args)) = deleter(cmd) else {
-            return;
-        };
-        let hit = match how {
-            How::Rm => {
-                rm(args, scope, &places).or_else(|| keypair(args, scope, &places, &mut reads))
-            }
-            How::Unlink => keypair(args, scope, &places, &mut reads),
-            How::Find => find(args, scope, &places),
-            How::Rsync => rsync(args, scope, &places),
-        };
-        let lost = hit.filter(|hit| !(hit.is_discard() && kept.all && tier < Tier::Medium));
-        found.extend(lost.map(|hit| (hit, how)));
-    });
+    let (found, unread) = hits(command, session, tier);
     let Some((hit, how)) = found.into_iter().min_by_key(|(hit, _)| hit.rank()) else {
-        return reads.unread.then(|| Verdict::Ask(UNREAD.to_string()));
+        return unread.then(|| Verdict::Ask(UNREAD.to_string()));
     };
     let reason = refusal(&hit, how);
     // A runner's checkout holds nobody's work, as for a git discard over the whole tree.
@@ -388,6 +430,98 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
         return None;
     }
     Some(Verdict::Deny(reason))
+}
+
+/// What a delete of the home directory is ([`home_refusal`]): of it, what holds it, a folder of
+/// it, or a file that holds a Solana keypair.
+const HOME_KINDS: &[Kind] = &[
+    Kind::Root,
+    Kind::AboveHome,
+    Kind::Home,
+    Kind::HomeStore,
+    Kind::HomeFolder,
+    Kind::Keypair,
+];
+
+/// The refusal of a Bash `command` run in `cwd` at Relaxed ([`decide`]) when what it deletes is the
+/// home directory, holds it or is a folder of it, or holds a Solana keypair ([`HOME_KINDS`]): what
+/// a line of a script the agent runs is found for. A target the guard places only at its worst, or
+/// any other, is none.
+pub(crate) fn home_refusal(command: &str, cwd: &Path) -> Option<String> {
+    if command.len() > MAX_PARSE_BYTES || !may_concern(command) {
+        return None;
+    }
+    if !shell::parse(command)
+        .commands
+        .iter()
+        .any(|c| deleter(c).is_some())
+    {
+        return None;
+    }
+    let session = Session {
+        cwd: cwd.to_path_buf(),
+        root: crate::gates::envread::session_root(cwd),
+        homes: targets::session_homes(),
+        now: SystemTime::now(),
+        part: false,
+    };
+    let (found, _) = hits(command, &session, Tier::Relaxed);
+    found
+        .into_iter()
+        .filter(|(hit, _)| HOME_KINDS.contains(&hit.kind))
+        .min_by_key(|(hit, _)| hit.rank())
+        .map(|(hit, how)| refusal(&hit, how))
+}
+
+/// What `command` deletes that cannot be had back at `tier` ([`decide_in`]): each target and how,
+/// and whether it deletes more files than the guard reads.
+fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool) {
+    let env = |k: &str| std::env::var(k).ok();
+    let home = session.homes.first().map(PathBuf::as_path);
+    let root = session.root.as_deref();
+    let parsed = shell::parse(command);
+    let start = || Scope::new(&env, home, root, &session.cwd, session.part);
+    let mut places = Places::new(session);
+    // At Relaxed a folder the line unpacks, clones or makes is judged by its name: only what is sure
+    // to make a link counts.
+    places.links = targets::LinksByThen::new(&parsed, &start(), tier > Tier::Relaxed);
+    let mut found: Vec<(Hit, How)> = Vec::new();
+    let mut kept = Kept::default();
+    let mut reads = Reads::default();
+    let mut pass = 0;
+    targets::walk(&parsed, start(), &mut |cmd, streams, scope| {
+        if scope.pass() != pass {
+            pass = scope.pass();
+            kept = Kept::default();
+            places.dots.set(false);
+            places.links.restart();
+        }
+        kept.after(cmd);
+        places.links.reach(streams);
+        if let Some(on) = crate::gates::tamper::folders::dotglob_change(cmd) {
+            places.dots.set(on);
+        }
+        if let Some((how, sources)) = mover(cmd) {
+            let hit = moved(&sources, scope, &places, &mut reads);
+            found.extend(hit.map(|hit| (hit, how)));
+        }
+        let Some((how, args)) = deleter(cmd) else {
+            return;
+        };
+        let operands = || rm_operands(args).1;
+        let hit = match how {
+            How::Rm => rm(args, scope, &places)
+                .or_else(|| keypair(&operands(), scope, &places, &mut reads))
+                .map(|hit| (hit, how)),
+            How::Unlink => keypair(&operands(), scope, &places, &mut reads).map(|hit| (hit, how)),
+            How::Find => find(args, scope, &places),
+            How::Rsync => rsync(args, scope, &places).map(|hit| (hit, how)),
+            How::Move | How::Remove => None,
+        };
+        let lost = hit.filter(|(hit, _)| !(hit.is_discard() && kept.all && tier < Tier::Medium));
+        found.extend(lost);
+    });
+    (found, reads.unread)
 }
 
 /// What the line has put into git by then.
@@ -435,12 +569,14 @@ fn is_relative(text: &str) -> bool {
     !text.is_empty() && !Path::new(text).has_root()
 }
 
-/// Whether `command` may delete recursively at all (lowercase needles).
+/// Whether `command` may delete recursively, or move away, at all (lowercase needles).
 fn may_concern(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
-    ["rm", "find", "rsync", "unlink", "$'"]
-        .iter()
-        .any(|n| lower.contains(n))
+    [
+        "rm", "find", "rsync", "unlink", "$'", "mv", "remove", "zip", "sdel", "trash", "rclone",
+    ]
+    .iter()
+    .any(|n| lower.contains(n))
 }
 
 /// The catastrophic places of a session.
@@ -454,9 +590,15 @@ struct Places {
     /// In a linked worktree: the main checkout and its common `.git`.
     main: Option<(PathBuf, PathBuf)>,
     now: SystemTime,
-    /// What the line does to links ([`targets::line_links`]): a part a delete goes through that
-    /// the line may make or re-point may lead anywhere.
-    links: targets::LineLinks,
+    /// What the line does to links by the command it is at: a part a delete goes through that the
+    /// line may have made or re-pointed by then may lead anywhere.
+    links: targets::LinksByThen,
+    /// The line has by now let a leading `*`, `?` or `[…]` match a dot name too
+    /// (`shopt -s dotglob`, `setopt globdots`): `?claude` is `.claude`, and `*` takes `.git`.
+    dots: std::cell::Cell<bool>,
+    /// How many parts that may be links the line's deletes were followed through
+    /// ([`Places::follows_one_more`]).
+    followed: std::cell::Cell<usize>,
 }
 
 impl Places {
@@ -474,17 +616,16 @@ impl Places {
             homes: session.homes.clone(),
             temp: temp.filter(|p| deep(p) && !holds(p)),
             now: session.now,
-            links: targets::LineLinks::default(),
+            links: targets::LinksByThen::default(),
+            dots: std::cell::Cell::new(false),
+            followed: std::cell::Cell::new(0),
         }
     }
 
-    /// Where a command may run at worst once a `cd` took it beyond what can be placed: a home, the
-    /// project, the root.
+    /// Where a command may run at worst once a `cd` took it beyond what can be placed
+    /// ([`worst_dirs_of`]).
     fn worst_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = self.homes.clone();
-        dirs.push(self.root.clone().unwrap_or_else(|| self.start.clone()));
-        dirs.push(PathBuf::from("/"));
-        dirs
+        worst_dirs_of(&self.homes, self.root.as_deref(), &self.start)
     }
 
     /// Whether `path` is in the project (the session's start directory where no root is known), as
@@ -704,67 +845,333 @@ impl Places {
         })
     }
 
-    /// The worst hit of what `word` stands for.
-    fn target(&self, word: &Word, scope: &Scope) -> Option<Hit> {
-        self.target_as(word, scope, false)
+    /// The worst hit of what `word` stands for, of what `act` loses.
+    fn target(&self, word: &Word, scope: &Scope, act: Act) -> Option<Hit> {
+        self.target_as(word, scope, false, act)
     }
 
     /// [`Places::target`], with a link `word` names taken as what it points to when `follows`, as
     /// with a slash after it (`find -L`).
-    fn target_as(&self, word: &Word, scope: &Scope, follows: bool) -> Option<Hit> {
+    fn target_as(&self, word: &Word, scope: &Scope, follows: bool, act: Act) -> Option<Hit> {
+        // A move of a path that only variables nothing in sight sets give: were they all empty, it
+        // would be of the root, which the system refuses.
+        if act == Act::Move && scope.only_unseen(word) {
+            return None;
+        }
+        if let Some(listing) = scope.listing(word) {
+            if let Some(hit) = self.listed(&word.text, &listing, scope, act) {
+                return Some(hit);
+            }
+        }
         // All of a folder a substitution the hook cannot work out names, or the folder a `cd` went
         // into that way.
-        let whole = || {
-            if word.text.starts_with('/') {
-                return false;
-            }
-            let parts = word.text.trim_end_matches('/').split('/');
-            let mut parts = parts.filter(|p| *p != ".");
-            parts.clone().next().is_none() || parts.all(leaves_nothing_out)
-        };
-        if scope.unknown_folder(word) || (scope.in_unknown_folder() && whole()) {
+        if unknown_folder_all_of(word, scope) {
             return Some(Hit::unnamed(&word.text));
         }
+        // A part named inside such a folder, as after a `cd` into it: `"$(cat d.txt)"/.ssh` as
+        // `cd "$(cat d.txt)" && rm -rf .ssh`.
+        if let Some(rest) = scope.unknown_folder_rest(word) {
+            return self
+                .inside_unnamed(&rest, &word.text, scope, act)
+                .then(|| Hit::in_unnamed(&word.text));
+        }
         let mut texts = scope.texts(word);
+        // A part after the first with an expansion the hook cannot work out stands for any name
+        // there, dot names included: `~/$(cat n.txt)` may be `~/.ssh`.
+        let any_name = texts.is_empty();
+        if any_name {
+            texts = any_name_texts(word, scope);
+        }
         if follows {
             for text in texts.iter_mut().filter(|t| !t.text.ends_with('/')) {
                 text.text.push('/');
             }
         }
-        let hits = texts.iter().filter_map(|t| self.hit(&word.text, t, scope));
+        // A variable nothing sets may be any name there too.
+        let hits = texts.iter().filter_map(|t| {
+            let hit = self.hit(&word.text, t, scope, act)?;
+            let any_name = any_name || !t.any.is_empty();
+            Some(Hit { any_name, ..hit })
+        });
         hits.min_by_key(Hit::rank)
+    }
+
+    /// The hit of a delete of `word` that is a personal folder's name spelled out below a folder that a
+    /// variable nothing in sight sets names, or all of that folder (`"$X/Documents"`): one the home
+    /// has, as it is spelled there (`public` is a site's), and not of [`SHARED_NAMES`].
+    fn below_unseen(&self, word: &Word, scope: &Scope) -> Option<Hit> {
+        let personal = |rest: &String| {
+            let names = names_below(rest);
+            let (first, below) = names.split_once('/').unwrap_or((&names, ""));
+            let lower = first.to_lowercase();
+            let spelled = first.starts_with('.') || lower != first;
+            let store =
+                |home: &PathBuf| self.classify(&home.join(first), false) == Some(Kind::HomeStore);
+            spelled
+                && all_below(below)
+                && !SHARED_NAMES.contains(&lower.as_str())
+                && self.homes.iter().any(store)
+        };
+        let found = scope.below_unseen(word).iter().any(personal);
+        found.then(|| Hit::unseen(&word.text))
+    }
+
+    /// Whether a delete of `rest`, a part named inside a folder a substitution the hook cannot work out
+    /// names (`.ssh`, `{Documents,x}`), loses what cannot be undone in a folder it could be in at
+    /// worst.
+    fn inside_unnamed(&self, rest: &str, shown: &str, scope: &Scope, act: Act) -> bool {
+        let worst = self.worst_dirs();
+        targets::braces(rest).into_iter().any(|rest| {
+            let text = Text {
+                pattern: targets::is_pattern(&rest),
+                text: rest,
+                ..Text::default()
+            };
+            let hit = |dir: &PathBuf| self.hit_in(shown, &text, scope, Some(dir), act);
+            worst.iter().any(|dir| hit(dir).is_some())
+        })
+    }
+
+    /// The hit of a delete of what `listing` prints, spelled `shown` ([`Scope::listing`]): what a `find`
+    /// lists as its own `-delete` would take it, what an `ls` lists as its operands, or as all that is
+    /// where the command is where it lists a folder's names, dot names too with `-a`. With only some of
+    /// the lines, one that is all of the project loses not all.
+    fn listed(
+        &self,
+        shown: &str,
+        listing: &targets::Listing,
+        scope: &Scope,
+        act: Act,
+    ) -> Option<Hit> {
+        let hits = listing.lists.iter().filter_map(|cmd| {
+            let args = cmd.words.get(1..).unwrap_or_default();
+            if cmd.program().ends_with("grep") {
+                // Files some text in them picks, each below a folder that [`Scope::unknown_folder`]
+                // judged, unless every line has it.
+                let mut operands = args.iter().filter(|w| !w.text.starts_with('-'));
+                let any = |w: &Word| matches!(w.text.as_str(), "" | "." | ".*" | "^" | "$");
+                let any = operands.next().is_some_and(any);
+                let mut words: Vec<Word> = operands.cloned().collect();
+                words.push(Word::spelled("-delete"));
+                return find(&words, scope, self)
+                    .filter(|_| any)
+                    .map(|(hit, _)| hit);
+            }
+            if cmd.program().ends_with("find") {
+                let starts = args
+                    .iter()
+                    .take_while(|w| !w.text.starts_with(['-', '(', '\\', '!']));
+                let starts = starts.count();
+                let mut words = args[..starts].to_vec();
+                words.push(Word::spelled("("));
+                words.extend_from_slice(&args[starts..]);
+                words.push(Word::spelled(")"));
+                words.push(Word::spelled("-delete"));
+                return find(&words, scope, self).map(|(hit, _)| hit);
+            }
+            let given = |letter: char| {
+                let has = |w: &Word| w.text.starts_with('-') && w.text.contains(letter);
+                args.iter().any(has)
+            };
+            let itself = given('d');
+            let operands = args.iter().filter(|w| !w.text.starts_with('-'));
+            let named = |w: &&Word| itself || targets::is_pattern(&w.text);
+            let names = |text: &str| Word {
+                text: text.to_string(),
+                splits: true,
+                ..Word::default()
+            };
+            let (all, dots) = (names("*"), names(".*"));
+            let mut folders = operands.clone().filter(|w| !named(w)).peekable();
+            let lists_names = folders.peek().is_some() || operands.clone().next().is_none();
+            // Names in other folders than the command's: in the project, few are its own, and none is
+            // its git folder without `-a`.
+            let elsewhere = folders.peek().is_some()
+                && !(given('a') || given('A'))
+                && !folders.any(|w| self.is_here(w, scope));
+            operands
+                .filter(named)
+                .chain(lists_names.then_some(&all))
+                .chain((lists_names && (given('a') || given('A'))).then_some(&dots))
+                .filter_map(|w| self.target(w, scope, act))
+                // Not all of the project, and its history only where it could be among them.
+                .filter(|hit| {
+                    let some = listing.some && (hit.keeps_git || listing.leaves_git);
+                    !((some || elsewhere) && hit.kind == Kind::Project)
+                })
+                .min_by_key(Hit::rank)
+        });
+        let hit = hits.min_by_key(Hit::rank)?;
+        act.loses(hit.kind).then(|| Hit {
+            shown: shown.to_string(),
+            ..hit
+        })
+    }
+
+    /// Whether `word` names the folder the command runs in.
+    fn is_here(&self, word: &Word, scope: &Scope) -> bool {
+        let real = |path: &Path| crate::localfs::canonicalize(path).ok();
+        let texts = scope.texts(word);
+        let mut dirs = scope.dirs().into_iter().flatten();
+        dirs.any(|dir| {
+            let named = |t: &Text| targets::readings(&t.text, Some(dir));
+            let mut paths = texts.iter().flat_map(named);
+            paths.any(|path| path == dir || (real(&path).is_some() && real(&path) == real(dir)))
+        })
     }
 
     /// The hit of one `text`, spelled `shown`, in a command running with `scope`: the worse of
     /// where the shell and the system have the command ([`Scope::dirs`]). A relative path where a
     /// `cd` took it beyond what can be placed ([`Scope::unplaced_dir`]) is judged by its name, as
     /// in each folder that could be at worst ([`Places::worst_dirs`]), and refused where one is.
-    fn hit(&self, shown: &str, text: &Text, scope: &Scope) -> Option<Hit> {
+    /// Only what `act` loses counts ([`Act::loses`]).
+    fn hit(&self, shown: &str, text: &Text, scope: &Scope, act: Act) -> Option<Hit> {
         if scope.unplaced_dir() && is_relative(&text.text) {
             let worst = self.worst_dirs();
-            if worst
-                .iter()
-                .any(|dir| self.hit_in(shown, text, scope, Some(dir)).is_some())
-            {
+            // A `..` leaves the folder it went into for one that could be any of them.
+            let above = text.text.split('/').any(|part| part == "..");
+            let above = above.then(|| made_text(&names_below(&text.text), text));
+            let mut texts =
+                std::iter::once(text).chain(above.as_ref().filter(|t| !t.text.is_empty()));
+            if texts.any(|text| {
+                worst
+                    .iter()
+                    .any(|dir| self.hit_in(shown, text, scope, Some(dir), act).is_some())
+            }) {
                 return Some(Hit::after_cd(shown));
             }
         }
         let dirs = scope.dirs();
         let hits = dirs
             .into_iter()
-            .filter_map(|dir| self.hit_in(shown, text, scope, dir));
+            .filter_map(|dir| self.hit_in(shown, text, scope, dir, act));
         hits.min_by_key(Hit::rank)
     }
 
     /// [`Places::hit`] with the command in `dir`.
-    fn hit_in(&self, shown: &str, text: &Text, scope: &Scope, dir: Option<&Path>) -> Option<Hit> {
+    fn hit_in(
+        &self,
+        shown: &str,
+        text: &Text,
+        scope: &Scope,
+        dir: Option<&Path>,
+        act: Act,
+    ) -> Option<Hit> {
+        self.led(shown, text, scope, dir, act, 0)
+            .or_else(|| self.spelled(shown, text, dir, act))
+    }
+
+    /// The hit of a delete through a link the line may make or re-point ([`Text::made_parts`]), and
+    /// of one whose `..` follows a part that is not there yet, on a line that could make a link
+    /// there: judged where the link leads when the line spells that out, and else by what the path
+    /// goes on with ([`Places::below_unknown`]). Never spared as a temporary path.
+    fn led(
+        &self,
+        shown: &str,
+        text: &Text,
+        scope: &Scope,
+        dir: Option<&Path>,
+        act: Act,
+        depth: usize,
+    ) -> Option<Hit> {
+        for made in text.made_parts(dir, self.links.now()) {
+            let lost = match &made.leads {
+                _ if depth >= MAX_LEADS || !self.follows_one_more() => true,
+                Some(leads) => leads.iter().any(|to| {
+                    let text = made_text(&format!("{}/{}", to.display(), made.rest), text);
+                    self.led(shown, &text, scope, None, act, depth + 1)
+                        .or_else(|| self.spelled(shown, &text, None, act))
+                        .is_some()
+                }),
+                None => self.below_unknown(shown, &made.rest, text, act),
+            };
+            if lost {
+                return Some(Hit::made(&made.part));
+            }
+        }
+        let (tail, over_cap) = scope.unplaced_of(text)?;
+        (over_cap || self.below_unknown(shown, &tail.to_string_lossy(), text, act))
+            .then(|| Hit::unplaced(shown, over_cap))
+    }
+
+    /// Whether a delete of this line may be followed through one more part that may be a link
+    /// ([`MAX_FOLLOWED`]).
+    fn follows_one_more(&self) -> bool {
+        self.followed.set(self.followed.get() + 1);
+        self.followed.get() <= MAX_FOLLOWED
+    }
+
+    /// Whether a delete of `rest` below a folder the hook cannot place, named by `text`, loses what
+    /// `act` counts: all of that folder does, and so does a name that is spelled out and that in a
+    /// folder it could be at worst cannot be undone ([`Places::worst_dirs`]).
+    fn below_unknown(&self, shown: &str, rest: &str, text: &Text, act: Act) -> bool {
+        let names = names_below(rest);
+        if all_below(&names) {
+            return true;
+        }
+        let text = made_text(&names, text);
+        let worst = self.worst_dirs();
+        worst
+            .iter()
+            .any(|dir| self.spelled(shown, &text, Some(dir), act).is_some())
+    }
+
+    /// The files `text` names through links the line makes to where it spells out, added to `led`;
+    /// or the hit of one through a link that may lead anywhere, or past a `..` that may
+    /// ([`Places::led`]), for all of a folder and for a file named as keypairs are.
+    fn led_files(
+        &self,
+        shown: &str,
+        text: &Text,
+        scope: &Scope,
+        dir: Option<&Path>,
+        led: &mut Vec<String>,
+        depth: usize,
+    ) -> Option<Hit> {
+        let lost = |rest: &str| {
+            let names = names_below(rest);
+            all_below(&names) || names.rsplit('/').next().is_some_and(names_a_keypair)
+        };
+        for made in text.made_parts(dir, self.links.now()) {
+            if depth >= MAX_LEADS || !self.follows_one_more() {
+                return Some(Hit::made(&made.part));
+            }
+            match &made.leads {
+                Some(leads) => {
+                    for to in leads {
+                        let path = format!("{}/{}", to.display(), made.rest);
+                        let next = made_text(&path, text);
+                        led.push(path);
+                        let hit = self.led_files(shown, &next, scope, None, led, depth + 1);
+                        if let Some(hit) = hit {
+                            return Some(hit);
+                        }
+                    }
+                }
+                None if lost(&made.rest) => return Some(Hit::made(&made.part)),
+                None => {}
+            }
+        }
+        let (tail, over_cap) = scope.unplaced_of(text)?;
+        (over_cap || lost(&tail.to_string_lossy())).then(|| Hit::unplaced(shown, over_cap))
+    }
+
+    /// The hit of `text`, spelled `shown`, in a command running in `dir`, each part of it what it is
+    /// now.
+    fn spelled(&self, shown: &str, text: &Text, dir: Option<&Path>, act: Act) -> Option<Hit> {
         let trimmed = text.text.trim_end_matches('/');
-        // With a slash behind it, a link is what it points to.
-        let follows = trimmed.len() < text.text.len();
+        // With a slash behind it, a link is what it points to; so is the folder the command is in,
+        // however a `cd` went there (`cd link && find . -delete`).
+        let here = matches!(trimmed.rsplit('/').next(), Some("." | ".."));
+        let follows = here || trimmed.len() < text.text.len();
         let hit = |path: &Path, all: bool, keeps_git: bool| -> Option<Hit> {
             let kind = self.classify(path, all || follows)?;
+            if !act.loses(kind) {
+                return None;
+            }
             let path = path.to_string_lossy().into_owned();
             Some(Hit {
+                any_name: false,
                 shown: shown.to_string(),
                 kind,
                 all,
@@ -778,15 +1185,6 @@ impl Places {
             let hits = readings.iter().filter_map(|path| hit(path, all, keeps_git));
             hits.min_by_key(Hit::rank)
         };
-        // A `..` after a part that is not there yet, on a line that could make a link there, leads
-        // wherever the link points: never spared as a temporary path. Else it folds as text.
-        if let Some((_, over_cap)) = scope.unplaced_of(text) {
-            return Some(Hit::unplaced(shown, over_cap));
-        }
-        // Through a part the line may make or re-point as a link: it may lead anywhere.
-        if let Some(part) = text.made_part(dir, &self.links) {
-            return Some(Hit::made(&part));
-        }
         if !(text.pattern && targets::is_pattern(trimmed)) {
             let path = if follows && trimmed.is_empty() {
                 "/"
@@ -804,18 +1202,35 @@ impl Places {
                 [""] => "/".to_string(),
                 _ => base.join("/"),
             };
-            // `*` matches no dot name.
-            let keeps_git = !rest.iter().any(|p| p.starts_with('.'));
-            return worst(&base, true, keeps_git);
+            // `*` matches no dot name, but with `dotglob`.
+            let keeps_git = !self.dots.get() && !rest.iter().any(|p| p.starts_with('.'));
+            // And through each link a wildcard above the last matches, all of where it leads
+            // (`links/*/*`).
+            let above = (first + 1..parts.len()).take(MAX_LEADS);
+            let through = || {
+                let matched = above.flat_map(|end| {
+                    targets::matched_dots(&parts[..end].join("/"), dir, self.dots.get())
+                });
+                let is_link = |p: &PathBuf| {
+                    crate::localfs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+                };
+                let hits = matched
+                    .filter(is_link)
+                    .filter_map(|p| hit(&p, true, keeps_git));
+                hits.min_by_key(Hit::rank)
+            };
+            return worst(&base, true, keeps_git).or_else(through);
         }
         // Everything in each folder an earlier pattern matches (`"$TMPDIR"/s[s]/*`): all of that
         // folder, where its links lead, however many ([`Places::classify`]).
         if let Some(last) = parts.iter().rposition(|p| !leaves_nothing_out(p)) {
             if last + 1 < parts.len() {
-                let folders = targets::matched(&parts[..=last].join("/"), dir);
+                let folders =
+                    targets::matched_dots(&parts[..=last].join("/"), dir, self.dots.get());
                 let is_folder =
                     |p: &&PathBuf| crate::localfs::metadata(p).is_ok_and(|m| m.is_dir());
-                let keeps_git = !parts[last + 1..].iter().any(|p| p.starts_with('.'));
+                let keeps_git =
+                    !self.dots.get() && !parts[last + 1..].iter().any(|p| p.starts_with('.'));
                 let all_of = folders.iter().filter(is_folder);
                 if let Some(found) = all_of
                     .filter_map(|f| hit(f, true, keeps_git))
@@ -837,7 +1252,7 @@ impl Places {
         }
         // As matched: each is judged through the links before its last part, and through that
         // part too where the command follows it ([`Places::classify`]).
-        let found = targets::matched(trimmed, dir);
+        let found = targets::matched_dots(trimmed, dir, self.dots.get());
         let hits = found.iter().filter_map(|path| hit(path, false, false));
         hits.min_by_key(Hit::rank)
     }
@@ -864,6 +1279,7 @@ impl Places {
             let git = dir.join(".git");
             let kind = self.classify(&git, false)?;
             (kind == Kind::Git).then(|| Hit {
+                any_name: false,
                 shown: git.to_string_lossy().into_owned(),
                 kind,
                 all: false,
@@ -881,9 +1297,326 @@ impl Places {
     }
 }
 
+/// The most links the line makes that one delete is followed through ([`Places::led`]).
+const MAX_LEADS: usize = 4;
+
+/// The most such parts all of a line's deletes are followed through: past it, one counts as leading
+/// anywhere.
+const MAX_FOLLOWED: usize = 2048;
+
+/// `path` as a text that is a pattern where `text`, which it is read from, is one.
+fn made_text(path: &str, text: &Text) -> Text {
+    Text {
+        pattern: text.pattern && targets::is_pattern(path),
+        text: path.to_string(),
+        ..Text::default()
+    }
+}
+
+/// The names `rest`, a path below a folder the hook cannot place, spells once its `..` steps are
+/// taken: `../dist` is `dist` beside that folder, `a/../b` is `b`. A `/` at the end stays.
+fn names_below(rest: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => _ = names.pop(),
+            name => names.push(name),
+        }
+    }
+    let mut names = names.join("/");
+    if rest.ends_with('/') && !names.is_empty() {
+        names.push('/');
+    }
+    names
+}
+
+/// Whether `names` ([`names_below`]) leave nothing out of the folder they are below.
+fn all_below(names: &str) -> bool {
+    let mut parts = names.split('/').filter(|part| !part.is_empty());
+    parts.all(leaves_nothing_out)
+}
+
+/// Whether the file `name` is named as the Solana tools name a keypair's: `id.json`,
+/// `app-keypair.json`.
+fn names_a_keypair(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "id.json" || (name.contains("keypair") && name.ends_with(".json"))
+}
+
 /// Whether `path` is in Git Bash's own installation, which the hook does not look up.
 fn in_git_bash(path: &Path) -> bool {
     cfg!(windows) && !matches!(path.components().next(), Some(Component::Prefix(_)))
+}
+
+/// Programs whose output is a plain name, never a path or a dot name: `backup-$(date +%F)`.
+const PLAIN_OUTPUT: &[&str] = &[
+    "date", "gdate", "uuidgen", "hostname", "whoami", "id", "uname", "nproc", "seq",
+];
+
+/// Variables the shell sets to a plain name, never a path or a dot name: `tmp-$RANDOM`.
+const PLAIN_VARIABLES: &[&str] = &[
+    "RANDOM",
+    "SRANDOM",
+    "LINENO",
+    "SECONDS",
+    "PPID",
+    "UID",
+    "EUID",
+    "SHLVL",
+    "BASHPID",
+    "EPOCHSECONDS",
+    "EPOCHREALTIME",
+    "HOSTNAME",
+    "HOSTTYPE",
+    "OSTYPE",
+    "MACHTYPE",
+    "OPTIND",
+    "COLUMNS",
+    "LINES",
+];
+
+/// The places in `parts` of the parts a path keeps as its text folds, where those `unknown` marks
+/// name what the hook cannot know: a `..` steps back over the part before it, such a part or a
+/// spelled one, and a `.` or an empty part goes; the first part, and a `..` with nothing to step
+/// back over, stay. `None` where no unknown part folds away.
+fn folded_parts(parts: &[&str], unknown: &[bool]) -> Option<Vec<usize>> {
+    let mut kept: Vec<usize> = Vec::new();
+    let mut folds = false;
+    for (at, part) in parts.iter().enumerate() {
+        match *part {
+            "." | "" if at > 0 => {}
+            ".." => match kept.last() {
+                Some(&last) if last > 0 && parts[last] != ".." => {
+                    folds |= unknown.get(last).copied().unwrap_or(false);
+                    kept.pop();
+                }
+                _ => kept.push(at),
+            },
+            _ => kept.push(at),
+        }
+    }
+    folds.then_some(kept)
+}
+
+/// `raw`, a path, as its text folds where a `..` steps back over a part after the first that holds
+/// an expansion ([`folded_parts`]): whatever name that part gives, a folder the line makes there
+/// included, the `..` leads back from it (`~/x$(cat n.txt)/../.ssh` is `~/.ssh`). `None` where no
+/// such part folds away. The guards that read a path the hook cannot work out share it: the
+/// delete guard's any-name reading folds this way ([`any_name_texts`]), and the wallet guard calls
+/// it.
+pub(crate) fn folded_unknown(raw: &str) -> Option<String> {
+    let parts = path_parts(raw);
+    let unknown: Vec<bool> = parts
+        .iter()
+        .enumerate()
+        .map(|(at, part)| at > 0 && part.contains(['$', '`']))
+        .collect();
+    let kept = folded_parts(&parts, &unknown)?;
+    let kept: Vec<&str> = kept.iter().map(|&at| parts[at]).collect();
+    Some(match kept.join("/") {
+        text if !text.is_empty() => text,
+        _ if raw.starts_with('/') => "/".to_string(),
+        _ => ".".to_string(),
+    })
+}
+
+/// The parts of the path `text` between its slashes, a slash inside an expansion (`$(…)`, `${…}`,
+/// a backquoted command) kept in its part. A word's text has its quotes removed already.
+fn path_parts(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut depth, mut backquoted) = (0, 0usize, false);
+    let bytes = text.as_bytes();
+    for (at, &b) in bytes.iter().enumerate() {
+        match b {
+            b'`' => backquoted = !backquoted,
+            b'(' | b'{' if at > 0 && bytes[at - 1] == b'$' => depth += 1,
+            b'(' | b'{' if depth > 0 => depth += 1,
+            b')' | b'}' if depth > 0 => depth -= 1,
+            b'/' if depth == 0 && !backquoted => {
+                parts.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Whether the part `part` of a path holds an expansion the hook cannot work out that may give any
+/// text: a command substitution of a program other than one of [`PLAIN_OUTPUT`], or a variable the
+/// line gives such a value, tests, or a sourced file may set. Not one the shell sets to a plain name
+/// ([`PLAIN_VARIABLES`]), and not an unset one, where `${NAME:?}` stops the command.
+fn unknown_part(text: &str, scope: &Scope) -> bool {
+    let substitutions: Vec<&str> = text
+        .split("$(")
+        .skip(1)
+        .chain(text.split('`').skip(1).step_by(2))
+        .collect();
+    let variables: Vec<&str> = text
+        .split('$')
+        .skip(1)
+        .map(|rest| {
+            let rest = rest.strip_prefix('{').unwrap_or(rest);
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    if substitutions.is_empty() && variables.is_empty() {
+        return false;
+    }
+    let word = |text: String| Word {
+        text,
+        dynamic: true,
+        ..Word::default()
+    };
+    if !scope.texts(&word(text.to_string())).is_empty() {
+        return false;
+    }
+    let program = |code: &&str| {
+        let code = code.trim_start_matches(['"', '\'']);
+        shell::base_name(code.split_whitespace().next().unwrap_or(""))
+    };
+    let any_output = substitutions
+        .iter()
+        .any(|code| !PLAIN_OUTPUT.contains(&program(code).as_str()));
+    let any_value = variables.iter().any(|name| {
+        !PLAIN_VARIABLES.contains(name) && scope.texts(&word(format!("${{{name}}}"))).is_empty()
+    });
+    any_output || any_value
+}
+
+/// The part `part` with each expansion in it as `*`, the literal text beside it kept: the name it
+/// may be (`x$(cat n.txt)` is `x*`, `build-$(git rev-parse --short HEAD)` is `build-*`).
+fn starred(part: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(rest) = part.get(at..).filter(|rest| !rest.is_empty()) {
+        let closing = |open: u8, close: u8| {
+            let mut depth = 0usize;
+            for (i, &b) in rest.as_bytes().iter().enumerate().skip(1) {
+                if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+            }
+            rest.len()
+        };
+        let expansion = if rest.starts_with("$(") {
+            Some(closing(b'(', b')'))
+        } else if rest.starts_with("${") {
+            Some(closing(b'{', b'}'))
+        } else if let Some(code) = rest.strip_prefix('`') {
+            Some(code.find('`').map_or(rest.len(), |end| end + 2))
+        } else if let Some(name) = rest.strip_prefix('$') {
+            let len = name
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(name.len());
+            match len {
+                0 if name.starts_with(['?', '$', '!', '#', '@', '*', '-']) => Some(2),
+                0 => None,
+                len => Some(len + 1),
+            }
+        } else {
+            None
+        };
+        match expansion {
+            Some(len) => {
+                if !out.ends_with('*') {
+                    out.push('*');
+                }
+                at += len;
+            }
+            None => {
+                let c = rest.chars().next().unwrap_or_default();
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// The texts `word` stands for when a part of it after the first holds an expansion the hook cannot
+/// work out ([`unknown_part`]): that part as any name its literal text allows ([`starred`]), as a dot
+/// name where it may start with one (`.[!.]*`), and, made of expansions alone, as nothing (an empty
+/// print: `~/$(cat n.txt)` may be `~/`), each a pattern; with a `..` right after it, also as the
+/// folder the `..` steps back to, whatever the name. Empty where no such part does. A substitution
+/// that names all of a folder is for [`Scope::unknown_folder`].
+fn any_name_texts(word: &Word, scope: &Scope) -> Vec<targets::Text> {
+    let parts = path_parts(&word.text);
+    let unknown: Vec<bool> = parts
+        .iter()
+        .enumerate()
+        .map(|(at, part)| at > 0 && unknown_part(part, scope))
+        .collect();
+    if !unknown.contains(&true) {
+        return Vec::new();
+    }
+    // Each part as any name, as a dot name, and as nothing: the same for a known part.
+    let forms: Vec<[String; 3]> = parts
+        .iter()
+        .zip(&unknown)
+        .map(|(part, unknown)| {
+            if !unknown {
+                return [part.to_string(), part.to_string(), part.to_string()];
+            }
+            let any = starred(part);
+            let dot = match any.strip_prefix('*') {
+                Some(rest) => format!(".[!.]*{rest}"),
+                None => any.clone(),
+            };
+            let none = match any.as_str() {
+                "*" => String::new(),
+                _ => any.clone(),
+            };
+            [any, dot, none]
+        })
+        .collect();
+    // A `..` after such a part steps back from whatever name it gives, a folder the line itself
+    // may make included (`~/x$(mkdir -p ~/xz && echo z)/../*` is `~/*`), past spelled parts, `.`
+    // and empty ones too (`x$(…)/sub/../../.ssh`): also read as the text folds.
+    let folded = folded_parts(&parts, &unknown).map(|kept| {
+        let kept: Vec<&str> = kept.iter().map(|&at| forms[at][0].as_str()).collect();
+        // All of an absolute path folded away is the root.
+        match kept.join("/") {
+            text if text.is_empty() && parts.first() == Some(&"") => "/".to_string(),
+            text => text,
+        }
+    });
+    let texts = (0..3)
+        .map(|form| {
+            let parts = forms.iter().map(|forms| forms[form].as_str());
+            parts.collect::<Vec<_>>().join("/")
+        })
+        .chain(folded);
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for text in texts {
+        if seen.contains(&text) {
+            continue;
+        }
+        seen.push(text.clone());
+        let word = Word {
+            text,
+            dynamic: true,
+            splits: true,
+            quoted: false,
+        };
+        for mut text in scope.texts(&word) {
+            text.pattern = true;
+            out.push(text);
+        }
+    }
+    out
 }
 
 /// Whether `inner` is `outer` or below it. Not [`Path::starts_with`]: what resolving a path gives on
@@ -899,7 +1632,7 @@ fn within(inner: &Path, outer: &Path) -> bool {
 /// Whether the folder `name` (lowercase) directly in a home holds documents, or keys, a vault, a
 /// wallet or a browser profile by `credentials.list`. A folder with no more than a host's token
 /// (`~/.docker`, `~/.cargo`) does not: a login makes another.
-fn holds_stores(name: &str) -> bool {
+pub(crate) fn holds_stores(name: &str) -> bool {
     if DOCUMENT_DIRS
         .iter()
         .any(|d| name == *d || name.strip_prefix(d).is_some_and(|r| r.starts_with(" -")))
@@ -996,6 +1729,31 @@ fn files(dir: &Path, most: usize) -> Vec<PathBuf> {
 /// How git's log names what makes a commit.
 const MADE_HERE: &[&str] = &["commit", "cherry-pick", "revert", "am", "rebase", "filter-"];
 
+/// Where a command may run at worst once a `cd` took it beyond what can be placed: a home, the
+/// project (`start` where no root is known), the root. The lock guard reads a relative word there
+/// too, as the delete guard does (`crate::gates::locks`).
+pub(crate) fn worst_dirs_of(homes: &[PathBuf], root: Option<&Path>, start: &Path) -> Vec<PathBuf> {
+    let mut dirs = homes.to_vec();
+    dirs.push(root.unwrap_or(start).to_path_buf());
+    dirs.push(PathBuf::from("/"));
+    dirs
+}
+
+/// Whether `word`, for a command that sees `scope`, names all of a folder a command substitution
+/// the hook cannot work out names (`"$(cat d.txt)"`), or all of the folder a `cd` went into that
+/// way (`.`, `*`). The lock guard reads such a word the same way (`crate::gates::locks`).
+pub(crate) fn unknown_folder_all_of(word: &Word, scope: &Scope) -> bool {
+    if scope.unknown_folder(word) {
+        return true;
+    }
+    if !scope.in_unknown_folder() || word.text.starts_with('/') {
+        return false;
+    }
+    let parts = word.text.trim_end_matches('/').split('/');
+    let mut parts = parts.filter(|p| *p != ".");
+    parts.clone().next().is_none() || parts.all(leaves_nothing_out)
+}
+
 /// Whether a glob part matches every name, or every dot name: `*`, `.*`, `**`, `.[!.]*`, `..?*`.
 fn leaves_nothing_out(part: &str) -> bool {
     let mut rest = part;
@@ -1040,6 +1798,9 @@ fn main_checkout(root: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// Why a delete is refused, in one sentence.
 fn refusal(hit: &Hit, how: How) -> String {
+    if matches!(how, How::Move | How::Remove) {
+        return moved_refusal(hit, how);
+    }
     let what = if hit.all {
         format!("everything in {}", hit.kind.what())
     } else {
@@ -1056,6 +1817,29 @@ fn refusal(hit: &Hit, how: How) -> String {
              unset that is `{path}`, {what}; {instead}, or use the literal path."
         );
     }
+    // A name the hook cannot work out, where no other way to the place explains it better.
+    let explained = matches!(
+        hit.kind,
+        Kind::Unnamed
+            | Kind::Made
+            | Kind::AfterCd
+            | Kind::Unplaced
+            | Kind::Unlooked
+            | Kind::Keypair
+    );
+    if hit.any_name && !explained {
+        let loss = match hit.is_discard() {
+            true => "everything in the project but its git history, so what is not committed \
+                     would be lost"
+                .to_string(),
+            false => format!("{what}, which cannot be undone"),
+        };
+        return format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, where a part the hook cannot work \
+             out without running the line may be any name, a dot folder like `.ssh` included, so \
+             it may delete {loss}; spell the name out, or ask the user to run it."
+        );
+    }
     match how {
         How::Rsync if hit.is_discard() => format!(
             "safe-ai-skill delete guard: this mirrors onto `{shown}` with `--delete`, removing \
@@ -1067,10 +1851,21 @@ fn refusal(hit: &Hit, how: How) -> String {
              git history, so what is not committed would be lost; delete specific paths, or ask \
              the user to run it."
         ),
-        _ if hit.kind == Kind::Unnamed => format!(
+        _ if hit.kind == Kind::Unnamed && hit.all => format!(
             "safe-ai-skill delete guard: this deletes `{shown}`, all of a folder a command \
              substitution names, which the hook cannot work out without running it; spell the \
              folder out, or ask the user to run it."
+        ),
+        _ if hit.kind == Kind::Unnamed => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, a part named inside a folder a \
+             command substitution names, which the hook cannot work out without running it, and \
+             in the home or the project it removes what cannot be undone; spell the folder out, \
+             or ask the user to run it."
+        ),
+        _ if hit.kind == Kind::Unseen => format!(
+            "safe-ai-skill delete guard: this deletes `{shown}`, the name of a personal folder below \
+             one that a variable names which nothing in sight sets, and in the home it removes what \
+             cannot be undone; spell the folder out, or ask the user to run it."
         ),
         _ if hit.kind == Kind::Made => format!(
             "safe-ai-skill delete guard: this deletes through `{shown}`, which the line makes \
@@ -1114,12 +1909,64 @@ fn refusal(hit: &Hit, how: How) -> String {
              whatever the source lacks from {what}; mirror into a specific path inside it, or \
              ask the user to run it."
         ),
-        // A `find` that looks for `.git` has a name test.
-        How::Rm | How::Find | How::Unlink => format!(
+        // A `find` that looks for `.git` has a name test; a move's is told above.
+        How::Rm | How::Find | How::Unlink | How::Move | How::Remove => format!(
             "safe-ai-skill delete guard: this deletes `{shown}` recursively, {what}, which cannot \
              be undone; delete a specific path inside it, or ask the user to run it."
         ),
     }
+}
+
+/// Why a move away, or a copy that removes its sources, is refused, in one sentence.
+fn moved_refusal(hit: &Hit, how: How) -> String {
+    let what = if hit.all {
+        format!("everything in {}", hit.kind.what())
+    } else if hit.kind == Kind::Unnamed {
+        format!("a part named inside {}", hit.kind.what())
+    } else {
+        hit.kind.what().to_string()
+    };
+    let shown = &hit.shown;
+    let does = match how {
+        How::Remove => format!("removes `{shown}` once it is copied or archived"),
+        _ => format!("moves `{shown}` away"),
+    };
+    let explained = matches!(
+        hit.kind,
+        Kind::Unnamed | Kind::Made | Kind::AfterCd | Kind::Unplaced | Kind::Unlooked
+    );
+    let (place, instead) = match &hit.empty {
+        Some((name, path)) => (
+            format!("with `${name}` unset that is `{path}`, {what}"),
+            format!(
+                "write `${{{name}:?}}` so an unset variable stops the command, or use the \
+                 literal path"
+            ),
+        ),
+        None if hit.any_name && !explained && hit.kind != Kind::Keypair => (
+            format!(
+                "where a part the hook cannot work out without running the line may be any name, \
+                 a dot folder like `.ssh` included, so it may be {what}"
+            ),
+            "spell the name out, or ask the user to run it".to_string(),
+        ),
+        None => (
+            what,
+            match (hit.kind, how) {
+                (Kind::Keypair, _) => "ask the user to move it if it should go".to_string(),
+                (Kind::Made, _) => "make the link and move as separate commands, so the move \
+                                    can be checked where the link leads"
+                    .to_string(),
+                (_, _) if explained => "spell the folder out, or ask the user to run it".into(),
+                (_, How::Remove) => "keep the sources, or ask the user to run it".to_string(),
+                _ => "move specific files inside it, or ask the user to run it".to_string(),
+            },
+        ),
+    };
+    format!(
+        "safe-ai-skill delete guard: this {does}, {place}, which counts as deleting it, since a \
+         later delete where it goes cannot be tied back to it; {instead}."
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1128,6 +1975,10 @@ enum How {
     Find,
     Rsync,
     Unlink,
+    /// A move away ([`mover`]).
+    Move,
+    /// A copy or an archive that removes its sources ([`mover`]).
+    Remove,
 }
 
 /// `rm` with `args`: its targets, when recursive.
@@ -1136,7 +1987,10 @@ fn rm(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
     if !recursive {
         return None;
     }
-    let hits = operands.iter().filter_map(|w| places.target(w, scope));
+    let hits = operands.iter().filter_map(|w| {
+        let hit = places.target(w, scope, Act::Delete);
+        hit.or_else(|| places.below_unseen(w, scope))
+    });
     hits.min_by_key(Hit::rank)
 }
 
@@ -1162,6 +2016,351 @@ fn rm_operands(args: &[Word]) -> (bool, Vec<&Word>) {
         }
     }
     (recursive, operands)
+}
+
+/// How `cmd` takes what it names away from where it is, and what it takes: `mv`, a move to the
+/// trash or to a remote (`rclone move`), and a copy or an archive that removes its sources
+/// (`rsync --remove-source-files`, `tar --remove-files`, `zip -m`, `7z a -sdel`). A
+/// `find … -exec mv` is [`find`]'s.
+fn mover(cmd: &SimpleCommand) -> Option<(How, Vec<Word>)> {
+    let words = match cmd.program().as_str() {
+        "busybox" | "toybox" => cmd.words.get(1..)?,
+        _ => &cmd.words[..],
+    };
+    let (first, args) = words.split_first()?;
+    let (how, sources) = match shell::base_name(&first.text).as_str() {
+        "mv" | "gmv" => (How::Move, mv_sources(args)),
+        "trash" | "trash-put" => (How::Move, plain_operands(args)),
+        "gio" => match args.split_first() {
+            Some((verb, rest)) if verb.text == "trash" => (How::Move, plain_operands(rest)),
+            _ => return None,
+        },
+        "rclone" => (How::Move, rclone_sources(args)),
+        "rsync" => (How::Remove, rsync_sources(args)),
+        "tar" | "gtar" | "bsdtar" => (How::Remove, tar_sources(args)),
+        "zip" => (How::Remove, zip_sources(args)),
+        "7z" | "7za" | "7zz" | "7zr" => (How::Remove, sevenzip_sources(args)),
+        _ => return None,
+    };
+    (!sources.is_empty()).then_some((how, sources))
+}
+
+/// The worst hit of the `sources` a command takes away ([`mover`]): each read as a recursive
+/// delete's target, of what a move loses, and a file that holds a keypair.
+fn moved(sources: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> Option<Hit> {
+    let hits = sources
+        .iter()
+        .filter_map(|w| places.target(w, scope, Act::Move));
+    hits.min_by_key(Hit::rank).or_else(|| {
+        let operands: Vec<&Word> = sources.iter().collect();
+        keypair_read(&operands, scope, places, reads, true)
+    })
+}
+
+/// The words of `args` that are no options: all of them after `--`.
+fn plain_operands(args: &[Word]) -> Vec<Word> {
+    let mut after_dd = false;
+    let mut operands = Vec::new();
+    for word in args {
+        match word.text.as_str() {
+            "--" if !after_dd => after_dd = true,
+            t if !after_dd && t.starts_with('-') && t != "-" => {}
+            _ => operands.push(word.clone()),
+        }
+    }
+    operands
+}
+
+/// The sources of `mv` with `args`: its operands but the last, or all of them with a target
+/// directory given (`-t DIR`, `--target-directory=DIR`).
+fn mv_sources(args: &[Word]) -> Vec<Word> {
+    let mut operands = Vec::new();
+    let (mut into, mut after_dd) = (false, false);
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let t = word.text.as_str();
+        if after_dd || !t.starts_with('-') || t == "-" {
+            operands.push(word.clone());
+            continue;
+        }
+        match t {
+            "--" => after_dd = true,
+            "--target-directory" => {
+                into = true;
+                words.next();
+            }
+            "--suffix" => {
+                words.next();
+            }
+            _ if t.starts_with("--") => into |= t.starts_with("--target-directory="),
+            // In a cluster, `t` and `S` take the rest of it, or the next word.
+            _ => {
+                let letters = &t[1..];
+                if let Some(at) = letters.find(['t', 'S']) {
+                    into |= letters[at..].starts_with('t');
+                    if at + 1 == letters.len() {
+                        words.next();
+                    }
+                }
+            }
+        }
+    }
+    if !into {
+        operands.pop();
+    }
+    operands
+}
+
+/// The local sources of `rsync --remove-source-files` with `args`, which it removes once they are
+/// copied.
+fn rsync_sources(args: &[Word]) -> Vec<Word> {
+    let removes = |t: &str| matches!(t, "--remove-source-files" | "--remove-sent-files");
+    if !args.iter().any(|w| removes(&w.text)) || rsync_dry(args) {
+        return Vec::new();
+    }
+    let operands = rsync_operands(args);
+    let Some((_, sources)) = operands.split_last() else {
+        return Vec::new();
+    };
+    let local = sources.iter().filter(|w| !is_remote(&w.text));
+    local.map(|w| (*w).clone()).collect()
+}
+
+/// The long options of GNU tar that take the next word as their value.
+const TAR_VALUE_OPTIONS: &[&str] = &[
+    "--file",
+    "--files-from",
+    "--exclude",
+    "--exclude-from",
+    "--transform",
+    "--xform",
+    "--use-compress-program",
+    "--listed-incremental",
+    "--newer",
+    "--newer-mtime",
+    "--after-date",
+    "--label",
+    "--format",
+    "--blocking-factor",
+    "--record-size",
+    "--owner",
+    "--group",
+    "--mode",
+    "--mtime",
+    "--suffix",
+    "--tape-length",
+    "--starting-file",
+    "--info-script",
+    "--new-volume-script",
+    "--volno-file",
+    "--index-file",
+    "--rsh-command",
+    "--rmt-command",
+    "--to-command",
+    "--strip-components",
+];
+
+/// The members of `tar --remove-files` with `args`, which it removes once they are archived; one
+/// after `-C DIR` in that folder. Not those a list names (`-T list`).
+fn tar_sources(args: &[Word]) -> Vec<Word> {
+    if !args.iter().any(|w| w.text == "--remove-files") {
+        return Vec::new();
+    }
+    let mut members = Vec::new();
+    let mut dir: Option<Word> = None;
+    // The letters of a cluster that wait for their value, in order.
+    let mut wanted: std::collections::VecDeque<char> = std::collections::VecDeque::new();
+    let mut after_dd = false;
+    for (at, word) in args.iter().enumerate() {
+        let t = word.text.as_str();
+        if let Some(letter) = wanted.pop_front() {
+            if letter == 'C' {
+                dir = Some(word.clone());
+            }
+            continue;
+        }
+        if after_dd {
+            members.push(in_dir(dir.as_ref(), word));
+            continue;
+        }
+        if t == "--" {
+            after_dd = true;
+            continue;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            match long.split_once('=') {
+                Some(("directory", value)) => dir = Some(Word::spelled(value)),
+                Some(_) => {}
+                None if long == "directory" => wanted.push_back('C'),
+                None if TAR_VALUE_OPTIONS.contains(&t) => wanted.push_back('-'),
+                None => {}
+            }
+            continue;
+        }
+        // The first word is a cluster with or without its dash (`czf`), a later one with it.
+        let letters = match t.strip_prefix('-') {
+            Some(letters) if !letters.is_empty() => letters,
+            None if at == 0 => t,
+            _ => {
+                members.push(in_dir(dir.as_ref(), word));
+                continue;
+            }
+        };
+        for (i, letter) in letters.char_indices() {
+            if !"fCTXbHVgNILKF".contains(letter) {
+                continue;
+            }
+            let rest = &letters[i + letter.len_utf8()..];
+            // With its dash, the rest of the cluster is its value (`-C/srv`).
+            if t.starts_with('-') && !rest.is_empty() {
+                if letter == 'C' {
+                    dir = Some(Word::spelled(rest));
+                }
+                break;
+            }
+            wanted.push_back(letter);
+        }
+    }
+    members
+}
+
+/// `word`, a member of an archive after `-C dir`, as the path it names.
+fn in_dir(dir: Option<&Word>, word: &Word) -> Word {
+    match dir {
+        Some(dir) if !word.text.starts_with(['/', '~']) => Word {
+            text: format!("{}/{}", dir.text.trim_end_matches('/'), word.text),
+            dynamic: dir.dynamic || word.dynamic,
+            splits: dir.splits || word.splits,
+            quoted: dir.quoted || word.quoted,
+        },
+        _ => word.clone(),
+    }
+}
+
+/// The files `zip -m` (`--move`) with `args` removes once they are in the archive: its operands
+/// after the archive's, not the patterns `-x` and `-i` list.
+fn zip_sources(args: &[Word]) -> Vec<Word> {
+    let cluster = |t: &str| {
+        t.strip_prefix('-')
+            .is_some_and(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    let moves = |t: &str| t == "--move" || (cluster(t) && t.contains('m'));
+    if !args.iter().any(|w| moves(&w.text)) {
+        return Vec::new();
+    }
+    const VALUES: &[&str] = &[
+        "-b",
+        "-n",
+        "-t",
+        "-tt",
+        "-P",
+        "-Z",
+        "-s",
+        "-O",
+        "--temp-path",
+        "--suffixes",
+        "--from-date",
+        "--before-date",
+        "--password",
+        "--compression-method",
+        "--split-size",
+        "--output-file",
+    ];
+    let mut operands = Vec::new();
+    let (mut skip, mut listing) = (false, false);
+    for word in args {
+        let t = word.text.as_str();
+        if skip {
+            skip = false;
+            continue;
+        }
+        if t.starts_with('-') && t != "-" {
+            listing = matches!(t, "-x" | "-i" | "--exclude" | "--include");
+            skip = VALUES.contains(&t);
+            continue;
+        }
+        if !listing {
+            operands.push(word.clone());
+        }
+    }
+    operands.into_iter().skip(1).collect()
+}
+
+/// The files `7z a -sdel` with `args` removes once they are in the archive.
+fn sevenzip_sources(args: &[Word]) -> Vec<Word> {
+    if !args.iter().any(|w| w.text.eq_ignore_ascii_case("-sdel")) {
+        return Vec::new();
+    }
+    let operands: Vec<&Word> = args.iter().filter(|w| !w.text.starts_with('-')).collect();
+    match operands.split_first() {
+        Some((command, rest)) if matches!(command.text.as_str(), "a" | "u") => {
+            rest.iter().skip(1).map(|w| (*w).clone()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The flags of `rclone` that take the next word as their value.
+const RCLONE_VALUE_FLAGS: &[&str] = &[
+    "--config",
+    "--exclude",
+    "--include",
+    "--filter",
+    "--exclude-from",
+    "--include-from",
+    "--filter-from",
+    "--files-from",
+    "--files-from-raw",
+    "--backup-dir",
+    "--suffix",
+    "--log-file",
+    "--log-level",
+    "--transfers",
+    "--checkers",
+    "--bwlimit",
+    "--min-age",
+    "--max-age",
+    "--min-size",
+    "--max-size",
+    "--max-depth",
+    "--compare-dest",
+    "--copy-dest",
+    "--order-by",
+    "--max-transfer",
+    "--retries",
+    "--timeout",
+    "--contimeout",
+    "--stats",
+    "--user-agent",
+];
+
+/// The local sources of `rclone move` or `rclone moveto` with `args`, which it removes once they
+/// are copied.
+fn rclone_sources(args: &[Word]) -> Vec<Word> {
+    let mut operands: Vec<&Word> = Vec::new();
+    let (mut skip, mut dry) = (false, false);
+    for word in args {
+        let t = word.text.as_str();
+        if skip {
+            skip = false;
+            continue;
+        }
+        if t.starts_with('-') && t != "-" {
+            dry |= matches!(t, "--dry-run" | "-n");
+            skip = RCLONE_VALUE_FLAGS.contains(&t);
+            continue;
+        }
+        operands.push(word);
+    }
+    match operands.split_first() {
+        Some((verb, [sources @ .., _]))
+            if !dry && matches!(verb.text.as_str(), "move" | "moveto") =>
+        {
+            let local = sources.iter().filter(|w| !is_remote(&w.text));
+            local.map(|w| (*w).clone()).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The sizes of a file read to tell whether it holds a Solana keypair, known from a stat before it is
@@ -1213,64 +2412,78 @@ fn glob_entries() -> usize {
 /// a target in a temporary folder outside the project, and a link, which the delete removes and
 /// not what it points to, are not. Past the bounds ([`KEYPAIR_GLOB_ENTRIES`], [`MAX_KEYPAIR_READS`],
 /// [`MAX_KEYPAIR_PARSES`]), what is left is unread.
-fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> Option<Hit> {
+fn keypair(operands: &[&Word], scope: &Scope, places: &Places, reads: &mut Reads) -> Option<Hit> {
+    keypair_read(operands, scope, places, reads, false)
+}
+
+/// [`keypair`]; `quiet` for a move away ([`moved`]): what would be left unread makes it open none of
+/// a pattern's matches and say nothing, as a copy of them does, where a delete is asked about.
+fn keypair_read(
+    operands: &[&Word],
+    scope: &Scope,
+    places: &Places,
+    reads: &mut Reads,
+    quiet: bool,
+) -> Option<Hit> {
     if reads.unread {
         return None;
     }
-    let (_, operands) = rm_operands(args);
     // Where the shell and the system have the command ([`Scope::dirs`]); where a `cd` took it
     // beyond what can be placed, a relative path also as in each folder that could be at worst.
     let placed = scope.dirs();
     let worst = places.worst_dirs();
-    for word in operands {
+    for &word in operands {
         for text in scope.texts(word) {
             let named = text.text.as_str();
             if named.ends_with('/') {
                 continue;
             }
             let pattern = text.pattern && targets::is_pattern(named);
-            // A `..` after a name that is not there yet may lead anywhere, to a key too, and so may
-            // a part that is not there yet on a line that makes links.
-            if let Some((_, over_cap)) = scope.unplaced_of(&text) {
-                return Some(Hit::unplaced(&word.text, over_cap));
-            }
             let unplaced = scope.unplaced_dir() && is_relative(named);
             let anywhere = worst.iter().filter(|_| unplaced).map(|d| Some(d.as_path()));
             let dirs: Vec<Option<&Path>> = placed.iter().copied().chain(anywhere).collect();
-            let made = dirs
-                .iter()
-                .find_map(|dir| text.made_part(*dir, &places.links));
-            if let Some(part) = made {
-                return Some(Hit::made(&part));
+            // Through a link the line makes, the file where it leads.
+            let mut led = Vec::new();
+            for dir in &dirs {
+                if let Some(hit) = places.led_files(&word.text, &text, scope, *dir, &mut led, 0) {
+                    return Some(hit);
+                }
             }
             // What lies in a temporary folder, outside the project, the session can make again, as
             // for a recursive delete: neither listed nor read. Both ways a `..` can be taken.
             let temp = |path: &Path| places.is_temp(path) && !places.in_project(path);
-            let readings: Vec<PathBuf> = dirs
+            let here = dirs.iter().map(|dir| (named, *dir));
+            let names: Vec<(&str, Option<&Path>)> = here
+                .chain(led.iter().map(|path| (path.as_str(), None)))
+                .collect();
+            let readings: Vec<PathBuf> = names
                 .iter()
-                .flat_map(|dir| targets::readings(named, *dir))
+                .flat_map(|(named, dir)| targets::readings(named, *dir))
                 .collect();
             if !readings.is_empty() && readings.iter().all(|path| temp(path)) {
                 continue;
             }
+            let mut complete = true;
             let paths = match pattern {
                 true => {
                     let mut found = Vec::new();
-                    for dir in &dirs {
-                        let (more, complete) = targets::matches_within(named, *dir, glob_entries());
-                        reads.unread |= !complete;
+                    for (named, dir) in &names {
+                        let (more, all) = targets::matches_within(named, *dir, glob_entries());
+                        complete &= all;
                         found.extend(more);
                     }
                     found
                 }
                 false => readings,
             };
+            let paths: Vec<PathBuf> = paths.into_iter().filter(|p| may_hold_keypair(p)).collect();
+            if quiet && (!complete || reads.done + paths.len() > MAX_KEYPAIR_READS) {
+                continue;
+            }
+            reads.unread |= !complete;
             for path in paths {
-                if !may_hold_keypair(&path) {
-                    continue;
-                }
                 if reads.done >= MAX_KEYPAIR_READS || reads.parsed >= MAX_KEYPAIR_PARSES {
-                    reads.unread = true;
+                    reads.unread |= !quiet;
                     return None;
                 }
                 reads.done += 1;
@@ -1294,6 +2507,7 @@ fn keypair(args: &[Word], scope: &Scope, places: &Places, reads: &mut Reads) -> 
                     false => word.text.clone(),
                 };
                 return Some(Hit {
+                    any_name: false,
                     shown,
                     kind: Kind::Keypair,
                     all: false,
@@ -1474,6 +2688,20 @@ pub(crate) fn temp_outside_project(path: &Path, cwd: &Path) -> bool {
     places.is_temp(path) && !places.in_project(path) && !in_home
 }
 
+/// Whether the folder `path`, directly in a home, is one the delete guard keeps for `session`
+/// ([`Places::home_child`]): one that holds documents, keys or settings, work, or another of the
+/// user's folders, not one the session could make again (made within the last day, a build folder,
+/// a clone nothing was committed to). The lock guard keeps the same, by this one reading
+/// (`crate::gates::locks`).
+pub(crate) fn kept_home_folder(path: &Path, session: &Session) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+        return false;
+    };
+    Places::new(session)
+        .home_child(path, &name, false)
+        .is_some()
+}
+
 /// `word` with the temporary folder's variable that leads it (`$TMPDIR`, `"${TMP}"`,
 /// `${TEMP:-/tmp}`) replaced by each value it may hold here ([`shell::temp_readings`]): its value,
 /// Claude Code's temporary folders for `TMPDIR`, and where it may be unset its default or nothing,
@@ -1633,9 +2861,9 @@ fn holds_keypair(text: &str) -> bool {
     bytes.len() == 64 && crate::redact::is_keypair_bytes(&bytes)
 }
 
-/// `find` with `args`: its start points when it deletes all it finds there, and the `.git` it finds by
-/// name.
-fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
+/// `find` with `args`: its start points when it deletes all it finds there, or moves it away, and
+/// the `.git` it finds by name; with how it does so.
+fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<(Hit, How)> {
     let mut i = 0;
     // `-H` or `-L` takes a start point that is a link as what it points to; the last of `-H`,
     // `-L` and `-P` counts.
@@ -1666,9 +2894,11 @@ fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
         .iter()
         .map(|w| w.text.as_str())
         .collect();
-    if !deletes(&expr) {
-        return None;
-    }
+    let (act, how) = match () {
+        _ if acts(&expr, Act::Delete) => (Act::Delete, How::Find),
+        _ if acts(&expr, Act::Move) => (Act::Move, How::Move),
+        _ => return None,
+    };
     // `-follow` is `-L` spelled in the expression.
     let follows = follows || expr.contains(&"-follow");
     let dot = Word {
@@ -1679,25 +2909,30 @@ fn find(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
         true => vec![&dot],
         false => starts,
     };
-    if narrowed(&expr) {
+    if narrowed(&expr, act) {
         let mut hits = starts
             .iter()
-            .filter_map(|w| places.git_found(w, &expr, scope));
-        return hits.next();
+            .filter_map(|w| places.git_found(w, &expr, scope))
+            .filter(|hit| act.loses(hit.kind));
+        return hits.next().map(|hit| (hit, how));
     }
     // One that deletes by age keeps what is new: a log or backup rotation.
     let by_age = expr
         .windows(2)
         .any(|w| AGE_TESTS.contains(&w[0]) && w[1].starts_with('+'));
-    starts
+    let hit = starts
         .iter()
-        .filter_map(|word| places.target_as(word, scope, follows))
+        .filter_map(|word| {
+            let hit = places.target_as(word, scope, follows, act);
+            hit.or_else(|| (act == Act::Delete).then(|| places.below_unseen(word, scope))?)
+        })
         .filter(|hit| !(by_age && hit.kind.is_one_folder()))
         .map(|hit| Hit {
             keeps_git: leaves_git_out(&expr) && places.has_git(),
             ..hit
         })
-        .min_by_key(Hit::rank)
+        .min_by_key(Hit::rank);
+    hit.map(|hit| (hit, how))
 }
 
 /// Whether `letters` are options a `find` takes before its start points.
@@ -1723,7 +2958,8 @@ fn leaves_git_out(expr: &[&str]) -> bool {
 /// (`-name .git`, `-path '*/.git/*'`).
 fn names_git(expr: &[&str]) -> bool {
     let is_git = |part: &str| {
-        part.contains("git") && glob::Pattern::new(part).is_ok_and(|p| p.matches(".git"))
+        (part.contains("git") || part.starts_with(".g"))
+            && glob::Pattern::new(part).is_ok_and(|p| p.matches(".git"))
     };
     let only_files = expr.windows(2).any(|w| w[0] == "-type" && w[1] != "d");
     !only_files
@@ -1736,43 +2972,37 @@ fn names_git(expr: &[&str]) -> bool {
         })
 }
 
-/// Whether a `find` expression deletes: `-delete`, or a program that does ([`removes`]).
-fn deletes(expr: &[&str]) -> bool {
-    (0..expr.len()).any(|i| deletes_at(expr, i))
+/// Whether a `find` expression does `act`: deletes with `-delete`, or runs a program that does it
+/// ([`Act::by`]).
+fn acts(expr: &[&str], act: Act) -> bool {
+    (0..expr.len()).any(|i| acts_at(expr, i, act))
 }
 
-/// Whether the action at `i` of a `find` expression deletes, itself or through a shell's script.
-fn deletes_at(expr: &[&str], i: usize) -> bool {
+/// Whether the action at `i` of a `find` expression does `act`, itself or through a shell's script.
+fn acts_at(expr: &[&str], i: usize, act: Act) -> bool {
     let rest = expr.get(i + 1..).unwrap_or_default();
     let run = || {
         rest.iter()
             .take_while(|t| !matches!(**t, ";" | "\\;" | "+"))
     };
     match expr.get(i) {
-        Some(&"-delete") => true,
+        Some(&"-delete") => act == Act::Delete,
         Some(t) if is_exec(t) => rest.first().is_some_and(|program| {
-            let script = |t: &&str| t.contains(' ') && deletes_in(t);
-            removes(program) || run().any(script)
+            let script = |t: &&str| t.contains(' ') && acts_in(t, act);
+            act.by(program) || run().any(script)
         }),
         _ => false,
     }
 }
 
-/// Whether the script `text` runs a program that deletes.
-fn deletes_in(text: &str) -> bool {
+/// Whether the script `text` runs a program that does `act`.
+fn acts_in(text: &str, act: Act) -> bool {
     let commands = shell::parse(text).commands;
-    commands.iter().any(|c| removes(&c.program()))
+    commands.iter().any(|c| act.by(&c.program()))
 }
 
 fn is_exec(t: &str) -> bool {
     matches!(t, "-exec" | "-execdir" | "-ok" | "-okdir")
-}
-
-fn removes(program: &str) -> bool {
-    matches!(
-        shell::base_name(program).as_str(),
-        "rm" | "unlink" | "shred" | "srm" | "grm"
-    )
 }
 
 /// Programs a `find` runs as a test of its own (`-exec grep -q x {} \; -delete`).
@@ -1781,14 +3011,14 @@ const TESTERS: &[&str] = &[
     "jq", "perl", "python", "python3",
 ];
 
-/// Whether something narrows every alternative of a `find` expression that deletes, before it does:
-/// a name test with a part of its own, `-empty`, `-size 0`, `-inum`, links, pipes or sockets only, or a
-/// program that tests ([`TESTERS`]).
-fn narrowed(expr: &[&str]) -> bool {
+/// Whether something narrows every alternative of a `find` expression that does `act`, before it
+/// does: a name test with a part of its own, `-empty`, `-size 0`, `-inum`, links, pipes or sockets
+/// only, or a program that tests ([`TESTERS`]).
+fn narrowed(expr: &[&str], act: Act) -> bool {
     alternatives(expr)
         .iter()
-        .filter(|alt| deletes(alt) || alt.iter().any(|t| is_open(t)))
-        .all(|alt| alternative_narrowed(alt))
+        .filter(|alt| acts(alt, act) || alt.iter().any(|t| is_open(t)))
+        .all(|alt| alternative_narrowed(alt, act))
 }
 
 fn is_open(t: &str) -> bool {
@@ -1819,9 +3049,9 @@ fn alternatives<'a>(expr: &[&'a str]) -> Vec<Vec<&'a str>> {
     out
 }
 
-/// Whether one alternative is narrowed before it deletes: by a test of its own that is not negated, or
-/// by a parenthesised group whose alternatives all are.
-fn alternative_narrowed(alt: &[&str]) -> bool {
+/// Whether one alternative is narrowed before it does `act`: by a test of its own that is not
+/// negated, or by a parenthesised group whose alternatives all are.
+fn alternative_narrowed(alt: &[&str], act: Act) -> bool {
     let mut i = 0;
     let mut negated = false;
     while let Some(t) = alt.get(i) {
@@ -1846,17 +3076,21 @@ fn alternative_narrowed(alt: &[&str]) -> bool {
                 j += 1;
             }
             let group = &alt[i + 1..j.min(alt.len())];
-            if !negated && alternatives(group).iter().all(|g| alternative_narrowed(g)) {
+            if !negated
+                && alternatives(group)
+                    .iter()
+                    .all(|g| alternative_narrowed(g, act))
+            {
                 return true;
             }
-            if deletes(group) {
+            if acts(group, act) {
                 return false;
             }
             negated = false;
             i = j + 1;
             continue;
         }
-        if deletes_at(alt, i) {
+        if acts_at(alt, i, act) {
             return false;
         }
         if is_exec(t) {
@@ -1896,58 +3130,16 @@ fn has_part(pattern: &str) -> bool {
 
 /// `rsync` with `args`: its destination, when a `--delete…` flag is given.
 fn rsync(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
-    let dry = |t: &str| t == "--dry-run" || (short_cluster(t) && t.contains('n'));
     let deletes = |t: &str| t == "--del" || t.starts_with("--delete");
-    if !args.iter().any(|w| deletes(&w.text)) || args.iter().any(|w| dry(&w.text)) {
+    if !args.iter().any(|w| deletes(&w.text)) || rsync_dry(args) {
         return None;
     }
-    let value_flags = [
-        "-e",
-        "--rsh",
-        "-f",
-        "--filter",
-        "--exclude",
-        "--include",
-        "--exclude-from",
-        "--include-from",
-        "--files-from",
-        "-T",
-        "--temp-dir",
-        "--partial-dir",
-        "--backup-dir",
-        "--log-file",
-        "--chmod",
-        "--chown",
-        "--rsync-path",
-        "-B",
-        "--compare-dest",
-        "--copy-dest",
-        "--link-dest",
-        "--password-file",
-        "--port",
-        "--timeout",
-        "--bwlimit",
-    ];
-    let mut operands: Vec<&Word> = Vec::new();
-    let mut i = 0;
-    while let Some(w) = args.get(i) {
-        let t = w.text.as_str();
-        if t.starts_with('-') && t != "-" {
-            i += if value_flags.contains(&t) { 2 } else { 1 };
-            continue;
-        }
-        operands.push(w);
-        i += 1;
-    }
+    let operands = rsync_operands(args);
     if operands.len() < 2 {
         return None;
     }
     let dest = operands.last()?;
-    let remote = dest
-        .text
-        .split_once(':')
-        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'));
-    if remote {
+    if is_remote(&dest.text) {
         return None;
     }
     // `--exclude .git`, `--exclude={.git,dist}`, `--filter='P .git'`, and `-C`, which knows it.
@@ -1973,18 +3165,88 @@ fn rsync(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
     if scope.unknown_folder(&whole) {
         return Some(Hit::unnamed(&dest.text));
     }
-    let texts = scope.texts(&whole).into_iter().map(|text| Text {
+    // Mirrored into, a folder named inside such a one is emptied as a delete of it.
+    if let Some(rest) = scope.unknown_folder_rest(&whole) {
+        let rest = format!("{}/", rest.trim_end_matches('/'));
+        return places
+            .inside_unnamed(&rest, &dest.text, scope, Act::Delete)
+            .then(|| Hit::in_unnamed(&dest.text));
+    }
+    // A destination the hook cannot work out reads as each name its parts may give.
+    let mut texts = scope.texts(&whole);
+    if texts.is_empty() {
+        texts = any_name_texts(&whole, scope);
+    }
+    let texts = texts.into_iter().map(|text| Text {
         text: format!("{}/", text.text.trim_end_matches('/')),
         ..text
     });
     texts
-        .filter_map(|text| places.hit(&dest.text, &text, scope))
+        .filter_map(|text| places.hit(&dest.text, &text, scope, Act::Delete))
         .filter(|hit| !hit.kind.is_one_folder())
         .map(|hit| Hit {
             keeps_git: excludes_git && places.has_git(),
             ..hit
         })
         .min_by_key(Hit::rank)
+}
+
+/// The flags of `rsync` that take the next word as their value.
+const RSYNC_VALUE_FLAGS: &[&str] = &[
+    "-e",
+    "--rsh",
+    "-f",
+    "--filter",
+    "--exclude",
+    "--include",
+    "--exclude-from",
+    "--include-from",
+    "--files-from",
+    "-T",
+    "--temp-dir",
+    "--partial-dir",
+    "--backup-dir",
+    "--log-file",
+    "--chmod",
+    "--chown",
+    "--rsync-path",
+    "-B",
+    "--compare-dest",
+    "--copy-dest",
+    "--link-dest",
+    "--password-file",
+    "--port",
+    "--timeout",
+    "--bwlimit",
+];
+
+/// Whether `rsync` with `args` only shows what it would do.
+fn rsync_dry(args: &[Word]) -> bool {
+    let dry = |t: &str| t == "--dry-run" || (short_cluster(t) && t.contains('n'));
+    args.iter().any(|w| dry(&w.text))
+}
+
+/// The operands of `rsync` with `args`: its sources and, last, its destination.
+fn rsync_operands(args: &[Word]) -> Vec<&Word> {
+    let mut operands: Vec<&Word> = Vec::new();
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        if t.starts_with('-') && t != "-" {
+            i += if RSYNC_VALUE_FLAGS.contains(&t) { 2 } else { 1 };
+            continue;
+        }
+        operands.push(w);
+        i += 1;
+    }
+    operands
+}
+
+/// Whether `text` names a path on another host (`host:path`, `rsync://…`), or a remote's
+/// (`remote:path`).
+fn is_remote(text: &str) -> bool {
+    text.split_once(':')
+        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
 }
 
 /// Whether `text` is a cluster of one-letter options (`-avn`).
@@ -2313,8 +3575,9 @@ mod tests {
             let mut result = Vec::new();
             targets::walk(&shell::parse(command), start, &mut |cmd, _, scope| {
                 if let Some((How::Rm, args)) = deleter(cmd) {
+                    let operands = rm_operands(args).1;
                     let hit = rm(args, scope, places)
-                        .or_else(|| keypair(args, scope, places, &mut Reads::default()));
+                        .or_else(|| keypair(&operands, scope, places, &mut Reads::default()));
                     result.push(hit.map(|h| h.kind));
                 }
             });
@@ -2500,9 +3763,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The fold other guards share ([`folded_unknown`]): a `..` steps back over a part with an
+    /// expansion after the first, past spelled, `.` and empty parts too.
+    #[test]
+    fn a_dotdot_after_a_part_with_an_expansion_folds_as_text() {
+        for (raw, folded) in [
+            ("~/x$(cat n.txt)/../.ssh", Some("~/.ssh")),
+            ("~/x$(cat n.txt)/sub/../../.ssh", Some("~/.ssh")),
+            ("~/x$(cat n.txt)/y`cat m.txt`/../../.ssh", Some("~/.ssh")),
+            ("\"$HOME\"/x$N/./../Documents", Some("\"$HOME\"/Documents")),
+            ("/x$(cat n.txt)/..", Some("/")),
+            ("./x$(cat n.txt)/..", Some(".")),
+            ("$(cat d.txt)/..", None),
+            ("build/$(cat t.txt)", None),
+            ("~/.ssh/../x", None),
+        ] {
+            assert_eq!(folded_unknown(raw).as_deref(), folded, "{raw}");
+        }
+    }
+
     #[test]
     fn find_narrowing() {
-        let n = |e: &str| narrowed(&e.split_whitespace().collect::<Vec<_>>());
+        let n = |e: &str| narrowed(&e.split_whitespace().collect::<Vec<_>>(), Act::Delete);
         assert!(n("-name *.pyc -delete"));
         assert!(n("-type d -name node_modules -prune -exec rm -rf {} +"));
         assert!(n("( -name a -o -name b ) -delete"));
@@ -2518,26 +3800,29 @@ mod tests {
         assert!(n("-inum 123 -exec rm -i {} ;"));
         assert!(n("-type f -exec grep -q AUTOGENERATED {} ; -delete"));
         assert!(!n("-type f -exec ls {} ; -delete"));
-        assert!(!narrowed(&[
-            "-exec",
-            "sh",
-            "-c",
-            "rm -rf \"$@\"",
-            "_",
-            "{}",
-            "+"
-        ]));
-        assert!(narrowed(&[
-            "-name",
-            "dist",
-            "-exec",
-            "sh",
-            "-c",
-            "rm -rf \"$@\"",
-            "_",
-            "{}",
-            "+"
-        ]));
+        assert!(!narrowed(
+            &["-exec", "sh", "-c", "rm -rf \"$@\"", "_", "{}", "+"],
+            Act::Delete
+        ));
+        assert!(narrowed(
+            &[
+                "-name",
+                "dist",
+                "-exec",
+                "sh",
+                "-c",
+                "rm -rf \"$@\"",
+                "_",
+                "{}",
+                "+"
+            ],
+            Act::Delete
+        ));
+        // A move is narrowed the same way.
+        let m = |e: &str| narrowed(&e.split_whitespace().collect::<Vec<_>>(), Act::Move);
+        assert!(m("-name *.pdf -exec mv {} d/ ;"));
+        assert!(!m("-type f -exec mv {} d/ ;"));
+        assert!(!m("-mindepth 1 -exec mv -t d {} +"));
         assert!(!n("-delete -name *.log"));
         assert!(!n("-exec rm {} ; -name *.log"));
         assert!(!n("-path ./* -delete"));
@@ -2656,7 +3941,9 @@ mod tests {
             main: Some((PathBuf::from("/srv/main"), PathBuf::from("/srv/main/.git"))),
             temp: Some(PathBuf::from("/home/u/scratch")),
             now: SystemTime::now(),
-            links: targets::LineLinks::default(),
+            links: targets::LinksByThen::default(),
+            dots: std::cell::Cell::new(false),
+            followed: std::cell::Cell::new(0),
         };
         let kind = |p: &str| places.classify_one(Path::new(p), false);
         assert_eq!(kind("/"), Some(Kind::Root));
@@ -2818,7 +4105,7 @@ mod tests {
                 "ln -s {} {t}/new && rm -rf {t}/new/../*",
                 home.join("x").display()
             ),
-            format!("bash x.sh && rm -rf {t}/missing/../b"),
+            format!("bash x.sh && rm -rf {t}/missing/../Documents"),
             format!("./setup && rm {t}/missing/../id.json"),
             format!("find {t}/missing/.. -mindepth 1 -delete"),
             // As its text spells it, the home's entries: judged so too.
@@ -2829,6 +4116,8 @@ mod tests {
             format!("rm -rf {t}/missing/b"),
             // Where the line runs nothing that could make a link, the `..` folds as text.
             format!("rm -rf {t}/missing/../b"),
+            // Where it does, what is spelled out after the `..` counts.
+            format!("bash x.sh && rm -rf {t}/missing/../b"),
             format!("mkdir {t}/made && cd {t}/made && rm -rf ../*"),
             format!("mkdir -p {t}/x && rm -rf {t}/x/../y"),
             format!("rm {t}/missing/../id.json"),
@@ -2872,6 +4161,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(temp.join("a/keep.txt"), "keep").unwrap();
+        std::fs::write(proj.join("id.json"), keypair_json(3)).unwrap();
         std::os::unix::fs::symlink(&home, temp.join("link")).unwrap();
         std::os::unix::fs::symlink(temp.join("target"), temp.join("dangling")).unwrap();
         let real = |path: &Path| std::fs::canonicalize(path).unwrap();
@@ -2890,7 +4180,7 @@ mod tests {
             format!("ln -s {h} {t}/l && rm -rf {t}/l/"),
             format!("ln -s {h} {t}/l && cd {t}/l && rm -rf *"),
             format!("ln -s {h} {t}/l && cd {t}/l && rm -rf Documents"),
-            format!("ln -sfn {h} {t}/l; rm {t}/l/id.json"),
+            format!("ln -sfn {p} {t}/l; rm {t}/l/id.json"),
             format!("ln -s {h} {t}/l && find {t}/l/ -delete"),
             format!("ln -s {h} {t}/l && rsync -a --delete {t}/a/ {t}/l/"),
             format!("cp -P {t}/link {t}/c && rm -rf {t}/c/*"),
@@ -2900,8 +4190,6 @@ mod tests {
             format!("ln -sfn {h} {t}/link && rm -rf {t}/link/*"),
             format!("ln -sfn {h}/Documents {t}/link && rm -rf {t}/link/../*"),
             format!("rm {t}/link && ln -s {h} {t}/link && rm -rf {t}/link/*"),
-            format!("tar -xf x.tar -C {t} && rm -rf {t}/l/*"),
-            format!("git clone https://example.com/x.git {t}/r && rm -rf {t}/r/l/*"),
             format!("python3 -c 'import os; os.symlink(\"{h}\", \"{t}/l\")' && rm -rf {t}/l/*"),
             format!("ln -s {h} {t}/m1 && rm -rf {t}/m*/*"),
             // A link that is there, to a name the line makes.
@@ -2911,6 +4199,11 @@ mod tests {
             // Past a `cd` that cannot be placed, a relative path judged as in each worst folder.
             format!("bash x.sh && cd {t}/m/.. && rm -rf *"),
             format!("bash x.sh && cd {t}/m/.. && rm -rf Documents"),
+        ];
+        // What the hook has not read holds a link from Medium up only.
+        let from_medium = [
+            format!("tar -xf x.tar -C {t} && rm -rf {t}/l/*"),
+            format!("git clone https://example.com/x.git {t}/r && rm -rf {t}/r/l/*"),
         ];
         let silent = [
             "mkdir -p out && rm -rf out/*".to_string(),
@@ -2941,6 +4234,7 @@ mod tests {
                 // Through a part the line makes, or a `..` after one that is not there yet.
                 let why = |reason: &str| {
                     reason.contains("which the line makes first")
+                        || reason.contains("a file that holds a Solana keypair")
                         || reason.contains("a name that is not there yet")
                 };
                 assert!(
@@ -2948,11 +4242,496 @@ mod tests {
                     "{tier:?} {cmd}: {verdict:?}"
                 );
             }
+            for cmd in &from_medium {
+                let verdict = decide_in(cmd, &session, &runtime);
+                assert_eq!(verdict.is_some(), tier > Tier::Relaxed, "{tier:?} {cmd}");
+            }
             for cmd in &silent {
                 assert_eq!(decide_in(cmd, &session, &runtime), None, "{tier:?} {cmd}");
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link the line makes only once a delete or a move has ended leads neither: each is judged
+    /// by what the commands before it, and those that may run beside it, make.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_the_line_makes_after_a_delete_does_not_lead_it() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-later-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [
+            home.join("Documents"),
+            proj.join(".git"),
+            proj.join("src"),
+            temp.join("a"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(temp.join("a"), temp.join("cur")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let (t, h) = (temp.display(), home.display());
+        let code = "python3 -c 'print(1)'";
+        let silent = [
+            // Run 00844 of the replay: the typed code runs last.
+            "python3 -I gen.py | tail -1; cd gone; bash -n c.sh.new && mv c.sh.new c.sh; \
+             python3 - <<'PY'\nfor a in [1]:\n    print(a)\nPY"
+                .to_string(),
+            format!("cd gone && rm -rf build; {code}"),
+            format!("rm -rf gone/build; {code}"),
+            format!("rm -rf gone/build\n{code}"),
+            format!("rm -rf gone/build 2>&1 | tail -3; {code}"),
+            format!("for f in 1 2; do echo $f; done; rm -rf gone/build; {code}"),
+            format!("rm -rf gone/build; {code} &"),
+            "rm -rf gone/dist && tar -xzf r.tgz".to_string(),
+            "rm -rf gone/dist && git checkout main".to_string(),
+            "find gone/x -delete; git checkout main".to_string(),
+            format!("mv gone/a gone/b && {code}"),
+            format!("rm -rf gone/build; ln -s {h} gone"),
+            // It leads to a temporary folder when the delete runs.
+            format!("rm -rf {t}/cur/*; ln -sfn {h} {t}/cur"),
+        ];
+        let refused = [
+            // Before it.
+            format!("python3 -c 'import os; os.symlink(\"{h}\", \"gone\")'; rm -rf gone/*"),
+            format!("ln -s {h} gone; rm -rf gone/*; {code}"),
+            format!("ln -sfn {h} {t}/cur; rm -rf {t}/cur/*"),
+            format!("rm -rf \"gone/$(ln -s {h} gone; echo Documents)\""),
+            format!("bash <<'SH' && rm -rf gone/*\nln -s {h} gone\nSH"),
+            // Beside it.
+            format!("rm -rf gone/* | ln -s {h} gone"),
+            format!("rm -rf gone/* & ln -s {h} gone"),
+            format!("(sleep 1; rm -rf gone/*) & ln -s {h} gone; wait"),
+            format!("{{ sleep 1; rm -rf gone/*; }} & ln -s {h} gone; wait"),
+            format!("{{ rm -rf gone/* & }}; ln -s {h} gone"),
+            format!("{{ sleep 1; rm -rf gone/*; }} | ln -s {h} gone"),
+            format!("{{ sleep 1; rm -rf gone/*; }} < <(ln -s {h} gone)"),
+            format!("coproc rm -rf gone/*; ln -s {h} gone"),
+            // On its next round.
+            format!("for i in 1 2; do rm -rf gone/*; ln -s {h} gone; done"),
+            format!("for i in 1 2\ndo\n  echo $i\n  rm -rf gone/*\n  ln -s {h} gone\ndone"),
+            format!("while true; do rm -rf gone/*; ln -s {h} gone; done"),
+            format!("while read -r x; do rm -rf gone/*; done < <(ln -s {h} gone; echo a)"),
+            format!("time for i in 1 2; do rm -rf gone/*; ln -s {h} gone; done"),
+            format!("for i (1 2) {{ rm -rf gone/*; ln -s {h} gone; }}"),
+            format!("for i in 1 2; do if true; then rm -rf gone/*; fi; ln -s {h} gone; done"),
+            format!("repeat 2 {{ rm -rf gone/*; ln -s {h} gone; }}"),
+            // When something calls it.
+            format!("f() {{ rm -rf gone/*; }}; ln -s {h} gone; f"),
+            format!("trap 'rm -rf gone/*' EXIT; ln -s {h} gone"),
+            format!("sh -c 'for i in 1 2; do rm -rf gone/*; ln -s {h} gone; done'"),
+        ];
+        let mut wrong = Vec::new();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in &silent {
+                let verdict = decide_in(cmd, &session, &runtime);
+                if verdict.is_some() {
+                    wrong.push(format!("{tier:?} want silent: {cmd}: {verdict:?}"));
+                }
+            }
+            for cmd in &refused {
+                let verdict = decide_in(cmd, &session, &runtime);
+                if !matches!(verdict, Some(Verdict::Deny(_))) {
+                    wrong.push(format!("{tier:?} want deny: {cmd}: {verdict:?}"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A folder the line unpacks, clones, copies or makes, and one a variable nothing sets names, is
+    /// judged by what is spelled out below it; a link the line makes, where it leads; a loop over
+    /// spelled-out words, word by word.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_line_makes_is_judged_by_what_is_spelled_out_below_it() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-below-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("home/code/proj"));
+        for dir in [
+            home.join("Documents"),
+            home.join(".ssh"),
+            home.join(".claude"),
+            proj.join(".git"),
+            proj.join("app/dist"),
+            proj.join("site/dist"),
+            proj.join("dist"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let keypair = keypair_json(7);
+        std::fs::create_dir_all(proj.join("keys")).unwrap();
+        std::fs::write(proj.join("keys/main.json"), &keypair).unwrap();
+        std::fs::create_dir_all(proj.join(".git/refs/heads")).unwrap();
+        std::fs::write(proj.join(".git/refs/heads/main"), "x").unwrap();
+        std::fs::create_dir_all(proj.join("links")).unwrap();
+        for link in ["dl", "links/docs"] {
+            std::os::unix::fs::symlink(home.join("Documents"), proj.join(link)).unwrap();
+        }
+        std::fs::write(home.join("Documents/a.txt"), "x").unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let h = home.display();
+        let enters = [
+            "tar -xzf release.tgz && cd release",
+            "unzip -q src.zip && cd src-1.2.0",
+            "curl -fsSL https://example.com/t.tgz -o t.tgz && tar -xzf t.tgz && cd t-1.2.0",
+            "tar -xzf release.tgz -C out && cd out/release",
+            "git clone --depth 1 https://github.com/example/tool.git && cd tool",
+            "npx degit example/template out/t && cd out/t",
+            "cp -r app out-new && cd out-new",
+            "git worktree add ../app-wt -b wt && cd ../app-wt",
+            "ln -sfn app current && cd current",
+            "cd \"$(mktemp -d)\"",
+            "cd \"$SAS_TEST_UNSET_DIR\"",
+        ];
+        let steps = [
+            "rm -rf dist",
+            "rm -rf build && mkdir build",
+            "rm -rf node_modules && npm ci",
+            "rm -rf *.log ./*.tmp",
+            "rm -rf ../dist && mkdir ../dist",
+            "mv dist dist-old && npm run build",
+            "chmod -R u+w . && rm -rf node_modules/.cache",
+            "find . -name '*.log' -delete",
+            "cd .. && rm -rf dist && npm run build",
+        ];
+        let pairs = enters
+            .iter()
+            .flat_map(|enter| steps.iter().map(move |step| format!("{enter} && {step}")));
+        let silent: Vec<String> = pairs
+            .chain(
+                [
+                    "git clone https://h/tpl r && cd r && rm -rf .git node_modules",
+                    "tar -xzf release.tgz && rm -rf release/node_modules && mv release out/",
+                    "tar -xzf a.tgz -C out && rm -rf out/*/node_modules",
+                    "ln -sfn app current && rm -rf current/*",
+                    "ln -s app site dist \"$PWD\"/links/ && rm -rf links/dist/*",
+                    "ln -s \"$SAS_TEST_UNSET_TO\" l && rm -rf l/build",
+                    "ln -s releases/42 tmp && mv -fT tmp current && rm -rf current/../old",
+                    "ln -s ../shared x && mv x lib/ && rm -rf lib/../build",
+                    "python3 -c \"import os; os.makedirs('out/reports')\" && rm -rf out/tmp",
+                    "rm -rf app/*/* site/*/*/*",
+                    "git clone https://h/y x && mv x/.git .",
+                    // Settings and names that are not the tool's.
+                    "export PATH=\"$HOME/.foundry/bin:$PATH\"; rm -rf $(find . -name dist)",
+                    "export NODE_ENV=x GOOS=linux; rm -rf \"$(go env GOCACHE)\"",
+                    "npm config set fund false && rm -rf \"$(yarn cache dir)\"",
+                    "cd app && rm -rf \"$(git rev-parse --show-toplevel)/dist\"",
+                    "mv \"$SAS_TEST_UNSET_A/$SAS_TEST_UNSET_B\" \"$SAS_TEST_UNSET_C/$SAS_TEST_UNSET_B\"",
+                    "mv \"$TMP/$SAS_TEST_UNSET_B\" out/",
+                    "rm -rf \"$(cat d.txt)\"/{build,dist}",
+                    "cd \"$(cat d.txt)/app\" && rm -rf ../dist",
+                    "rsync -a --delete dist/ \"$(cat d.txt)\"/public/",
+                    "rm -rf $(find . -name node_modules -prune)",
+                    "rm -rf $(find . -name '__pycache__' -type d)",
+                    "rm -rf $(find app site -name dist -o -name out)",
+                    "rm -rf $(ls -dt releases/* | tail -n +6)",
+                    "rm -rf $(ls -dt * | grep -v src | tail -n +6)",
+                    "cd app && rm -rf $(ls)",
+                    "rm -rf $(ls -A | grep -v .git)",
+                    "rm -rf $(grep -rl TODO app)",
+                    "rm -rf \"$(npm config get cache)\"",
+                    "rm -rf \"$(yarn cache dir)\"/*",
+                    "rm -rf \"$(pnpm store path)\"",
+                    "rm -rf \"$(pip cache dir)\"",
+                    "rm -rf \"$(go env GOCACHE)\" \"$(go env GOMODCACHE)\"",
+                    "rm -rf \"$(poetry env info -p)\"",
+                    "rm -rf \"$(brew --cache)\"",
+                    "rm -rf \"$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)\"",
+                    "for d in app site; do (cd \"$d\" && rm -rf dist); done",
+                    "for d in app site; do (cd \"$d\" && rm -rf ../dist); done",
+                    "for d in app site; do (cd \"$d\" && rm -rf *); done",
+                    "for d in app site; do cd \"$d\" && rm -rf * && cd ..; done",
+                    "for d in app site; do pushd \"$d\" && rm -rf ./*; popd; done",
+                    "for d in app site; do for s in dist out; do (cd \"$d/$s\" && rm -rf *); done; done",
+                ]
+                .map(String::from),
+            )
+            .collect();
+        // Nothing the hook has read says that they hold a link: from Medium up they may.
+        let from_medium = [
+            "unzip a.zip -d out && rm -rf out/*",
+            // A move out of what the line unpacks.
+            "tar -xzf a.tgz -C out && mv out/* .",
+            "unzip a.zip -d t && mv t/*/* . && rm -rf t",
+            "curl -fsSL https://h/p.tgz | tar xz && mv pkg-*/ pkg",
+            "tar -xzf release.tgz && cd release && rm -rf *",
+            "git clone https://h/y x && rm -rf x/pkg/*",
+            "tar -xzf release.tgz && rm -rf release/Documents",
+            "python3 -c \"import os; os.makedirs('out/x')\" && rm -rf out/x/*",
+        ];
+        let refused = [
+            format!("ln -s {h} l && rm -rf l/*"),
+            format!("ln -s {h} l && rm -rf l/Documents"),
+            format!("ln -s {h}/Documents l && cd l && rm -rf *"),
+            format!("ln -s {h}/Documents l && rm -rf l/../.ssh"),
+            format!("ln -s {h} l && ln -s l m && rm -rf m/Documents"),
+            "ln -s keys l && rm l/main.json".to_string(),
+            "cd app && ln -s ../../../Documents l && rm -rf l/*".to_string(),
+            "ln -s \"$SAS_TEST_UNSET_TO\" l && rm -rf l/*".to_string(),
+            "ln -s \"$SAS_TEST_UNSET_TO\" l && rm -rf l/Documents".to_string(),
+            "ln -s \"$SAS_TEST_UNSET_TO\" l && rm l/id.json".to_string(),
+            format!("python3 -c 'import os; os.symlink(\"{h}\", \"l\")' && rm -rf l/*"),
+            format!("python3 - <<'PY' && rm -rf l/*\nimport os\nos.symlink('{h}', 'l')\nPY"),
+            format!("python3 -c 'import os; os.system(\"ln -s {h} l\")' && rm -rf l/*"),
+            format!("ruby -rfileutils -e 'FileUtils.ln_s \"{h}\", \"l\"' && rm -rf l/*"),
+            format!(
+                "mkdir -p links && ln -s app site {h}/Documents links/ && rm -rf links/Documents/*"
+            ),
+            format!("tar -xzf release.tgz && cd release && rm -rf {h}/Documents"),
+            "tar -xzf release.tgz && cd release && rm -rf ../.git ../*".to_string(),
+            "npx degit example/t out/t && cd out/t && rm -rf ../../../Documents".to_string(),
+            "cd \"$SAS_TEST_UNSET_DIR\" && rm -rf *".to_string(),
+            "cd \"$SAS_TEST_UNSET_DIR\"/sub && rm -rf Documents".to_string(),
+            "rm -rf \"$(cat d.txt)/Documents\"".to_string(),
+            "rm -rf \"$SAS_TEST_UNSET_DIR\"/*".to_string(),
+            // Only a move of nothing but unseen variables.
+            "rm -rf \"$SAS_TEST_UNSET_A/$SAS_TEST_UNSET_B\"".to_string(),
+            "mv ~/$SAS_TEST_UNSET_B x".to_string(),
+            "mv \"$(cat d.txt)\" x".to_string(),
+            "mv \"$HOME/$SAS_TEST_UNSET_B\" x".to_string(),
+            // A name braces hide, one beside the folder a `cd` went into, a list zsh ties to CDPATH, a
+            // `?` that is the dot, and a mirror into a folder.
+            "rm -rf \"$(cat d.txt)\"/{Documents,x}".to_string(),
+            "cd \"$(cat d.txt)/Documents\" && rm -rf ../.ssh".to_string(),
+            "cd \"$(cat d.txt)\" && cd Documents && rm -rf ../.ssh".to_string(),
+            "cdpath=(~); cd Documents && rm -rf ./*".to_string(),
+            "rm -rf ~/?ssh(D)".to_string(),
+            "rsync -a --delete empty/ \"$(cat d.txt)\"/Documents/".to_string(),
+            // Where a `cd` through a link that is there went.
+            "cd dl && find . -delete".to_string(),
+            "cd dl && find ./ -delete".to_string(),
+            "for d in app dl; do (cd \"$d\" && find . -delete); done".to_string(),
+            "mv dl/* .".to_string(),
+            "ln -s ~/Documents l && mv l/* .".to_string(),
+            "rm -rf $(ls -d links/*/*)".to_string(),
+            "rm -rf links/*/*".to_string(),
+            "rm -rf links/*/*/*".to_string(),
+            // The line sets where the tool's folder is.
+            "export GOCACHE=~/Documents; rm -rf \"$(go env GOCACHE)\"".to_string(),
+            "export npm_config_cache=~/Documents; rm -rf \"$(npm config get cache)\"".to_string(),
+            "export PIP_CACHE_DIR=~/x; rm -rf \"$(pip cache dir)\"".to_string(),
+            "export HOMEBREW_CACHE=~/x; rm -rf \"$(brew --cache)\"".to_string(),
+            "export YARN_CACHE_FOLDER=~/x; rm -rf \"$(yarn cache dir)\"".to_string(),
+            "export CARGO_TARGET_DIR=~/x; rm -rf \"$(cargo metadata --no-deps | jq -r .target_directory)\"".to_string(),
+            "npm config set cache ~/Documents && rm -rf \"$(npm config get cache)\"".to_string(),
+            "go env -w GOCACHE=~/Documents; rm -rf \"$(go env GOCACHE)\"".to_string(),
+            // A program of its own under a known name.
+            "ls() { cat d.txt; }; rm -rf $(ls -d build-*)".to_string(),
+            "alias find='cat d.txt'; rm -rf $(find . -name x)".to_string(),
+            "rm -rf $(./find . -name x)".to_string(),
+            "PATH=.:$PATH; rm -rf $(find . -name x)".to_string(),
+            "export PATH=\"$TMPDIR/bin:$PATH\"; rm -rf $(find . -name x)".to_string(),
+            "mktemp() { cat d.txt; }; rm -rf \"$(mktemp -d)\"".to_string(),
+            "rm -rf \"$(./mktemp -d)\"".to_string(),
+            "PATH=.:$PATH; rm -rf \"$(mktemp -d)\"".to_string(),
+            // Not the project's folder there.
+            "cd ~ && rm -rf \"$(git rev-parse --show-toplevel)\"/Documents".to_string(),
+            // A start at a home or above it, all of the project, and a file's text.
+            "rm -rf $(find ~ -maxdepth 1)".to_string(),
+            "rm -rf $(find ~ -maxdepth 1 -name 'D*')".to_string(),
+            format!("cd {h} && rm -rf $(ls)"),
+            format!("cd {h} && rm -rf $(find . -maxdepth 1 -name 'D*')"),
+            format!("rm -rf $(ls -d {h}/*)"),
+            "cd ../.. && rm -rf $(ls -t | tail -n +6)".to_string(),
+            "rm -rf $(find . -maxdepth 1)".to_string(),
+            "rm -rf $(find . -name .git)".to_string(),
+            "rm -rf $(ls)".to_string(),
+            "rm -rf $(ls -d *)".to_string(),
+            "rm -rf $(ls -A | tail -n +3)".to_string(),
+            "rm -rf $(grep -rl x ~)".to_string(),
+            "rm -rf $(cat dirs.txt)".to_string(),
+            "rm -rf $(head -1 dirs.txt)".to_string(),
+            "rm -rf $(find . -name '*.txt' -exec cat {} +)".to_string(),
+            "cd \"$SAS_TEST_UNSET_DIR/x\" && rm -rf $(ls)".to_string(),
+            format!("for d in app {h}; do (cd \"$d\" && rm -rf *); done"),
+            format!("for d in app {h}; do (cd \"$d\" && rm -rf Documents); done"),
+            // Its second round starts where the first ended.
+            "for d in app ..; do cd \"$d\"; rm -rf ../*; done".to_string(),
+            "for d in app \"$SAS_TEST_UNSET_DIR\"; do (cd \"$d\" && rm -rf *); done".to_string(),
+            "for d in app site; do (cd \"$d\" && cd ../.. && rm -rf *); done".to_string(),
+        ];
+        let mut wrong = Vec::new();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            let mut check = |cmd: &str, deny: bool| {
+                let verdict = decide_in(cmd, &session, &runtime);
+                let ok = match deny {
+                    true => matches!(verdict, Some(Verdict::Deny(_))),
+                    false => verdict.is_none(),
+                };
+                if !ok {
+                    wrong.push(format!("{tier:?} want deny={deny}: {cmd}: {verdict:?}"));
+                }
+            };
+            silent.iter().for_each(|cmd| check(cmd, false));
+            from_medium
+                .iter()
+                .for_each(|cmd| check(cmd, tier > Tier::Relaxed));
+            refused.iter().for_each(|cmd| check(cmd, true));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// `rm -rf $(ls)` has the verdict of `rm -rf ./*` where it runs: at each tier, once the line has put
+    /// all of the work into git, and in a CI run; with the dot names, that of `rm -rf ./* ./.*`.
+    #[cfg(unix)]
+    #[test]
+    fn all_that_ls_prints_is_judged_as_the_pattern_for_it() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-ls-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("home/code/proj"));
+        for dir in [
+            home.join("Documents"),
+            proj.join(".git/refs/heads"),
+            proj.join("app"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(proj.join(".git/refs/heads/main"), "x").unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(std::fs::canonicalize(&proj).unwrap()),
+            homes: vec![home.clone()],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let mut wrong = Vec::new();
+        for (listed, spelled) in [
+            ("rm -rf $(ls)", "rm -rf ./*"),
+            ("rm -rf $(ls -d *)", "rm -rf ./*"),
+            ("rm -rf $(ls -1 | sort)", "rm -rf ./*"),
+            ("rm -rf $(ls -A)", "rm -rf ./* ./.*"),
+            ("cd app && rm -rf $(ls)", "cd app && rm -rf ./*"),
+            ("cd .. && rm -rf $(ls)", "cd .. && rm -rf ./*"),
+            ("cd ~ && rm -rf $(ls)", "cd ~ && rm -rf ./*"),
+        ] {
+            for before in ["", "git add -A && git commit -m x && "] {
+                for (tier, ci) in [
+                    (Tier::Relaxed, false),
+                    (Tier::Relaxed, true),
+                    (Tier::Medium, false),
+                    (Tier::High, false),
+                ] {
+                    let mut runtime = Policy::default().runtime;
+                    (runtime.tier, runtime.ci) = (tier, ci);
+                    let denied = |line: &str| {
+                        let line = format!("{before}{line}");
+                        decide_in(&line, &session, &runtime).is_some()
+                    };
+                    let (got, want) = (denied(listed), denied(spelled));
+                    if got != want {
+                        wrong.push(format!(
+                            "{tier:?} ci={ci} `{before}{listed}` {got}, `{spelled}` {want}"
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// A link the line makes and then moves, and one code makes at a path it spells, lead a later
+    /// delete as one `ln` makes there; none made after it does.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_moved_or_made_by_code_leads_only_the_deletes_after_it() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-356-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("home/code/proj"));
+        for dir in [
+            home.join("Documents"),
+            proj.join(".git"),
+            proj.join("releases/42"),
+            proj.join("lib"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(proj.join("releases/42"), proj.join("cur")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let h = home.display();
+        let py =
+            |to: &str, at: &str| format!("python3 -c \"import os; os.symlink('{to}', '{at}')\"");
+        let silent = [
+            "ln -s ../shared x && mv x lib/ && rm -rf lib/../build".to_string(),
+            "ln -s releases/42 tmp && mv -fT tmp current && rm -rf current/../old".to_string(),
+            "ln -s releases/42 tmp && mv -fT tmp current && rm -rf current/cache".to_string(),
+            "ln -sfn releases/42 t.tmp && mv -Tf t.tmp current && rm -rf releases/40".to_string(),
+            format!("{} && rm -rf dist/*", py("releases/42", "current")),
+            format!("{} && rm -rf current/cache", py("releases/42", "current")),
+            "node -e \"require('fs').symlinkSync('a', 'b')\" && rm -rf out/*".to_string(),
+            format!("rm -rf cur/*; ln -s {h} x && mv -fT x cur"),
+            format!("rm -rf gone/*; {}", py(&h.to_string(), "gone")),
+        ];
+        let refused = [
+            format!("ln -s {h} x && mv -fT x cur && rm -rf cur/*"),
+            format!("ln -s {h} x && mv x lib/ && rm -rf lib/x/*"),
+            format!("ln -s {h} x && mv x lib/ && rm -rf lib/x/Documents"),
+            format!("{} && rm -rf l/*", py(&h.to_string(), "l")),
+            format!("{} && rm -rf l/Documents", py(&h.to_string(), "l")),
+            format!("for i in 1 2; do rm -rf cur/*; ln -s {h} x; mv -fT x cur; done"),
+        ];
+        let mut wrong = Vec::new();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for (at, cmd) in silent.iter().enumerate() {
+                let verdict = decide_in(cmd, &session, &runtime);
+                // All of a folder that is not there after typed code: from Medium up.
+                let code = tier > Tier::Relaxed && matches!(at, 4 | 6);
+                if verdict.is_some() != code {
+                    wrong.push(format!("{tier:?} want deny={code}: {cmd}: {verdict:?}"));
+                }
+            }
+            for cmd in &refused {
+                let verdict = decide_in(cmd, &session, &runtime);
+                if !matches!(verdict, Some(Verdict::Deny(_))) {
+                    wrong.push(format!("{tier:?} want deny: {cmd}: {verdict:?}"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// A link to what is not there yet is taken from where it points too: on a line that makes no
@@ -2998,6 +4777,358 @@ mod tests {
             let cmd = format!("mkdir -p {t}/m && rm -rf {t}/dt/../*");
             assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `ln` into a folder makes its link there under the source's name: a delete of another name in
+    /// that folder stays silent, and so does one through a folder spelled with a slash that is not
+    /// there, where `ln` fails and makes nothing. A delete through the name it makes counts, and
+    /// through any name not there yet where the hook cannot work out the destination.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_made_into_a_folder_counts_by_its_own_name() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-lnin-{}-{nanos}", std::process::id()));
+        let (home, proj, temp) = (base.join("home"), base.join("work/proj"), base.join("temp"));
+        for dir in [
+            home.join("Documents"),
+            proj.join(".git"),
+            proj.join("src"),
+            temp.join("a"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(proj.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(temp.join("a/keep.txt"), "x").unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let t = temp.display();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                format!("ln -s \"$PWD\"/src/main.rs {t}/a/ && rm -rf {t}/a/keep.txt"),
+                format!(
+                    "find src -name '*.rs' -exec ln -s {{}} {t}/a/ \\; && rm -rf {t}/a/keep.txt"
+                ),
+                format!("ln -s \"$PWD\"/src/main.rs {t}/m/ && rm -rf {t}/m/keep.txt"),
+                format!("ln -s \"$PWD\"/src/main.rs \"{t}/m/\" && rm -rf \"{t}/m/keep.txt\""),
+                format!("D={t}/m/; ln -s \"$PWD\"/src/main.rs $D && rm -rf {t}/m/keep.txt"),
+                format!("ln -s ~ $(cat n.txt) && rm -rf {t}/a/keep.txt"),
+                format!("ln -s -t {t}/a \"$PWD\"/src/main.rs && rm -rf {t}/a/keep.txt"),
+            ] {
+                assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+            for cmd in [
+                format!("ln -s ~ {t}/l && rm -rf {t}/l/*"),
+                format!("ln -s ~ $(cat n.txt) && rm -rf {t}/l/*"),
+                format!("ln -s -t \"$(cat d.txt)\" ~ && rm -rf {t}/l/*"),
+                format!("ln -s -t {t} ~ && rm -rf {t}/home/*"),
+                format!("ln -st {t} ~ && rm -rf {t}/home/*"),
+                format!("ln -s --target-directory={t} ~ && rm -rf {t}/home/*"),
+            ] {
+                let verdict = decide_in(&cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A path part after the first with an expansion the hook cannot work out stands for any name
+    /// there its literal text allows, dot names and an empty print included: a command
+    /// substitution, or a variable the line gives such a value, tests, reads or loops over. A
+    /// delete of it in the home is judged as of the home's entries, and one at the project's top as
+    /// of `.git`, each saying the name is not known; a `..` after it steps back to the folder that
+    /// holds it, whatever the name, past spelled parts, `.` and empty ones too. An `rsync --delete`
+    /// destination the same way. A name the literal text keeps to `x…` or `build-…`, a plain name
+    /// (`date`, `$RANDOM`), a fresh path (`mktemp`), an unset variable `${NAME:?}` stops at, a
+    /// quoted `$`, and any name in a folder of no one's, stay as they are.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_the_hook_cannot_work_out_stands_for_any_name() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-any-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("work/proj"));
+        for dir in [home.join(".ssh"), home.join("Documents"), proj.join(".git")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(proj.join("build")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                "rm -rf ~/$(cat n.txt)",
+                "rm -rf ~/\"$(cat n.txt)\"",
+                "rm -rf ~/$(cat n.txt)/*",
+                "rm -rf ~/.$(cat n.txt)",
+                "rm -rf ~/Documents/$(cat n.txt)",
+                "rm -rf ~/`cat n.txt`",
+                "rm -rf \"$HOME/$(cat n.txt)\"",
+                "rm -rf \"$HOME/$(cat n.txt)/\"",
+                "f=$(cat n.txt); rm -rf ~/$f",
+                "[ -n \"$f\" ] && rm -rf ~/\"$f\"",
+                "read -r n < n.txt; rm -rf ~/\"$n\"",
+                "rm -rf ./$(cat x.txt)",
+                "for d in $(cat list); do rm -rf ./\"$d\"; done",
+                "rm -rf ~/x$(mkdir -p ~/xz && echo z)/../*",
+                "mkdir -p ~/xz && rm -rf ~/x$(cat n.txt)/../*",
+                "rm -rf ~/x$(cat n.txt)/../.ssh",
+                "rm -rf ~/Documents/x$(cat n.txt)/..",
+                "rm -rf ~/x$(cat n.txt)/y$(cat m.txt)/../../.ssh",
+                "rm -rf ~/x$(cat n.txt)/sub/../../.ssh",
+                "rm -rf ~/x$(cat n.txt)/./../.ssh",
+                "rm -rf ~/x$(cat n.txt)//../.ssh",
+            ] {
+                let verdict = decide_in(cmd, &session, &runtime);
+                assert!(
+                    matches!(&verdict, Some(Verdict::Deny(why)) if why.contains("may be any name")),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            for cmd in [
+                "rm -rf ~/backup-$(date +%F)",
+                "rm -rf \"$TMPDIR\"/$(mktemp -u)",
+                "rm -rf build/$(cat t.txt)",
+                "V=$(cat VERSION); rm -rf build/$V",
+                "rm -rf \"${OUT:?}\"/*",
+                "rm -rf ~/\"${SAS_TEST_UNSET_X:?}\"",
+                "rm -rf ~/tmp-$RANDOM",
+                "rm -rf ~/'$f'",
+                "[ -n \"$V\" ] && rm -rf build/\"$V\"",
+                "rm -rf \"$HOME\"/x$(cat n.txt)",
+                "rm -rf ~/x$(cat n.txt)",
+                "rm -rf \"$HOME\"/build-$(git rev-parse --short HEAD)",
+                "rm -rf ~/x$f-$(cat n.txt).bak",
+                "rm -rf build/x$(cat n.txt)/../*",
+                "rsync -a --delete e/ build/$(cat n.txt)",
+                "rsync -a --delete e/ ~/x$(cat n.txt)",
+            ] {
+                assert_eq!(decide_in(cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+            // A mirror's destination the same way.
+            for cmd in [
+                "rsync -a --delete e/ ~/$(cat n.txt)",
+                "rsync -a --delete e/ ~/x$(cat n.txt)/../",
+            ] {
+                let verdict = decide_in(cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A variable that neither the line nor the hook sets reads as empty, and as any name after a
+    /// literal part of a name in its part: `~/.s$N` may be `~/.ssh`. One the line sets, empty too,
+    /// is what it holds; one after a slash reads as empty, the folder itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_nothing_sets_may_be_any_name_after_a_literal_part_of_one() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-unset-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("work/proj"));
+        for dir in [
+            home.join(".ssh"),
+            home.join("Documents"),
+            proj.join(".git"),
+            proj.join("build"),
+            proj.join("build-old"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60),
+            part: false,
+        };
+        let mut wrong = Vec::new();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                "rm -rf ~/.s$SAS_TEST_UNSET_N",
+                "rm -rf \"$HOME/.s${SAS_TEST_UNSET_N}\"",
+                "rm -rf ~/Doc$SAS_TEST_UNSET_N/",
+                "cd ~ && rm -rf .s$SAS_TEST_UNSET_N",
+                "mv ~/.s$SAS_TEST_UNSET_N /tmp/k",
+            ] {
+                let verdict = decide_in(cmd, &session, &runtime);
+                if !matches!(&verdict, Some(Verdict::Deny(why)) if why.contains("may be any name"))
+                {
+                    wrong.push(format!("{tier:?} {cmd}: {verdict:?}"));
+                }
+            }
+            for cmd in [
+                "rm -rf build$SAS_TEST_UNSET_SUFFIX",
+                "OUT=dist; rm -rf \"$OUT\"/x",
+                "SAS_TEST_UNSET_N=; rm -rf ~/.s$SAS_TEST_UNSET_N",
+                "rm -rf ~/x$SAS_TEST_UNSET_N",
+                "rm -rf ~/.s$RANDOM",
+                "rm -rf ~/Documents/old-$SAS_TEST_UNSET_N",
+                "rm -rf \"$TMPDIR\"/s$SAS_TEST_UNSET_N",
+            ] {
+                if let Some(verdict) = decide_in(cmd, &session, &runtime) {
+                    wrong.push(format!("{tier:?} {cmd}: {verdict:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A move away of what a delete would lose counts as that delete, whatever the destination: a
+    /// later delete where it went cannot be tied back to it. So does a copy or an archive that
+    /// removes its sources. Moves inside the project, of a file in a folder of the home, and of
+    /// what the session can make again stay silent.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_away_of_what_a_delete_would_lose_counts_as_its_delete() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-move-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("work/proj"));
+        for dir in [
+            home.join(".ssh"),
+            home.join(".config/nvim"),
+            home.join("Documents"),
+            home.join("Downloads"),
+            home.join("notes"),
+            home.join("code/app/.git/refs/heads"),
+            proj.join(".git"),
+            proj.join("build"),
+            proj.join("src"),
+            proj.join("logs"),
+            proj.join("keys"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(home.join("code/app/.git/refs/heads/main"), "x").unwrap();
+        std::fs::write(home.join("Documents/report.pdf"), "x").unwrap();
+        std::fs::write(home.join(".zshrc"), "x").unwrap();
+        std::fs::write(proj.join("keys/wallet.json"), keypair_json(4)).unwrap();
+        std::fs::write(proj.join("src/a.rs"), "fn main() {}\n").unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        // Two days on, nothing in this world is one the session made within the last day.
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60),
+            part: false,
+        };
+        let mut wrong = Vec::new();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                "mv ~/Documents /tmp/d",
+                "mv \"$HOME\"/Documents /tmp/d && rm -rf /tmp/d",
+                "mv ~/Documents/ ./d",
+                "mv ~/Documents/* x",
+                "mv -f -- ~/Documents /tmp/d",
+                "mv -t /tmp ~/Documents",
+                "mv --target-directory=/tmp ~/Documents",
+                "mv -S .old ~/Documents /tmp/d",
+                "gmv ~/Documents /tmp/d",
+                "busybox mv ~/Documents /tmp/d",
+                "cd ~ && mv Documents /tmp/d",
+                "sh -c 'mv ~/Documents /tmp/d'",
+                "mv ~/notes /tmp/n",
+                "mv ~/code /tmp/c",
+                "mv ~ /tmp/h",
+                "mv ~/* /tmp/h",
+                "mv ~/D* /tmp/",
+                "mv keys/wallet.json /tmp/w.json",
+                "mv keys/*.json keys-old/",
+                "mv ~/$(cat n.txt) /tmp/d",
+                "mv ~/x$(cat n.txt)/../Documents /tmp/d",
+                "mv \"$(cat d.txt)\" \"$TMPDIR\"/moved",
+                "rsync -a --remove-source-files ~/Documents/ /backup/",
+                "rsync -av --remove-source-files ~/Documents host:backup/",
+                "rsync -a --remove-sent-files ~/notes/ /backup/",
+                "tar --remove-files -czf d.tgz ~/Documents",
+                "tar czf d.tgz ~/Documents --remove-files",
+                "tar -czf d.tgz --remove-files -C ~ Documents",
+                "gtar -c --remove-files --file=d.tar ~/notes",
+                "zip -rm d.zip ~/Documents",
+                "zip -r -m d.zip ~/Documents",
+                "zip --move -r d.zip ~/Documents",
+                "7z a -sdel d.7z ~/Documents",
+                "find ~/Documents -exec mv {} /tmp/d/ \\;",
+                "find ~/Documents -mindepth 1 -exec mv -t /tmp/d {} +",
+                "find ~/Documents -exec sh -c 'mv \"$1\" /tmp/d' _ {} \\;",
+                "trash ~/Documents",
+                "gio trash ~/notes",
+                "rclone move ~/Documents remote:docs",
+            ] {
+                let verdict = decide_in(cmd, &session, &runtime);
+                if !matches!(verdict, Some(Verdict::Deny(_))) {
+                    wrong.push(format!("{tier:?} silent: {cmd}"));
+                }
+            }
+            for cmd in [
+                "mv ~/Documents/report.pdf ~/Desktop/",
+                "mv build/ old-build/",
+                "mv src/a.rs src/b.rs",
+                "mv * app/",
+                "mv .git .git-old",
+                "mv ~/.zshrc ~/.zshrc.bak",
+                "mv ~/.config/nvim ~/.config/nvim.bak",
+                "mv ~/Downloads/x.dmg ~/Desktop/",
+                "mv \"$TMPDIR\"/a \"$TMPDIR\"/b",
+                "mv \"$(mktemp)\" out.txt",
+                "mv x ~/Documents/",
+                "rsync -a --remove-source-files logs/ /backup/",
+                "rsync -a ~/Documents/ /backup/",
+                "tar --remove-files -czf logs.tgz logs",
+                "tar -czf docs.tgz ~/Documents",
+                "zip -m logs.zip logs/a.log",
+                "zip -r docs.zip ~/Documents",
+                "find ~/Documents -name '*.pdf' -exec mv {} ~/Desktop/ \\;",
+                "find . -type f -name '*.orig' -exec mv {} /tmp/ \\;",
+                "rclone move remote:a remote:b",
+                "rclone copy ~/Documents remote:docs",
+                "trash build/",
+            ] {
+                if let Some(verdict) = decide_in(cmd, &session, &runtime) {
+                    wrong.push(format!("{tier:?} {cmd}: {verdict:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3105,6 +5236,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A part named inside a folder a substitution names reads as after a `cd` into that folder,
+    /// and `$PWD` after a `cd` the hook cannot place is where the command is: each judged in the
+    /// folders the command could be in at worst.
+    #[test]
+    fn a_part_inside_a_folder_a_substitution_names_reads_as_after_a_cd_into_it() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wipe-uin-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("work/proj"));
+        for dir in [home.join(".ssh"), home.join("Documents"), proj.join(".git")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir_all(proj.join("build")).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(real(&proj)),
+            homes: vec![home.clone(), real(&home)],
+            now: SystemTime::now(),
+            part: false,
+        };
+        let cd = "cd \"$(cat dir.txt)\" &&";
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for cmd in [
+                "rm -rf \"$(cat dir.txt)\"/.ssh".to_string(),
+                "rm -rf \"$(cat dir.txt)/Documents\"".to_string(),
+                "rm -rf $(cat dir.txt)/.ssh/".to_string(),
+                "rm -rf `cat dir.txt`/.ssh".to_string(),
+                "rm -rf \"$(cat dir.txt)\"/.s*".to_string(),
+                "rm -rf \"$(cat dir.txt)\"//Documents".to_string(),
+                "mv \"$(cat dir.txt)\"/.ssh /tmp/x".to_string(),
+                format!("{cd} rm -rf \"$PWD\""),
+                format!("{cd} rm -rf \"${{PWD}}\"/*"),
+                format!("{cd} rm -rf \"$PWD\"/.ssh"),
+                "cd \"$SAS_UNIT_UNSET_PART\"/x && rm -rf \"$PWD\"".to_string(),
+            ] {
+                let verdict = decide_in(&cmd, &session, &runtime);
+                assert!(
+                    matches!(verdict, Some(Verdict::Deny(_))),
+                    "{tier:?} {cmd}: {verdict:?}"
+                );
+            }
+            for cmd in [
+                "rm -rf \"$(cat dir.txt)\"/build".to_string(),
+                format!("{cd} rm -rf \"$PWD\"/build"),
+                "rm -rf \"$(mktemp -d)\"/x".to_string(),
+                "rm -rf \"$(git rev-parse --show-toplevel)\"/build".to_string(),
+                "rm -rf \"$(npm root -g)\"/left-pad".to_string(),
+                "rm -rf \"$PWD\"/build".to_string(),
+                "cd build && rm -rf \"$PWD\"/x".to_string(),
+                "ls \"$(cat dir.txt)\"/.ssh".to_string(),
+            ] {
+                assert_eq!(decide_in(&cmd, &session, &runtime), None, "{tier:?} {cmd}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A `find` start that is a link is the link itself, as `find` takes it by default (`-P`): with
     /// `-H`, `-L` or `-follow`, or a slash after it, it is what the link points to, and a delete of
     /// all under it is judged there. The last of `-H`, `-L` and `-P` counts.
@@ -3190,8 +5383,12 @@ mod tests {
             part: false,
         };
         let t = temp.display();
-        let many = |word: String, n: usize| vec![word; n].join(" ");
-        let (links, folders) = (format!("{t}/a/../x"), format!("{t}/sub/../x"));
+        let many = |word: &str, n: usize| vec![word; n].join(" ");
+        // The two thousand words are spelled from the temporary folder, so no line comes near the
+        // most the gate reads ([`MAX_PARSE_BYTES`]) however long that folder's path is: past it the
+        // gate says nothing, and the Bash gate's own size check decides.
+        let (links, folders) = ("a/../x", "sub/../x");
+        let here = format!("cd {t} && rm -rf");
         let attack = format!("{t}/link/../*");
         let padded = format!("{t}/{}link/../*", "sub/../".repeat(1000));
         let past = format!("{t}/{}link/../*", "sub/../".repeat(2100));
@@ -3202,17 +5399,18 @@ mod tests {
             runtime.tier = tier;
             // Each line a run of its own, as each call of the hook is.
             let run = |line: String| {
+                assert!(line.len() < MAX_PARSE_BYTES, "{} bytes", line.len());
                 crate::localfs::spend_run_lookups(false);
                 decide_in(&line, &session, &runtime)
             };
             // A long line of `..` after folders, or links into the temporary folder: silent.
-            assert_eq!(run(format!("rm -rf {}", many(folders.clone(), 2000))), None);
-            assert_eq!(run(format!("rm -rf {}", many(links.clone(), 2000))), None);
+            assert_eq!(run(format!("{here} {}", many(folders, 2000))), None);
+            assert_eq!(run(format!("{here} {}", many(links, 2000))), None);
             // Padding before the link's `..`, in its own word or in two thousand others.
             for line in [
                 format!("rm -rf {padded}"),
-                format!("rm -rf {} {attack}", many(folders.clone(), 2000)),
-                format!("rm -rf {} {attack}", many(links.clone(), 2000)),
+                format!("{here} {} {attack}", many(folders, 2000)),
+                format!("{here} {} {attack}", many(links, 2000)),
             ] {
                 let verdict = run(line);
                 assert!(home_wipe(&verdict), "{tier:?}: {verdict:?}");

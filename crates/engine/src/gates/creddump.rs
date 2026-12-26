@@ -82,6 +82,7 @@ use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::copyargs::Dest;
 use crate::gates::innerlinks::{self, Inside};
+use crate::gates::targets::{cdpath_at, cdpath_search, Cdpath, Searched};
 use crate::gates::unknowns::{self, LineNames};
 use crate::gates::{credpaths, envread, exfil, fetchexec, finddelete, read, secretpath, secrets};
 use crate::headless::{self, Escape, Unattended};
@@ -95,8 +96,9 @@ use tools::Tool;
 /// Commands that read metadata only (see the module docs).
 const METADATA: &[&str] = &[
     "ls", "dir", "stat", "test", "[", "[[", "du", "file", "mkdir", "rmdir", "chmod", "chown",
-    "chgrp", "touch", "mkfifo", "mknod", "readlink", "realpath", "basename", "dirname", "echo",
-    "printf", "cd", "pushd", "popd", "which", "type", "tree", "pwd", "true", "false",
+    "chgrp", "chflags", "chattr", "setfacl", "touch", "mkfifo", "mknod", "readlink", "realpath",
+    "basename", "dirname", "echo", "printf", "cd", "pushd", "popd", "which", "type", "tree", "pwd",
+    "true", "false",
 ];
 
 /// Solana signers: a keypair path in argv is their input, not a read for the model.
@@ -221,7 +223,8 @@ fn signs_on_mainnet(
         let mut signed = signer_uses(command, parsed, cwd, tier);
         signed.words.retain(|(at, _)| *at != c);
         let sure = sure_cds(command, parsed);
-        let stored = path_check(&parsed.commands, cwd, &signed, only_lists(parsed), &sure)?;
+        let lists = only_lists(parsed);
+        let stored = path_check(&parsed.commands, cwd, &signed, lists, &sure, Some(parsed))?;
         if stored.is_none() && !by_default {
             continue;
         }
@@ -284,7 +287,8 @@ fn inspect(
     // it reads in, from each directory the line changes to.
     let hook_cwd = [cwd.to_path_buf()];
     let line_cwds = line_cwds(parsed, cwd);
-    let hit = match path_check(&commands, cwd, &signed, only_lists(parsed), &sure)? {
+    let lists = only_lists(parsed);
+    let hit = match path_check(&commands, cwd, &signed, lists, &sure, Some(parsed))? {
         Some(hit) => Some(hit),
         None => [
             ("assignment", assigned.as_slice(), &hook_cwd[..]),
@@ -4353,12 +4357,22 @@ pub(crate) fn code_paths(parsed: &shell::Parsed, cwd: &Path) -> Result<Vec<Strin
     paths_in_code(parsed, cwd, &|_, _, _| Code::Any)
 }
 
+/// [`code_paths`] with every path in a text of the code, as if the line ran each.
+pub(crate) fn all_code_paths(
+    parsed: &shell::Parsed,
+    cwd: &Path,
+) -> Result<Vec<String>, TooComplex> {
+    paths_in_code(parsed, cwd, &|_, _, _| Code::Used)
+}
+
 /// What is known of a piece of code.
 enum Code {
-    /// It opens these files, and the rest of it is text.
-    Opens(Vec<String>),
+    /// It opens these files and starts these programs, and the rest of it is text.
+    Opens(edits::Opened),
     /// What it prints or writes is a command or the name of a file for the rest of the line.
     Used,
+    /// What it prints or writes is only text for the rest of the line.
+    Shown,
     Any,
 }
 
@@ -4376,12 +4390,87 @@ fn read_code(
     typed: bool,
 ) -> Code {
     let edit = || edited_files(command, parsed, program, text, inline);
-    let files = typed.then(edit).flatten();
-    let names = files.clone().unwrap_or_else(|| shared_names(command, text));
+    let opened = typed.then(edit).flatten();
+    let names = opened
+        .as_ref()
+        .map_or_else(|| shared_names(command, text), |read| read.files.clone());
     if output::is_used(command, text, inline.is_none(), &names) {
         return Code::Used;
     }
-    files.map_or(Code::Any, Code::Opens)
+    match opened {
+        Some(read) => Code::Opens(read),
+        None if typed => Code::Shown,
+        None => Code::Any,
+    }
+}
+
+/// The paths the script file whose code is `text`, given inline (`inline`), names ([`code_paths`]). Of one that
+/// the word `script` of `lines` runs (the line, then the shell code it hands a shell; none where it is not known
+/// what does), when they only show what it prints and run none of the files it writes, a path in a text is text,
+/// as in the same code typed on a line: of Python (`python`) that is an edit [`edits`] understands, only the
+/// files it opens and the lines it starts count, and of Node code all but its prose
+/// ([`crate::gates::bash::without_prose`]). Where they run what the script prints or a file it writes, its texts
+/// are commands: all of its paths count.
+pub(crate) fn script_paths(
+    text: &str,
+    python: bool,
+    inline: &shell::Parsed,
+    lines: &[&str],
+    script: &str,
+    cwd: &Path,
+) -> Result<Vec<String>, TooComplex> {
+    let opened = python.then(|| edits::opened(text)).flatten();
+    // Of other code, the files it spells as a string of their own (`'x.sh'`), not in a text.
+    let spelled = |name: &String| {
+        let quoted = |quote: &str| text.contains(&format!("{quote}{name}{quote}"));
+        ["'", "\"", "`"].into_iter().any(quoted)
+    };
+    let uses = lines.iter().map(|line| match &opened {
+        Some(read) if runs_what_it_writes(read, &shell::parse(line), line, None) => Some(true),
+        Some(read) => output::script_is_used(line, script, &read.files),
+        None => {
+            let names: Vec<String> = shared_names(line, text)
+                .into_iter()
+                .filter(spelled)
+                .collect();
+            output::script_is_used(line, script, &names)
+        }
+    });
+    let uses: Vec<Option<bool>> = uses.collect();
+    let used = uses.contains(&Some(true));
+    // Where the line is not seen to run it, what becomes of its texts is not known.
+    if !used && uses.first() != Some(&Some(false)) {
+        return code_paths(inline, cwd);
+    }
+    paths_in_code(inline, cwd, &|_, _, _| match &opened {
+        _ if used => Code::Used,
+        Some(read) => Code::Opens(read.clone()),
+        None => Code::Shown,
+    })
+}
+
+/// Whether the `line`, but for its `code`, or a program the code itself starts can run a file the code
+/// opens ([`may_run`]). `parsed` is the line without the command of the code.
+fn runs_what_it_writes(
+    read: &edits::Opened,
+    parsed: &shell::Parsed,
+    line: &str,
+    code: Option<&str>,
+) -> bool {
+    let pipelines = split_statements(line)
+        .into_iter()
+        .map(|stages| stages.join(" | "));
+    let pipelines: Vec<String> = pipelines
+        .filter(|line| code.is_none_or(|code| !line.contains(code)))
+        .collect();
+    let by_line = |file: &String| may_run(parsed, &pipelines, file);
+    let by_code = |file: &String| {
+        read.runs.iter().any(|run| {
+            let own = std::slice::from_ref(run);
+            may_run(&shell::parse(run), own, file)
+        })
+    };
+    read.files.iter().any(|file| by_line(file) || by_code(file))
 }
 
 /// The names of files in code that the rest of the line has too, or that programs look for: the code may
@@ -4422,7 +4511,7 @@ fn edited_files(
     program: &str,
     text: &str,
     inline: Option<&Word>,
-) -> Option<Vec<String>> {
+) -> Option<edits::Opened> {
     let python = |program: &str| program.starts_with("python") || program.starts_with("pypy");
     let option = |word: &str, letters: &str| {
         let rest = word.strip_prefix('-').unwrap_or_default();
@@ -4464,7 +4553,7 @@ fn edited_files(
     if !python(program) || renamed || !as_typed {
         return None;
     }
-    let files = edits::opened(text)?;
+    let read = edits::opened(text)?;
     let own = |cmd: &&SimpleCommand| cmd.words.iter().any(|word| word.text == text);
     let others = parsed
         .commands
@@ -4476,12 +4565,8 @@ fn edited_files(
         commands: others,
         ..shell::Parsed::default()
     };
-    let code = text.trim_end_matches('\n');
-    let pipelines = split_statements(command)
-        .into_iter()
-        .map(|stages| stages.join(" | "));
-    let pipelines: Vec<String> = pipelines.filter(|line| !line.contains(code)).collect();
-    (!files.iter().any(|file| may_run(&others, &pipelines, file))).then_some(files)
+    let code = Some(text.trim_end_matches('\n'));
+    (!runs_what_it_writes(&read, &others, command, code)).then_some(read)
 }
 
 /// The command, up to its `<<`, that opens the quoted here-document with the code `text`: `python3 -` in
@@ -4589,12 +4674,12 @@ fn paths_in_code(
             } else {
                 Code::Any
             };
-            if let Code::Opens(files) = known {
-                files
-                    .iter()
-                    .try_for_each(|file| keep_path(file, cwd, &mut seen))?;
+            if let Code::Opens(read) = known {
+                keep_opened(&read, cwd, &mut seen)?;
             } else if code_like || std::mem::take(&mut after_flag) {
                 let typed = types_commands(&program, text) || matches!(known, Code::Used);
+                let shown = shown_text(&known, &program, text);
+                let text = shown.as_deref().unwrap_or(text);
                 let members = member_code(&program);
                 scan_code(text, patterns, typed, members, cwd, &mut seen)?;
             }
@@ -4611,14 +4696,15 @@ fn paths_in_code(
             Some(program) if takers.all(|other| other == program) => reads(program, text, None),
             _ => Code::Any,
         };
-        if let Code::Opens(files) = known {
-            files
-                .iter()
-                .try_for_each(|file| keep_path(file, &listed, &mut seen))?;
+        if let Code::Opens(read) = known {
+            keep_opened(&read, &listed, &mut seen)?;
             continue;
         }
         let typed = programs.iter().any(|p| types_commands(p, text));
         let typed = typed || matches!(known, Code::Used);
+        let program = programs.first().map_or("", String::as_str);
+        let shown = shown_text(&known, program, text);
+        let text = shown.as_deref().unwrap_or(text);
         // Code on the standard input is read by every program the line runs that takes it.
         let members = programs
             .iter()
@@ -4627,6 +4713,30 @@ fn paths_in_code(
         scan_code(text, false, typed, members, &listed, &mut seen)?;
     }
     Ok(seen.into_iter().collect())
+}
+
+/// Keep the files that code opens, and the paths in the lines of the programs it starts.
+fn keep_opened(
+    read: &edits::Opened,
+    cwd: &[CwdNames],
+    seen: &mut std::collections::BTreeSet<String>,
+) -> Result<(), TooComplex> {
+    read.files
+        .iter()
+        .try_for_each(|file| keep_path(file, cwd, seen))?;
+    read.runs
+        .iter()
+        .try_for_each(|run| scan_code(run, false, true, false, cwd, seen))
+}
+
+/// The code `text` of a `program` that the line only shows ([`Code::Shown`]), without the prose of its strings
+/// where that can be told: Node's ([`crate::gates::bash::without_prose`]).
+fn shown_text(known: &Code, program: &str, text: &str) -> Option<String> {
+    let node = matches!(
+        program,
+        "node" | "nodejs" | "bun" | "deno" | "tsx" | "ts-node"
+    );
+    (node && matches!(known, Code::Shown)).then(|| crate::gates::bash::without_prose(text))?
 }
 
 /// Whether a word an interpreter is given looks like code: it holds a space, a bracket, a quote or a
@@ -5922,6 +6032,7 @@ fn path_check(
     signed: &SignerUses,
     lists: bool,
     sure: &[String],
+    parsed: Option<&shell::Parsed>,
 ) -> Result<Option<(String, Matched)>, TooComplex> {
     let mut cwds = Cwds::new(hook_cwd);
     let mut budget = MAX_WORDS;
@@ -5934,7 +6045,13 @@ fn path_check(
     for (c, cmd) in commands.iter().enumerate() {
         Judged::command(c);
         let program = cmd.program();
-        cwds.track(cmd, sure);
+        // CDPATH counts for a `cd` alone.
+        let env = |name: &str| std::env::var(name).ok();
+        let cdpath = match (parsed, is_cd(cmd)) {
+            (Some(parsed), true) => cdpath_at(parsed, c, &env),
+            _ => Cdpath::Unset,
+        };
+        cwds.track_through(cmd, sure, &cdpath);
         if is_metadata(cmd)
             || lists && (shows_no_content(cmd) || lists_in_loop(commands, cmd, shows_no_content))
         {
@@ -6866,7 +6983,13 @@ impl Cwds {
     /// Take where `cmd` runs: where Scope's walk of the line has it run ([`walked_dirs`]), and the
     /// directory it goes to when it is a `cd` ([`Cwds::follow`]).
     fn track(&mut self, cmd: &SimpleCommand, sure: &[String]) {
-        self.follow(cmd, sure);
+        self.track_through(cmd, sure, &Cdpath::Unset);
+    }
+
+    /// [`Cwds::track`], where a `cd` may also go to each folder `cdpath` lists that holds its target
+    /// ([`cdpath_search`]).
+    fn track_through(&mut self, cmd: &SimpleCommand, sure: &[String], cdpath: &Cdpath) {
+        self.follow(cmd, sure, cdpath);
         for dir in walked_dirs(cmd) {
             if self.all.len() >= 2 * MAX_CWDS {
                 break;
@@ -6881,7 +7004,7 @@ impl Cwds {
     /// before it stay possible, unless it is one of the `sure` ones ([`sure_cds`]) and goes to a
     /// folder that is there. One the hook cannot spell out (`cd "$(cat dir.txt)"`, `cd "$D"/x`)
     /// cannot be placed ([`UNPLACED`]).
-    fn follow(&mut self, cmd: &SimpleCommand, sure: &[String]) {
+    fn follow(&mut self, cmd: &SimpleCommand, sure: &[String], cdpath: &Cdpath) {
         if !is_cd(cmd) {
             return;
         }
@@ -6944,6 +7067,11 @@ impl Cwds {
             for dir in resolve_all(&variant, &placed) {
                 opens &= crate::localfs::is_dir(&dir);
                 found.extend(cd_places(&dir));
+            }
+            for dir in &placed {
+                if let Searched::In(listed) = cdpath_search(&variant, Some(dir), cdpath) {
+                    found.extend(listed.iter().flat_map(|path| cd_places(path)));
+                }
             }
         }
         let mut seen = Vec::new();
@@ -9597,7 +9725,11 @@ mod tests {
             format!("echo \"see `{pipe}`\""),
             format!("if a; then echo $({pipe}); fi"),
         ] {
-            assert!(verdict(&command).is_some(), "{command}");
+            // What `ls` prints is the argument of the `cat` that xargs runs, which the secrets gate
+            // denies already; this gate leaves that deny to stand.
+            let secrets = crate::gates::secrets::decide(&command, Path::new("/tmp"), &policy);
+            let denied = matches!(secrets, Decision::Deny { .. });
+            assert!(verdict(&command).is_some() || denied, "{command}");
         }
         for command in [
             format!("git commit -m 'fix `{pipe}` and $({pipe})'"),
@@ -9732,6 +9864,7 @@ mod tests {
                 &SignerUses::default(),
                 false,
                 &[],
+                None,
             );
             let Ok(Some((what, matched))) = hit else {
                 panic!("{c}: {hit:?}");
@@ -9854,6 +9987,7 @@ mod tests {
                 &SignerUses::default(),
                 false,
                 &[],
+                None,
             )
             .ok()
             .flatten()

@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use crate::gates::encoded::{self, Decoder};
 
-use super::command::{runs_input, runs_output};
+use super::command::{feed_group, runs_input, runs_output};
 use super::functions::{self, Body};
 use super::order::{self, Place};
 #[cfg(doc)]
@@ -13,8 +13,8 @@ use super::written::{self, executed, By};
 use super::{
     assignment_name, cmd_word_boundary, elsewhere, finish_command, inline, is_harmless_target,
     is_metachar, is_reserved, opaque_code, parse_given, parse_into, parse_perhaps, reads_code,
-    unread, variables, zsh, Output, Parsed, Pending, Reads, Redirection, Script, Stdin, Step, Word,
-    RESERVED,
+    unread, variables, xargs, zsh, Output, Parsed, Pending, Reads, Redirection, Script, Stdin,
+    Step, Word, RESERVED,
 };
 
 /// A here-document waiting for its body.
@@ -71,6 +71,10 @@ struct Group {
     stdin: Option<Rc<Stdin>>,
     /// What its commands read from its standard input.
     reads: Reads,
+    /// How many commands had been read before it.
+    since: usize,
+    /// Where its steps begin in [`Parsed::steps`].
+    steps: usize,
 }
 
 pub(super) struct Lexer<'p> {
@@ -111,6 +115,9 @@ pub(super) struct Lexer<'p> {
     /// Just past the `)` of the last process substitution: its word goes on there, so a `#` right
     /// after it starts no comment (`cat <(true)#; cmd` runs `cmd`).
     procsub_end: Option<usize>,
+    /// The last word read ends in a process substitution after only `/`s (`/<(…)`), which names
+    /// the substitution's own file: the word, with what its body writes.
+    word_procsub: Option<(String, Output)>,
     /// A `[[` began a command of this list, and its `]]` has not come yet.
     testing: bool,
     /// The pending command is a `[[ … ]]` test or a `for ((…))` head: the next word begins another
@@ -146,6 +153,7 @@ impl<'p> Lexer<'p> {
             subs: Vec::new(),
             place: Place::new(&out.order),
             procsub_end: None,
+            word_procsub: None,
             testing: false,
             closed: false,
             short_head: false,
@@ -284,8 +292,16 @@ impl Lexer<'_> {
                     for doc in heredocs.iter_mut().rev().take(given) {
                         doc.decoders.extend(decoder);
                     }
+                    // A compound command that writes a pipe runs in a subshell, in bash and zsh
+                    // alike: its steps are a script's.
+                    let ends = ends_compound(&cmd.words);
+                    let opened = self.groups.last().map(|g| g.steps).filter(|_| pipe && ends);
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, pipe));
+                    if let Some(at) = opened {
+                        self.out.steps.insert(at, Step::Enter { process: false });
+                        self.out.steps.push(Step::Leave);
+                    }
                     self.chained |= !pipe;
                     if pipe {
                         self.place.pipe(&mut self.out.order);
@@ -296,6 +312,15 @@ impl Lexer<'_> {
                 }
                 // zsh's `=(…)` is a process substitution, as `<(…)` is.
                 '<' | '>' | '=' if c != '=' || self.peek_at(1) == Some('(') => {
+                    // zsh's short loop or function body may begin with a redirection, and a command
+                    // of its input alone prints it (`for i (1) <d.txt`, `for ((…)) <d.txt`,
+                    // `f() <d.txt`). The input of `[[ … ]]` stays its own.
+                    let arithmetic_for = self.closed && !ends_test(&cmd.words);
+                    if arithmetic_for || (is_head(&cmd.words) && !is_function_name(&cmd.words)) {
+                        self.short_head = arithmetic_for;
+                        line_reads =
+                            line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
+                    }
                     self.redirection(&mut cmd, &mut heredocs)
                 }
                 '(' if is_head(&cmd.words)
@@ -401,11 +426,13 @@ impl Lexer<'_> {
                     let body_begins = is_head(&cmd.words) && !is_function_name(&cmd.words);
                     if (lone_brace && !cmd.words.is_empty()) || body_begins {
                         // `f() {`, `function f {`, zsh's `f() command` and `for i (1 2) command`:
-                        // the head ends, its body begins.
+                        // the head ends, its body begins (`for i (1) 2>/dev/null cmd` with a
+                        // redirection).
                         line_reads =
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
-                        cmd.words.push(word);
-                    } else if glued {
+                    }
+                    cmd.procsubs.extend(self.word_procsub.take());
+                    if glued {
                         cmd.glued_fd = Some(word.text);
                     } else {
                         cmd.words.push(word);
@@ -499,6 +526,8 @@ impl Lexer<'_> {
                 before: std::mem::take(&mut self.output),
                 stdin: None,
                 reads: Reads::Data,
+                since: self.out.commands.len(),
+                steps: self.out.steps.len(),
             });
             self.place.open(&mut self.out.order);
             self.place.part(&mut self.out.order);
@@ -560,6 +589,7 @@ impl Lexer<'_> {
         let script = Script {
             output: std::mem::replace(&mut self.output, group.before),
             reads: group.reads,
+            since: Some(group.since),
         };
         match self.bodies.pop() {
             Some((at, body)) if at == open => {
@@ -599,10 +629,14 @@ impl Lexer<'_> {
         pending.pipes_out = pipe_next;
         pending.always = !self.chained && self.groups.is_empty() && !pending.piped_in && !pipe_next;
         // The word that ends a compound command stands for it.
-        let ends = matches!(&pending.words[..], [w]
-            if !w.quoted && matches!(w.text.as_str(), "}" | "done" | "fi" | "esac"));
+        let ends = ends_compound(&pending.words);
         let closed = if ends { self.close() } else { None };
         let group = pending.subshell.take().or(closed);
+        // A command with no words but its own input prints it: bash the file of `$(< file)`, the
+        // whole of a substitution, and zsh any such input, through `more` (its READNULLCMD); also
+        // after the reserved words that begin a command (`{ <file; }`, `then <file`, `! <file`).
+        let prints_input =
+            after_reserved(&pending.words).is_empty() && group.is_none() && pending.has_input();
         let shares = !pending.piped_in && !pending.has_input();
         if shares {
             pending.stdin = self.given();
@@ -629,14 +663,32 @@ impl Lexer<'_> {
             if shares {
                 self.shares(group_reads);
             }
+            if let Some(since) = group.since {
+                feed_group(self.out, since, &pending);
+            }
         }
         cmd.piped_in = pipe_next;
         if pipe_next {
             let words: Vec<&str> = pending.words.iter().map(|w| w.text.as_str()).collect();
             let before = pending.stdin.as_deref().map_or("", |stdin| &stdin.from);
             cmd.heredocs_before = pending.heredocs_before + pending.heredocs;
+            let upstream = pending.stdin.as_deref().filter(|_| pending.piped_in);
+            let copied = match (xargs::copies(&pending.words), pending.ahead.is_empty()) {
+                (false, _) => Vec::new(),
+                (true, false) => pending.ahead.clone(),
+                (true, true) => upstream.map(|s| s.copied.clone()).unwrap_or_default(),
+            };
+            let line = xargs::spelled(&pending.words).filter(|_| group.is_none());
+            let line = match upstream {
+                Some(upstream) => {
+                    (upstream.line.as_ref().zip(line)).map(|(a, b)| format!("{a} | {b}"))
+                }
+                None => line.filter(|_| !pending.has_input()),
+            };
             cmd.stdin = Some(Rc::new(Stdin {
                 from: format!("{before} {}", words.join(" ")),
+                copied,
+                line,
                 text: match group {
                     Some(group) => group.output,
                     None => pipe_output(&pending, self.out),
@@ -660,6 +712,9 @@ impl Lexer<'_> {
             },
         };
         if pending.words.is_empty() {
+            if prints_input && !pipe_next {
+                self.output = std::mem::take(&mut self.output).then(Output::Unknown);
+            }
             self.line_documents.push(documents_of);
             return group_reads;
         }
@@ -668,7 +723,11 @@ impl Lexer<'_> {
             self.place.head(&mut self.out.order, head.is_some());
         } else {
             let piped = pending.stdin.clone().filter(|_| pending.piped_in);
-            self.open(&pending.words, piped);
+            self.open(&pending.words, &pending.openers, piped);
+        }
+        if prints_input && !pipe_next {
+            // Within the group or compound command its reserved words open or go on.
+            self.output = std::mem::take(&mut self.output).then(Output::Unknown);
         }
         let indirect = indirect || self.compound_seen;
         self.compound_seen |= pending.words.first().is_some_and(|w| {
@@ -737,6 +796,9 @@ impl Lexer<'_> {
     /// Follow the reserved words that begin a command, up to its first other word.
     fn enter(&mut self, cmd: &mut Pending) {
         while let Some(word) = cmd.words.get(cmd.entered) {
+            if opens_compound(word) {
+                cmd.openers.push(self.out.steps.len());
+            }
             let begins_loop = !word.quoted && matches!(word.text.as_str(), "for" | "foreach");
             if is_reserved(word) || begins_loop {
                 self.place.word(&mut self.out.order, &word.text);
@@ -749,15 +811,19 @@ impl Lexer<'_> {
     }
 
     /// Collect apart what the groups and compound commands that `words` open write and read of
-    /// `stdin`.
-    fn open(&mut self, words: &[Word], stdin: Option<Rc<Stdin>>) {
+    /// `stdin`; `openers` is where the steps of each begin ([`Pending::openers`]).
+    fn open(&mut self, words: &[Word], openers: &[usize], stdin: Option<Rc<Stdin>>) {
+        let mut openers = openers.iter();
         for word in words.iter().take_while(|w| !w.quoted) {
             match word.text.as_str() {
                 "{" | "if" | "while" | "until" | "for" | "select" => {
+                    let steps = openers.next().copied().unwrap_or(self.out.steps.len());
                     self.groups.push(Group {
                         before: std::mem::take(&mut self.output),
                         stdin: stdin.clone(),
                         reads: Reads::Data,
+                        since: self.out.commands.len(),
+                        steps,
                     });
                     if let Some(function) = self.head.take() {
                         self.bodies.push((self.groups.len(), function));
@@ -924,12 +990,14 @@ impl Lexer<'_> {
         });
         if heredoc {
             cmd.heredocs += 1;
-            heredocs.push(Heredoc {
+            let doc = Heredoc {
                 delimiter: target.text,
                 strip_tabs,
                 expands: !target.quoted,
                 decoders: Vec::new(),
-            });
+            };
+            cmd.ahead.extend(self.body_ahead(heredocs, &doc));
+            heredocs.push(doc);
         } else if herestring {
             cmd.herestrings.push(target);
         } else {
@@ -944,6 +1012,27 @@ impl Lexer<'_> {
                 cmd.writes_file = true;
             }
         }
+    }
+
+    /// The body of the here-document `doc`, whose line the lexer is still on, past those of the
+    /// `earlier` ones of the line; nothing is consumed. Only for a script that names `xargs`, whose
+    /// command is recorded before the bodies are read. `None` without one.
+    fn body_ahead(&mut self, earlier: &[Heredoc], doc: &Heredoc) -> Option<Word> {
+        /// Most here-documents of a line read past.
+        const MOST: usize = 8;
+        let xargs = ['x', 'a', 'r', 'g', 's'];
+        if earlier.len() > MOST || !self.chars.windows(xargs.len()).any(|w| w == xargs) {
+            return None;
+        }
+        let start = self.i;
+        let line = self.find(|skip, i| skip.next_line(i))?;
+        self.i = line;
+        for earlier in earlier {
+            self.read_heredoc_body(earlier);
+        }
+        let body = self.read_heredoc_body(doc);
+        self.i = start;
+        Some(doc.word(&body))
     }
 
     /// Consume here-document body lines up to the delimiter line (or the end).
@@ -1120,8 +1209,30 @@ impl Lexer<'_> {
     fn read_word(&mut self) -> Option<Word> {
         let start = self.i;
         let mut word = Word::default();
+        self.word_procsub = None;
+        // A process substitution after only `/`s, as the word's text then stands.
+        let mut slashed: Option<(usize, Output)> = None;
         while let Some(c) = self.peek() {
             match c {
+                '<' | '>'
+                    if self.peek_at(1) == Some('(') && (word.quoted || !word.text.is_empty()) =>
+                {
+                    // `a<(…)`, `--file=>(…)`: inside a word bash and zsh run a process
+                    // substitution too, and put its file's name there (`/<(…)` is `//dev/fd/63`).
+                    self.i += 2;
+                    let body = self.matching_paren()?;
+                    self.out.substitution = true;
+                    self.out.subshell = true;
+                    let script = parse_perhaps(&body, self.depth + 1, self.out);
+                    let only_slashes = word.text.chars().all(|c| c == '/');
+                    word.text.push(c);
+                    word.text.push('(');
+                    word.text.push_str(&body);
+                    word.text.push(')');
+                    word.dynamic = true;
+                    let known = script.output.text().is_some() || script.output.decoded();
+                    slashed = (only_slashes && known).then_some((word.text.len(), script.output));
+                }
                 c if is_metachar(c) => {
                     // `f()`, `a=(1 2)`: a paren inside a command is part of its word.
                     if c == '(' {
@@ -1237,6 +1348,9 @@ impl Lexer<'_> {
                     self.i += 1;
                 }
             }
+        }
+        if let Some((_, output)) = slashed.filter(|(len, _)| *len == word.text.len()) {
+            self.word_procsub = Some((word.text.clone(), output));
         }
         Some(word)
     }
@@ -1711,6 +1825,21 @@ fn in_simple_expansion(chars: &[char], i: usize) -> bool {
     letters > 0 && rest.get(letters) == Some(&'}')
 }
 
+/// The reserved words a command may follow (`{ cmd; }`, `then cmd`, `! cmd`).
+const BEGIN_COMMAND: &[&str] = &[
+    "!", "{", "if", "then", "else", "elif", "do", "while", "until",
+];
+
+/// `words` past the reserved words that begin a command: what it runs, none for a command of its
+/// input alone (`{ <file; }`, `then <file`, `! <file`).
+pub(super) fn after_reserved(words: &[Word]) -> &[Word] {
+    let begins = words
+        .iter()
+        .take_while(|w| !w.quoted && BEGIN_COMMAND.contains(&w.text.as_str()))
+        .count();
+    words.get(begins..).unwrap_or_default()
+}
+
 /// Whether a command, the body, may follow `words`: a function definition's head (`f()`, `f ()`,
 /// `function f`) or a zsh loop's (`for i (1 2)`).
 fn is_head(words: &[Word]) -> bool {
@@ -1719,6 +1848,25 @@ fn is_head(words: &[Word]) -> bool {
             && list.text.starts_with('(')
             && list.text.ends_with(')'));
     loops || defines_function(words)
+}
+
+/// Whether `word` opens a group or a compound command ([`Lexer::open`]).
+fn opens_compound(word: &Word) -> bool {
+    !word.quoted
+        && matches!(
+            word.text.as_str(),
+            "{" | "if" | "while" | "until" | "for" | "select"
+        )
+}
+
+/// Whether `words` are the word that ends a compound command, which stands for it.
+fn ends_compound(words: &[Word]) -> bool {
+    matches!(words, [w] if !w.quoted && matches!(w.text.as_str(), "}" | "done" | "fi" | "esac"))
+}
+
+/// Whether `words` end a `[[ … ]]` test.
+fn ends_test(words: &[Word]) -> bool {
+    words.last().is_some_and(|w| !w.quoted && w.text == "]]")
 }
 
 /// Whether `words` are a function definition's head.

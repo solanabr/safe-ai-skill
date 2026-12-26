@@ -17,8 +17,8 @@ use super::{
     assignment_name, base_name, brace_words, elsewhere, functions, interpreter_at, is_interpreter,
     is_reserved, literal_words, mentions_family, opaque, opaque_code, opaque_script, opaque_shell,
     parse_into, parse_perhaps, reads_code, runs_family, settled, shell_args, shell_script, unread,
-    Alias, Lexer, Output, Parsed, Pending, Reads, Redirection, ShellInput, SimpleCommand, Stdin,
-    Step, Streams, Text, Word, FAMILY, LAUNCHERS, RESERVED, SHELLS,
+    xargs, Alias, Lexer, Output, Parsed, Pending, Reads, Redirection, ShellInput, SimpleCommand,
+    Stdin, Step, Streams, Text, Word, FAMILY, LAUNCHERS, RESERVED, SHELLS,
 };
 
 /// Most scripts made of the line's variables ([`run_script`]); a line with more counts as nested too
@@ -234,6 +234,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         herestrings,
         heredocs,
         documents: _,
+        ahead,
         heredocs_before: _,
         writes_file,
         piped_in,
@@ -252,11 +253,12 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         moved: _,
         always,
         entered: _,
+        openers: _,
     } = pending;
     if !words.iter().all(is_reserved) {
         // To a shell its input is code, like a file it is given. A loop's end (`done < <(…)`)
         // runs nothing.
-        words.extend(input);
+        words.extend(input.clone());
     }
     let given = stdin.as_deref();
     let upstream_emits = given.and_then(|stdin| stdin.text.text());
@@ -285,6 +287,8 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     let mut behind_env = false;
     // `xargs` makes its input a script.
     let mut from_input = Reads::Data;
+    // `xargs` runs it on the input of the group or the script it is in, not read yet.
+    let mut unfed: Option<xargs::Handing> = None;
     // The aliases expanded in this command so far: one is not expanded again inside itself.
     let mut aliased: Vec<String> = Vec::new();
 
@@ -445,6 +449,9 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
         behind_env = program == "env";
         let skip = wrapper_len(&words, shorts, longs, positionals);
         if program == "env" {
+            let options = words.iter().take(skip).skip(1);
+            let options = options.filter(|w| w.text.starts_with('-'));
+            out.env_options.extend(options.map(|w| w.text.clone()));
             if let Some((split, after)) = env_split_string(&words[..skip.min(words.len())]) {
                 // `env -S 'solana …' …`: the string is split into the command's words.
                 let rest = words.split_off(after);
@@ -465,11 +472,12 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             continue;
         }
         let appends = program == "xargs";
-        if appends {
-            out.arg_files
-                .extend(xargs_arg_files(&words[..skip.min(words.len())]));
-        }
-        words.drain(..skip.min(words.len()));
+        let own: Vec<Word> = words.drain(..skip.min(words.len())).collect();
+        let files = match appends {
+            true => xargs_arg_files(&own),
+            false => Vec::new(),
+        };
+        out.arg_files.extend(files.iter().cloned());
         if appends
             && words.first().is_some_and(|w| {
                 let p = base_name(&w.text);
@@ -484,21 +492,52 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 out.opaque_mention = true;
             }
         }
-        if appends && given.is_some() {
-            // `echo .env | xargs cat`: the emitted words become arguments.
-            words.extend(upstream_emits.split_whitespace().map(|t| Word {
-                text: t.to_string(),
-                ..Word::default()
-            }));
-        }
         if appends {
             // xargs appends arguments the command line does not show.
-            words.push(Word {
+            let unshown = Word {
                 text: "$XARGS".to_string(),
                 dynamic: true,
                 splits: true,
                 quoted: false,
-            });
+            };
+            // Without a command it runs `echo`.
+            if !words.is_empty() {
+                // `echo .env | xargs cat`, `xargs cat <<< .env`: the words it reads become arguments,
+                // and what the line does not show is a substitution of it.
+                let handing = xargs::Handing::of(&own);
+                if input.is_some() && words.last() == input.as_ref() {
+                    words.pop();
+                }
+                let fed = Fed {
+                    herestrings: &herestrings,
+                    ahead: &ahead,
+                    heredocs,
+                    input: input.as_ref(),
+                    procsubs: &procsubs,
+                    files: files
+                        .iter()
+                        .map(String::as_str)
+                        .chain(input_files(&redirections)),
+                    subs: &subs,
+                };
+                let mut items = given.map_or_else(Vec::new, |stdin| piped_items(stdin, &handing));
+                items.extend(own_items(fed, &handing, out));
+                let mut runs = handing.runs(&words, &items);
+                if given.is_none() && items.is_empty() {
+                    unfed = Some(handing);
+                }
+                words = runs.pop().unwrap_or_default();
+                for mut run in runs {
+                    run.push(unshown.clone());
+                    let run = Pending {
+                        words: run,
+                        inherited: Some(assignments.clone()),
+                        ..Pending::default()
+                    };
+                    finish_command(run, true, depth, out);
+                }
+            }
+            words.push(unshown);
         }
         if words
             .first()
@@ -1037,6 +1076,8 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
     if out.machine {
         out.in_machine.push(out.commands.len());
     }
+    out.unfed
+        .extend(unfed.map(|handing| (out.commands.len(), handing)));
     out.commands.push(command);
     out.order.recorded(out.commands.len());
     reads
@@ -1055,10 +1096,14 @@ struct Spelling<'a> {
 /// `word` with what the line spells out for it in place, when that is all of it: nothing for each of
 /// its empty command substitutions (`$()`, an empty backquote), and the one value of each variable
 /// the line sets. `None` for a word that keeps an open part (a substitution that prints something, a
-/// variable the line does not set, gives several values or that the command assigns itself), and for
-/// an unquoted word that would split or vanish.
+/// variable the line does not set, gives several values or that the command assigns itself), for
+/// an unquoted word that would split or vanish, and for a process substitution (`<(…)`, `>(…)`,
+/// also inside the word, and zsh's `=(…)`), which names a file the hook cannot know however it is
+/// spelled.
 fn spelled_out(word: &Word, line: &Spelling<'_>, parsed: &Parsed) -> Option<Word> {
-    if !word.dynamic {
+    let substitutes =
+        ["<(", ">("].iter().any(|open| word.text.contains(open)) || word.text.starts_with("=(");
+    if !word.dynamic || substitutes {
         return None;
     }
     let mut text = word.text.replace("``", "");
@@ -1288,6 +1333,101 @@ fn procsub_code<'p>(procsubs: &'p [(String, Output)], word: &str) -> Option<&'p 
         .iter()
         .find(|(text, _)| text == word)
         .map(|(_, output)| output)
+}
+
+/// What a command or a group finds on a standard input of its own, for [`own_items`].
+struct Fed<'a, F> {
+    herestrings: &'a [Word],
+    /// Its here-documents, read ahead, and how many it has.
+    ahead: &'a [Word],
+    heredocs: usize,
+    /// The process substitution it reads (`< <(…)`), and what those the parser resolved print.
+    input: Option<&'a Word>,
+    procsubs: &'a [(String, Output)],
+    /// The files it reads: its redirects', and `xargs -a`'s.
+    files: F,
+    /// What the substitutions among its words print.
+    subs: &'a [(String, Output)],
+}
+
+/// What `xargs` takes from its own standard input, `fed`: the words of each here-string and
+/// here-document (bash reads the last, zsh all of them), and a substitution of each file.
+fn own_items<'a>(
+    fed: Fed<'a, impl Iterator<Item = &'a str>>,
+    handing: &xargs::Handing,
+    out: &Parsed,
+) -> Vec<Word> {
+    let texts = fed.herestrings.iter().chain(fed.ahead);
+    let shown = |here: &Word| match resolve(&here.text, fed.subs) {
+        Output::Text(text) | Output::Substituted(text) if here.dynamic => {
+            variables::in_place(out, &text)
+        }
+        _ => here.text.clone(),
+    };
+    let mut items: Vec<Word> = texts.flat_map(|here| handing.items(&shown(here))).collect();
+    items.extend(
+        fed.files
+            .map(|file| xargs::printed_by(&format!("cat {file}"))),
+    );
+    if let Some(input) = fed.input {
+        let printed = fed.procsubs.iter().find(|(text, _)| *text == input.text);
+        let script = input.text.trim_start_matches("<(");
+        match printed.and_then(|(_, output)| output.text()) {
+            Some(text) => items.extend(handing.items(text)),
+            None => items.push(xargs::printed_by(
+                script.strip_suffix(')').unwrap_or(script),
+            )),
+        }
+    }
+    if fed.heredocs > fed.ahead.len() {
+        items.push(xargs::printed_by("cat /dev/stdin"));
+    }
+    items
+}
+
+/// What `xargs` takes from the pipe `stdin`: the words it is known to hold, else a substitution of
+/// what writes it. A finder's names are its own reader's.
+fn piped_items(stdin: &Stdin, handing: &xargs::Handing) -> Vec<Word> {
+    if let Some(text) = stdin.text.text() {
+        let items = handing.items(text).into_iter();
+        return items.map(xargs::as_printed).collect();
+    }
+    if !stdin.copied.is_empty() {
+        let copied = stdin.copied.iter();
+        return copied.flat_map(|doc| handing.items(&doc.text)).collect();
+    }
+    match xargs::found(&stdin.from) {
+        true => Vec::new(),
+        false => vec![xargs::printed_by(
+            stdin.line.as_deref().unwrap_or("cat /dev/stdin"),
+        )],
+    }
+}
+
+/// Hands what the group, compound command or subshell that `pending` ends reads (`{ xargs rm; } <<<
+/// x`) to the commands `xargs` runs in it, those from the index `since` on.
+pub(super) fn feed_group(out: &mut Parsed, since: usize, pending: &Pending) {
+    if !pending.has_input() {
+        return;
+    }
+    let first = out.unfed.partition_point(|(command, _)| *command < since);
+    for (command, handing) in out.unfed.split_off(first) {
+        let fed = Fed {
+            herestrings: &pending.herestrings,
+            ahead: &pending.ahead,
+            heredocs: pending.heredocs,
+            input: pending.input.as_ref(),
+            procsubs: &pending.procsubs,
+            files: input_files(&pending.redirections),
+            subs: &pending.subs,
+        };
+        let items = own_items(fed, &handing, out);
+        if let Some(command) = out.commands.get_mut(command) {
+            let unshown = command.words.pop();
+            command.words = handing.merged(&command.words, &items);
+            command.words.extend(unshown);
+        }
+    }
 }
 
 /// The files a command's standard input is redirected from.

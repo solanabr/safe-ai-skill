@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use super::discovery::Kind;
 use super::key_use::{last_name, MAKES_A_PATH};
@@ -8,18 +10,122 @@ use super::program_imports::{imported_system, imports, statements, Starts, START
 #[cfg(doc)]
 use super::source::read_code;
 use super::source::{
-    changed_after, inside, is_name, offset_of, reassigned, restored, runs_strings, split_top,
-    statement_of, text_spans, value_of,
+    changed_after, inside, is_name, offset_of, read_starts, reassigned, restored, runs_strings,
+    split_top, statement_of, text_spans, value_of, LINE_END,
 };
 #[cfg(doc)]
 use super::CliLines;
+use crate::gates::codeuse::CODE_PART;
 use crate::gates::envread::calls;
 use crate::gates::{envread, secrets};
 
-/// The text the expression `expr`, at `from` in `code`, makes, as far as it is known: a string
-/// literal, the key's `path` where the value followed (at `value`) stands, a template or an
-/// f-string of known parts, a sum of them, a path made of one ([`MAKES_A_PATH`], `path.join`,
-/// `os.homedir()`), or a variable the code gave one. None for anything else.
+/// A part of a value code makes ([`value_parts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Piece {
+    /// Text the code spells.
+    Text(String),
+    /// Text the code spells with escapes, read loosely (`\n` as a line end): known to the line a
+    /// launched program runs ([`LineParts::launched`]), not to one the Solana rules judge.
+    Loose(String),
+    /// The home the code reads from the system (`os.homedir()`, `os.environ['HOME']`).
+    Home,
+    /// What the code computes and the hook cannot know.
+    Unknown,
+}
+
+/// The text `parts` make where every one is known, the home as `~`; None where one is not.
+pub(super) fn known_text(parts: &[Piece]) -> Option<String> {
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            Piece::Text(known) => text.push_str(known),
+            Piece::Home => text.push('~'),
+            Piece::Loose(_) | Piece::Unknown => return None,
+        }
+    }
+    Some(text)
+}
+
+/// How code reads the home from its environment: the end of a value, in lowercase, without blanks,
+/// `'` for `"` (`os.homedir()`, `os.environ['HOME']`, `process.env.HOME`, `Path.home()`).
+const HOMES: &[&str] = &[
+    "homedir()",
+    "path.home()",
+    "environ['home']",
+    "environ.get('home')",
+    "getenv('home')",
+    "env.home",
+    "env['home']",
+    "env.get('home')",
+    "expanduser('~')",
+];
+
+/// Whether the value code spells as `text` is the home it reads ([`HOMES`]).
+pub(super) fn reads_home(text: &str) -> bool {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+        .replace('"', "'");
+    HOMES.iter().any(|home| text.ends_with(home))
+}
+
+/// `text` with a string's common escapes read: `\n`, `\t`, and an escaped `\`, quote or `$`.
+fn loosely(text: &str) -> String {
+    let text = restored(text);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(escaped @ ('\\' | '\'' | '"' | '`' | '$')) => out.push(escaped),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// `parts` with the texts next to each other as one, a doubled `/` in them as one.
+fn slashes_once(parts: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    for part in parts {
+        match (out.last_mut(), part) {
+            (Some(Piece::Text(last)), Piece::Text(text)) => last.push_str(&text),
+            (_, part) => out.push(part),
+        }
+    }
+    for part in &mut out {
+        if let Piece::Text(text) = part {
+            *text = text.replace("//", "/");
+        }
+    }
+    out
+}
+
+/// `parts`, each a value, joined with `/`.
+fn joined(parts: Vec<Vec<Piece>>) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push(Piece::Text("/".to_string()));
+        }
+        out.extend(part);
+    }
+    slashes_once(out)
+}
+
+/// The text the expression `expr`, at `from` in `code`, makes, as far as it is known
+/// ([`value_parts`], [`known_text`]).
 fn rebuilt_text(
     code: &str,
     from: usize,
@@ -28,41 +134,93 @@ fn rebuilt_text(
     path: &str,
     depth: u8,
 ) -> Option<String> {
+    known_text(&value_parts(code, from, expr, value, path, depth)?)
+}
+
+/// The parts of the value the expression `expr`, at `from` in `code`, makes: a string literal,
+/// the key's `path` where the value followed (at `value`) stands, a template or an f-string and
+/// what it fills, a sum of them, a path made of one ([`MAKES_A_PATH`], `path.join`), the home the
+/// code reads ([`HOMES`]), or a variable the code gave one; [`Piece::Unknown`] for anything else.
+/// None when `expr` is no value at all (empty, or past the depth followed).
+fn value_parts(
+    code: &str,
+    from: usize,
+    expr: &str,
+    value: (usize, usize),
+    path: &str,
+    depth: u8,
+) -> Option<Vec<Piece>> {
     let from = from + (expr.len() - expr.trim_start().len());
     let expr = expr.trim();
     if expr.is_empty() || depth > 6 {
         return None;
     }
     if from == value.0 && from + expr.len() == value.1 {
-        return Some(path.to_string());
+        return Some(vec![Piece::Text(path.to_string())]);
+    }
+    let unknown = || Some(vec![Piece::Unknown]);
+    let part = |at: usize, text: &str| {
+        value_parts(code, at, text, value, path, depth + 1).unwrap_or_else(|| vec![Piece::Unknown])
+    };
+    // A value in brackets: `(Path.home() / 'x')`.
+    if let Some(inner) = expr.strip_prefix('(').and_then(|_| inside(expr, 1)) {
+        if inner.len() + 2 == expr.len() {
+            return Some(part(from + 1, inner));
+        }
     }
     let sum = split_top(expr, '+');
     if sum.len() > 1 {
-        let parts = sum
-            .iter()
-            .map(|(at, part)| rebuilt_text(code, from + at, part, value, path, depth + 1));
-        return parts.collect();
+        return Some(
+            sum.iter()
+                .flat_map(|(at, text)| part(from + at, text))
+                .collect(),
+        );
+    }
+    // Python's `'…%s…' % …` and `'…{}…'.format(…)`: what the code puts in the string.
+    if let Some(parts) = formatted_parts(code, from, expr, value, path, depth) {
+        return Some(parts);
     }
     // The script's own path and folder, for [`CliLines`] to put in place.
     match expr {
         "__filename" | "__file__" | "import.meta.url" | "import.meta.filename" => {
-            return Some(SCRIPT.to_string())
+            return Some(vec![Piece::Text(SCRIPT.to_string())])
         }
-        "__dirname" | "import.meta.dirname" => return Some(format!("{SCRIPT}/..")),
+        "__dirname" | "import.meta.dirname" => {
+            return Some(vec![Piece::Text(format!("{SCRIPT}/.."))])
+        }
         _ => {}
     }
     // pathlib's `Path(__file__).parent / 'app'`, `.resolve()`, `.absolute()`.
     let parts = split_top(expr, '/');
     if parts.len() > 1 {
-        let parts = parts
-            .iter()
-            .map(|(at, part)| rebuilt_text(code, from + at, part, value, path, depth + 1));
-        return Some(parts.collect::<Option<Vec<_>>>()?.join("/"));
+        let parts = parts.iter().map(|(at, text)| part(from + at, text));
+        let mut out = Vec::new();
+        for (i, made) in parts.enumerate() {
+            if i > 0 {
+                out.push(Piece::Text("/".to_string()));
+            }
+            out.extend(made);
+        }
+        return Some(out);
     }
-    for (suffix, up) in [(".parent", "/.."), (".resolve()", ""), (".absolute()", "")] {
+    let same = [".resolve()", ".absolute()", ".expanduser()"].map(|suffix| (suffix, ""));
+    for (suffix, up) in [(".parent", "/..")].into_iter().chain(same) {
         if let Some(of) = expr.strip_suffix(suffix) {
-            let made = rebuilt_text(code, from, of, value, path, depth + 1)?;
-            return Some(format!("{made}{up}"));
+            let mut made = part(from, of);
+            made.push(Piece::Text(up.to_string()));
+            return Some(made);
+        }
+    }
+    // `Path('~/x').joinpath('a', 'b')`: the path, and each part after it.
+    if let Some(open) = expr.rfind(".joinpath(").map(|at| at + ".joinpath".len()) {
+        let inner = inside(expr, open + 1).filter(|inner| open + inner.len() + 2 == expr.len());
+        if let Some(inner) = inner {
+            let base = &expr[..open - ".joinpath".len()];
+            let given = split_top(inner, ',').into_iter();
+            let given = given.map(|(at, text)| part(from + open + 1 + at, text));
+            return Some(joined(
+                std::iter::once(part(from, base)).chain(given).collect(),
+            ));
         }
     }
     let quoted = expr.find(['\'', '"', '`']);
@@ -71,47 +229,102 @@ fn rebuilt_text(
         let body = &expr[at..];
         let quote = body.chars().next()?;
         if body.len() < 2 || !body.ends_with(quote) {
-            return None;
+            return unknown();
         }
         let inner = &body[1..body.len() - 1];
         let filled = quote == '`' || prefix.contains(['f', 'F']);
         let start = from + at + 1;
-        return filled_text(code, start, inner, quote == '`', filled, value, path, depth);
+        return filled_parts(code, start, inner, quote == '`', filled, value, path, depth);
+    }
+    if reads_home(expr) {
+        return Some(vec![Piece::Home]);
     }
     if is_name(expr) {
-        let given = value_of(code, expr, from)?;
-        if reassigned(code, expr, from) || changed_after(code, expr, offset_of(code, given)?, from)
-        {
-            return None;
+        let Some(given) = value_of(code, expr, from) else {
+            // A loop over a glob gives each file it matches: the pattern.
+            return match globbed(code, expr, from) {
+                Some((at, pattern)) => Some(part(at, pattern)),
+                None => unknown(),
+            };
+        };
+        let Some(given_at) = offset_of(code, given) else {
+            return unknown();
+        };
+        if reassigned(code, expr, from) || changed_after(code, expr, given_at, from) {
+            return unknown();
         }
         let given = statement_of(given.trim_start());
-        return rebuilt_text(code, offset_of(code, given)?, given, value, path, depth + 1);
+        let Some(given_at) = offset_of(code, given) else {
+            return unknown();
+        };
+        return Some(part(given_at, given));
     }
-    let open = expr.find('(')?;
-    let inner = expr.strip_suffix(')')?.get(open + 1..)?;
+    let Some(open) = expr.find('(') else {
+        return unknown();
+    };
+    let Some(inner) = expr.strip_suffix(')').and_then(|e| e.get(open + 1..)) else {
+        return unknown();
+    };
     let at = from + open + 1;
     let args = split_top(inner, ',');
-    let arg = |(start, part): &(usize, &str)| {
-        rebuilt_text(code, at + start, part, value, path, depth + 1)
-    };
+    let arg = |(start, text): &(usize, &str)| part(at + start, text);
     match last_name(expr[..open].trim()) {
-        "homedir" | "home" if inner.trim().is_empty() => Some("~".to_string()),
-        "join" => {
-            let parts: Vec<String> = args.iter().map(arg).collect::<Option<_>>()?;
-            Some(parts.join("/").replace("//", "/"))
-        }
+        "homedir" | "home" if inner.trim().is_empty() => Some(vec![Piece::Home]),
+        "join" => Some(joined(args.iter().map(arg).collect())),
         // Node's `path.resolve(__dirname, '..')`: a part from the root starts over.
         "resolve" if args.len() > 1 => {
-            let parts: Vec<String> = args.iter().map(arg).collect::<Option<_>>()?;
-            let rooted = |part: &String| part.starts_with(['/', '~']) || part.contains(SCRIPT);
+            let parts: Vec<Vec<Piece>> = args.iter().map(arg).collect();
+            let rooted = |part: &Vec<Piece>| match part.first() {
+                Some(Piece::Home) => true,
+                Some(Piece::Text(text)) => text.starts_with(['/', '~']) || text.contains(SCRIPT),
+                _ => false,
+            };
             let from_root = parts.iter().rposition(rooted).unwrap_or(0);
-            Some(parts[from_root..].join("/").replace("//", "/"))
+            Some(joined(parts[from_root..].to_vec()))
         }
-        "dirname" => Some(format!("{}/..", arg(args.first()?)?)),
-        "fileURLToPath" => arg(args.first()?),
-        name if MAKES_A_PATH.contains(&name) => arg(args.first()?),
-        _ => None,
+        "dirname" => {
+            let mut made = arg(args.first()?);
+            made.push(Piece::Text("/..".to_string()));
+            Some(made)
+        }
+        "fileURLToPath" => Some(arg(args.first()?)),
+        name if MAKES_A_PATH.contains(&name) => Some(arg(args.first()?)),
+        _ => unknown(),
     }
+}
+
+/// Whether the text in brackets `text` (`("~/x")`) is a string literal alone.
+fn quoted_inner(text: &str) -> bool {
+    let inner = text.trim_start_matches('(').trim_end_matches(')').trim();
+    let quote = inner.chars().next().filter(|c| matches!(c, '\'' | '"'));
+    quote.is_some_and(|q| {
+        inner.len() >= 2 && inner.ends_with(q) && !inner[1..inner.len() - 1].contains(q)
+    })
+}
+
+/// The pattern of the glob a Python loop before `at` of `code` gives `name` its values from
+/// (`for p in glob.glob(PATTERN):`), and where it starts: each value is a file it matches.
+fn globbed<'c>(code: &'c str, name: &str, at: usize) -> Option<(usize, &'c str)> {
+    let head = format!("for {name} in ");
+    // Before it, or after it in a comprehension (`[open(p).read() for p in glob.glob(…)]`).
+    let line = code.get(at..)?.split('\n').next()?;
+    let after = || line.find(&head).map(|found| at + found);
+    let start = code.get(..at)?.rfind(&head).or_else(after)? + head.len();
+    // `sorted(glob.glob(…))`, `list(…)`
+    let list = ["sorted(", "list("].into_iter();
+    let start = start
+        + list
+            .filter(|list| code[start..].starts_with(list))
+            .map(str::len)
+            .sum::<usize>();
+    let rest = &code[start..];
+    let call = ["glob.glob(", "glob.iglob(", "iglob(", "glob("]
+        .into_iter()
+        .find(|call| rest.starts_with(call))?;
+    let open = start + call.len();
+    let inner = inside(code, open)?;
+    let (offset, first) = split_top(inner, ',').into_iter().next()?;
+    Some((open + offset, first))
 }
 
 /// The file code typed on a line counts as read from: Node's `[eval]` in the folder the line runs
@@ -148,42 +361,293 @@ pub(super) fn placed_in(
     Some((line, folders))
 }
 
-/// The lines that the programs `code` starts run, as far as they are known, whatever they are
-/// given ([`program_starts`]).
-pub(super) fn started_lines(code: &str, kind: Kind) -> Vec<Rebuilt> {
-    let mut lines: Vec<Rebuilt> = program_starts(code, kind)
-        .into_iter()
-        .filter_map(|(_, rebuilt)| rebuilt)
-        .collect();
-    // Code that runs strings as code ([`runs_strings`]): the programs its strings start, read
-    // after it, with its imports.
-    if runs_strings(code, kind) {
-        let (comments, texts) = text_spans(code, kind);
-        let strings = texts.iter().filter(|span| !comments.contains(span));
-        let strings: Vec<String> = strings.map(|span| restored(&code[span.clone()])).collect();
-        let all = format!("{code}\n{}", strings.join("\n"));
-        let found = program_starts(&all, kind).into_iter();
-        let found = found.filter(|(span, _)| span.start > code.len());
-        lines.extend(found.filter_map(|(_, rebuilt)| rebuilt));
-    }
-    lines
+/// The language of a text of code the reader of starts reads ([`started`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tongue {
+    Python,
+    Node,
+    Perl,
+    Ruby,
 }
 
-/// Every program start of `code`, where it stands and the line it runs rebuilt whatever it is given
-/// ([`rebuilt_line`], [`rebuilt_template`]), None where that line is not known: every call that
-/// starts one ([`Starts`]) and every command of zx's or Bun's `$`.
-pub(super) fn program_starts(code: &str, kind: Kind) -> Vec<(Range<usize>, Option<Rebuilt>)> {
+impl Tongue {
+    /// Python's (`python`) or Node's.
+    pub(crate) fn of_python(python: bool) -> Tongue {
+        match python {
+            true => Tongue::Python,
+            false => Tongue::Node,
+        }
+    }
+
+    /// The tongue of a script file of `kind`, Python's or Node's.
+    pub(super) fn of_kind(kind: Kind) -> Tongue {
+        Tongue::of_python(kind == Kind::Python)
+    }
+
+    /// The kind of code Python's and Node's reader reads it as ([`program_starts`]); None for Perl
+    /// and Ruby, which [`super::perl_ruby`] reads.
+    pub(super) fn kind(self) -> Option<Kind> {
+        match self {
+            Tongue::Python => Some(Kind::Python),
+            Tongue::Node => Some(Kind::Node),
+            Tongue::Perl | Tongue::Ruby => None,
+        }
+    }
+
+    /// The line that runs `code` given inline: `python3 -c`, `node -e`, `perl -e`, `ruby -e`.
+    pub(super) fn inline(self, code: &str) -> String {
+        let program = match self {
+            Tongue::Python => "python3 -c",
+            Tongue::Node => "node -e",
+            Tongue::Perl => "perl -e",
+            Tongue::Ruby => "ruby -e",
+        };
+        format!("{program} '{}'", code.replace('\'', r"'\''"))
+    }
+}
+
+/// What a text of code starts, read once ([`started`]).
+pub(super) struct Started {
+    /// The code as the reader reads it ([`read_starts`]).
+    pub(super) read: String,
+    /// Each program start of the read code ([`program_starts`]).
+    pub(super) starts: Vec<Start>,
+    /// The known lines of every start, the strings the code runs as code included.
+    pub(super) lines: Vec<Rebuilt>,
+    /// The line a shell would be given to run each start, known or not, the strings the code runs
+    /// as code included ([`LineParts::launched`]).
+    pub(super) launched: Vec<String>,
+    /// Each start whose line is known, a file call's too, with the line of the code it stands on
+    /// from 1 (a string run as code, or a call of a function of the code's own: where that stands):
+    /// what a script file's lines are judged by (`super::code_findings`).
+    pub(super) numbered: Vec<(usize, Rebuilt)>,
+}
+
+/// Most texts [`started`] keeps; past it the one read first is read again when asked for.
+const MAX_STARTED: usize = 16;
+
+thread_local! {
+    /// The texts read in this hook call, with their language ([`started`]).
+    static STARTED: RefCell<Vec<(Tongue, String, Rc<Started>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What `code`, in `tongue`, starts ([`Started`]): Python's and Node's by [`program_starts`],
+/// Perl's and Ruby's by [`super::perl_ruby::starts`]. It is read once: the gates of one hook call
+/// ask for the same text, and what it starts depends on its text alone. Where each line runs, and
+/// what is made of it, is the caller's.
+pub(super) fn started(code: &str, tongue: Tongue) -> Rc<Started> {
+    let kept = STARTED.with(|memo| {
+        memo.borrow()
+            .iter()
+            .find(|(of, text, _)| *of == tongue && text == code)
+            .map(|(_, _, read)| Rc::clone(read))
+    });
+    if let Some(read) = kept {
+        return read;
+    }
+    let made = Rc::new(match tongue.kind() {
+        Some(kind) => {
+            let read = read_starts(code, kind);
+            let starts = program_starts(&read, kind);
+            let (lines, launched, numbered) = lines_of(&read, kind, &starts);
+            Started {
+                read,
+                starts,
+                lines,
+                launched,
+                numbered,
+            }
+        }
+        None => {
+            let starts = super::perl_ruby::starts(code, tongue);
+            let ends = line_starts(code);
+            Started {
+                numbered: starts
+                    .iter()
+                    .filter_map(|s| Some((line_of(&ends, s.span.start), s.known.clone()?)))
+                    .collect(),
+                read: code.to_string(),
+                lines: starts
+                    .iter()
+                    .filter(|s| !s.file)
+                    .filter_map(|s| s.known.clone())
+                    .collect(),
+                launched: starts.iter().filter_map(|s| s.launched.clone()).collect(),
+                starts,
+            }
+        }
+    });
+    STARTED.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() >= MAX_STARTED {
+            memo.remove(0);
+        }
+        memo.push((tongue, code.to_string(), Rc::clone(&made)));
+    });
+    made
+}
+
+/// The lines that the programs `code` starts run, as far as they are known, whatever they are
+/// given ([`program_starts`]).
+#[cfg(test)]
+pub(super) fn started_lines(code: &str, kind: Kind) -> Vec<Rebuilt> {
+    lines_of(code, kind, &program_starts(code, kind)).0
+}
+
+/// Where each line of `read` after its first begins: past its line ends, those a long string holds
+/// too ([`LINE_END`]).
+fn line_starts(read: &str) -> Vec<usize> {
+    read.char_indices()
+        .filter(|&(_, c)| matches!(c, '\n' | LINE_END))
+        .map(|(at, c)| at + c.len_utf8())
+        .collect()
+}
+
+/// The line, from 1, that the byte `at` stands on in a text whose lines begin at `starts`
+/// ([`line_starts`]).
+fn line_of(starts: &[usize], at: usize) -> usize {
+    starts.partition_point(|&start| start <= at) + 1
+}
+
+/// The known lines, the launched ones ([`Started::launched`]) and the known
+/// ones with their lines ([`Started::numbered`]) of `code`, whose program starts are `starts`.
+fn lines_of(
+    code: &str,
+    kind: Kind,
+    starts: &[Start],
+) -> (Vec<Rebuilt>, Vec<String>, Vec<(usize, Rebuilt)>) {
+    let ends = line_starts(code);
+    let mut numbered: Vec<(usize, Rebuilt)> = starts
+        .iter()
+        .filter_map(|start| Some((line_of(&ends, start.span.start), start.known.clone()?)))
+        .collect();
+    let mut lines: Vec<Rebuilt> = starts
+        .iter()
+        .filter(|start| !start.file)
+        .filter_map(|start| start.known.clone())
+        .collect();
+    let mut launched: Vec<String> = starts
+        .iter()
+        .filter_map(|start| start.launched.clone())
+        .collect();
+    // What the code runs that its text does not spell where it runs it, read once after the text
+    // with its imports, each with where it stands in the code: the strings it runs as code
+    // ([`runs_strings`]), and each call of a function of its own that starts a program, as that
+    // function's body given the call's arguments ([`super::wrappers::calls_of`]).
+    let (comments, texts) = text_spans(code, kind);
+    let mut after: Vec<(usize, String)> = Vec::new();
+    if runs_strings(code, kind) {
+        let strings = texts.iter().filter(|span| !comments.contains(span));
+        after.extend(strings.map(|span| (span.start, restored(&code[span.clone()]))));
+    }
+    let spans: Vec<Range<usize>> = comments.iter().chain(&texts).cloned().collect();
+    // A function that only reads a file is no wrapper ([`Start::file_read`]).
+    let starting: Vec<Start> = starts
+        .iter()
+        .filter(|start| start.launched.is_some())
+        .cloned()
+        .collect();
+    after.extend(super::wrappers::calls_of(code, kind, &starting, &spans));
+    if !after.is_empty() {
+        let texts: Vec<&str> = after.iter().map(|(_, text)| text.as_str()).collect();
+        let all = format!("{code}\n{}", texts.join("\n"));
+        // Where each piece begins in `all`, and the line of the code it stands for.
+        let mut next = code.len() + 1;
+        let begins: Vec<(usize, usize)> = after
+            .iter()
+            .map(|(at, text)| {
+                let begin = (next, line_of(&ends, *at));
+                next += text.len() + 1;
+                begin
+            })
+            .collect();
+        for start in program_starts_from(&all, kind, code.len() + 1) {
+            let line = begins
+                .iter()
+                .rev()
+                .find(|(begin, _)| *begin <= start.span.start)
+                .map_or(1, |(_, line)| *line);
+            numbered.extend(start.known.clone().map(|known| (line, known)));
+            if !start.file {
+                lines.extend(start.known);
+            }
+            launched.extend(start.launched);
+        }
+    }
+    (lines, launched, numbered)
+}
+
+/// A program start of code: where it stands, its line as typed where every part of it is known
+/// ([`LineParts::known`]), and the line a shell would be given to run the same
+/// ([`LineParts::launched`]). Neither line where the start's line is not read at all. A file call
+/// the code makes in its own process (`shutil.rmtree`) is one too, as the command that does the
+/// same; only the commands launched are judged by it ([`Started::launched`]).
+#[derive(Clone)]
+pub(super) struct Start {
+    pub(super) span: Range<usize>,
+    pub(super) known: Option<Rebuilt>,
+    pub(super) launched: Option<String>,
+    /// A file call the code makes in its own process, not a program it starts.
+    pub(super) file: bool,
+}
+
+impl Start {
+    /// The start at `span` of the line `parts` make, where it is read.
+    pub(super) fn of(span: Range<usize>, parts: Option<LineParts>) -> Start {
+        Start {
+            span,
+            known: parts.as_ref().and_then(LineParts::known),
+            launched: parts.as_ref().map(LineParts::launched),
+            file: false,
+        }
+    }
+
+    /// The file call at `span` that does what the command `parts` make does.
+    pub(super) fn file_call(span: Range<usize>, parts: LineParts) -> Start {
+        Start {
+            file: true,
+            ..Start::of(span, Some(parts))
+        }
+    }
+
+    /// The read of a file at `span`, as the `cat` that `parts` make: for a script's findings only,
+    /// so it launches no line for the other gates, which read the paths typed code names
+    /// themselves.
+    pub(super) fn file_read(span: Range<usize>, parts: LineParts) -> Start {
+        let mut start = Start {
+            launched: None,
+            ..Start::file_call(span, parts)
+        };
+        if let Some(known) = start.known.as_mut() {
+            known.read = true;
+        }
+        start
+    }
+}
+
+/// Every program start of `code` ([`Start`]), its line rebuilt whatever it is given
+/// ([`line_parts`], [`template_parts`]): every call that starts one ([`Starts`]), every command
+/// of zx's or Bun's `$`, and every file call the code makes in its own process ([`file_starts`]).
+pub(super) fn program_starts(code: &str, kind: Kind) -> Vec<Start> {
+    program_starts_from(code, kind, 0)
+}
+
+/// [`program_starts`] of the starts at `from` or after: what [`lines_of`] reads after a text.
+fn program_starts_from(code: &str, kind: Kind, from: usize) -> Vec<Start> {
+    // What each start asks of all of the text is read once ([`Facts`]).
+    let _held = Facts::hold(code);
     let (comments, texts) = text_spans(code, kind);
     let statements = statements(code);
     let imported = imports(code, &statements);
     let starts = Starts::of(&imported).with_templates(code, &texts, kind, &imported, &statements);
     let none = usize::MAX;
-    let mut found: Vec<(Range<usize>, Option<Rebuilt>)> = starts
+    let mut found: Vec<Start> = starts
         .templates
         .iter()
+        .filter(|(range, _)| range.start >= from)
         .map(|(range, command)| {
-            let rebuilt = rebuilt_template(code, command, none, none, "");
-            (range.start.saturating_sub(1)..range.end + 1, rebuilt)
+            let parts = template_parts(code, command, none, none, "");
+            Start::of(range.start.saturating_sub(1)..range.end + 1, parts)
         })
         .collect();
     let named: HashSet<&str> = STARTS
@@ -195,7 +659,8 @@ pub(super) fn program_starts(code: &str, kind: Kind) -> Vec<(Range<usize>, Optio
     for (open, _) in code.match_indices('(') {
         let before = &code[..open];
         let name = &before[before.trim_end_matches(part).len()..];
-        if !named.contains(name)
+        if open < from
+            || !named.contains(name)
             || secrets::in_spans(&texts, open)
             || secrets::in_spans(&comments, open)
         {
@@ -210,10 +675,409 @@ pub(super) fn program_starts(code: &str, kind: Kind) -> Vec<(Range<usize>, Optio
         };
         if starts.runs(code, call, kind) {
             let span = call.start..call.start + call.text.len();
-            found.push((span, rebuilt_line(code, call, none, none, "")));
+            found.push(Start::of(span, line_parts(code, call, none, none, "")));
         }
     }
+    found.extend(file_starts(code, kind, from));
     found
+}
+
+/// Most file calls read from one text of code; the rest are left to the guards' caps.
+const MAX_FILE_STARTS: usize = 64;
+
+/// The names of the file calls Python and Node code makes in its own process ([`file_op`]).
+const FILE_NAMES: &[&str] = &[
+    "chmod",
+    "chmodSync",
+    "chown",
+    "chownSync",
+    "copy",
+    "copy2",
+    "copyFile",
+    "copyFileSync",
+    "copyfile",
+    "createReadStream",
+    "copytree",
+    "cp",
+    "cpSync",
+    "lchmod",
+    "lchmodSync",
+    "lchown",
+    "lchownSync",
+    "move",
+    "open",
+    "readFile",
+    "readFileSync",
+    "read_bytes",
+    "read_text",
+    "remove",
+    "removedirs",
+    "rename",
+    "renameSync",
+    "renames",
+    "replace",
+    "require",
+    "rm",
+    "rmSync",
+    "rmdir",
+    "rmdirSync",
+    "rmtree",
+    "unlink",
+    "unlinkSync",
+];
+
+/// What a file call does, as a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileOp {
+    RemoveTree,
+    Remove,
+    RemoveDir,
+    Move,
+    Copy(bool),
+    Owner,
+    Mode,
+    /// A read of a file, for a script's findings only ([`Start::file_read`]).
+    Read,
+}
+
+/// The file call `name` of `module` (`.` for a method of a path) in Python or Node (`kind`), with
+/// `recursive` where its options say so (node's `{ recursive: true }`): what it does, and where
+/// its owner or mode is among its arguments. None for any other call.
+fn file_op(
+    kind: Kind,
+    module: &str,
+    name: &str,
+    recursive: bool,
+) -> Option<(FileOp, Option<usize>)> {
+    use FileOp::*;
+    let python = kind == Kind::Python;
+    let node = kind == Kind::Node && matches!(module, "fs" | "promises" | "fsp" | "fsPromises");
+    let tree = |op: FileOp| if recursive { RemoveTree } else { op };
+    Some(match (module, name) {
+        ("shutil", "rmtree") if python => (RemoveTree, None),
+        ("shutil", "move") if python => (Move, None),
+        ("shutil", "copy" | "copy2" | "copyfile") if python => (Copy(false), None),
+        ("shutil", "copytree") if python => (Copy(true), None),
+        ("shutil", "chown") if python => (Owner, Some(1)),
+        ("os", "remove" | "unlink") if python => (Remove, None),
+        ("os", "rmdir" | "removedirs") if python => (RemoveDir, None),
+        ("os", "rename" | "replace" | "renames") if python => (Move, None),
+        ("os", "chown" | "lchown") if python => (Owner, Some(1)),
+        ("os", "chmod" | "lchmod") if python => (Mode, Some(1)),
+        (".", "unlink") if python => (Remove, None),
+        (".", "rmdir") if python => (RemoveDir, None),
+        (".", "rename" | "replace") if python => (Move, None),
+        (".", "chmod" | "lchmod") if python => (Mode, Some(1)),
+        ("" | "io" | "builtins" | "codecs" | "os", "open") if python => (Read, Some(1)),
+        (".", "open") if python => (Read, Some(1)),
+        (".", "read_text" | "read_bytes") if python => (Read, None),
+        (_, "rmSync" | "rm") if node => (tree(Remove), None),
+        (_, "unlinkSync" | "unlink") if node => (Remove, None),
+        (_, "rmdirSync" | "rmdir") if node => (tree(RemoveDir), None),
+        (_, "renameSync" | "rename") if node => (Move, None),
+        (_, "copyFileSync" | "copyFile") if node => (Copy(false), None),
+        (_, "cpSync" | "cp") if node => (Copy(recursive), None),
+        (_, "chownSync" | "chown" | "lchownSync" | "lchown") if node => (Owner, Some(1)),
+        (_, "chmodSync" | "chmod" | "lchmodSync" | "lchmod") if node => (Mode, Some(1)),
+        (_, "readFileSync" | "readFile" | "createReadStream") if node => (Read, None),
+        ("require", "require") => (Read, None),
+        _ => return None,
+    })
+}
+
+/// The file calls Python or Node code makes in its own process, each as the command that does the
+/// same ([`Start::file_call`]): `shutil.rmtree` is `rm -rf`, `os.remove` `rm`, `os.rename` and
+/// `shutil.move` `mv`, `shutil.copy` `cp`, `os.chown` `chown`, `os.chmod` `chmod`,
+/// `Path(…).unlink()` `rm`, and node's `fs` calls the same. Each path is the value the code makes
+/// ([`value_parts`]), through a variable it gives one too. Python's reads (`open` with a mode that
+/// only reads, a path's `read_text` and `read_bytes`) and node's (`readFileSync`, `readFile`,
+/// `createReadStream`) are `cat`, for a script's findings only ([`Start::file_read`]).
+fn file_starts(code: &str, kind: Kind, from: usize) -> Vec<Start> {
+    let (comments, texts) = text_spans(code, kind);
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut out = Vec::new();
+    for (open, _) in code.match_indices('(') {
+        if open < from {
+            continue;
+        }
+        if out.len() >= MAX_FILE_STARTS {
+            break;
+        }
+        let before = &code[..open];
+        let name = &before[before.trim_end_matches(part).len()..];
+        if !FILE_NAMES.contains(&name)
+            || secrets::in_spans(&texts, open)
+            || secrets::in_spans(&comments, open)
+        {
+            continue;
+        }
+        let brackets = calls::around(code, open + 1);
+        let Some(call) = brackets
+            .first()
+            .filter(|call| call.start + call.function.len() == open)
+        else {
+            continue;
+        };
+        out.extend(file_start(code, kind, call, name));
+    }
+    out
+}
+
+/// The module the file call `function` (as the code spells it before its `(`, ending in `name`)
+/// is of: `os`, `shutil`, node's `fs` (`require('fs')`, `fs.promises` too), `.` for a method of a
+/// path (`Path('x').unlink()`), or the module the code imports it from by its name.
+fn module_of<'c>(code: &str, kind: Kind, function: &'c str, name: &str) -> &'c str {
+    let receiver = function[..function.len() - name.len()].trim_end_matches('.');
+    if receiver.is_empty() {
+        let from = |module: &str| {
+            code.contains(&format!("from {module} import"))
+                || code.contains(&format!("require('{module}')"))
+                || code.contains(&format!("require(\"{module}\")"))
+                || code.contains(&format!("from '{module}'"))
+                || code.contains(&format!("from \"{module}\""))
+        };
+        let node_fs = ["fs", "node:fs", "fs/promises", "node:fs/promises"];
+        let shutil = matches!(
+            name,
+            "rmtree" | "move" | "copy" | "copy2" | "copyfile" | "copytree" | "chown"
+        );
+        return match kind {
+            Kind::Python if shutil && from("shutil") => "shutil",
+            Kind::Python if from("os") => "os",
+            Kind::Node if node_fs.into_iter().any(from) => "fs",
+            _ => "",
+        };
+    }
+    let flat: String = receiver.chars().filter(|c| !c.is_whitespace()).collect();
+    let required = [
+        "require('fs')",
+        "require(\"fs\")",
+        "require('node:fs')",
+        "require(\"node:fs\")",
+    ];
+    if required.iter().any(|fs| flat.starts_with(fs)) {
+        return "fs";
+    }
+    if receiver.ends_with(')') {
+        return ".";
+    }
+    receiver.rsplit('.').next().unwrap_or(receiver)
+}
+
+/// The path a method of it at `dot` of `code` is called on, with where it starts, past the methods
+/// before it that give a path (`Path('~/x').expanduser()`, `"~/x"` where the code joins the home to
+/// it): what ends in a `Path(…)` call or a string literal. None for anything else.
+fn path_before(code: &str, dot: usize) -> Option<(usize, &str)> {
+    let mut end = dot;
+    loop {
+        let before = &code[..end];
+        if let Some(quote) = before
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '"' | '\''))
+        {
+            let start = before[..end - 1].rfind(quote)?;
+            return Some((start, &code[start..dot]));
+        }
+        if !before.ends_with(')') {
+            return None;
+        }
+        let made = calls::around(code, end - 1);
+        let made = made.iter().find(|b| b.start + b.text.len() == end)?;
+        match last_name(made.function) {
+            name if name.ends_with("Path") => return Some((made.start, &code[made.start..dot])),
+            "expanduser" | "resolve" | "absolute" | "joinpath"
+                if made.function.starts_with('.') =>
+            {
+                end = made.start;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The start of the file call `call`, named `name`, of `code`; None for no file call.
+fn file_start(code: &str, kind: Kind, call: &calls::Bracket, name: &str) -> Option<Start> {
+    // A method of the path a `Path(…)` call just before it makes (`Path('x').unlink()`), or a
+    // path in brackets (`(Path.home() / 'x').read_text()`): the brackets around it start at its
+    // `.`, so its receiver is that call or those brackets.
+    let made_path = match call.function.starts_with('.') && kind == Kind::Python {
+        true => calls::around(code, call.start.saturating_sub(1))
+            .into_iter()
+            .find(|made| made.start + made.text.len() == call.start)
+            .filter(|made| match made.function {
+                // The code as read has a path it joins from the home as a string: `("~/x")`.
+                "" => {
+                    made.text.contains("Path")
+                        || (name.starts_with("read_") && quoted_inner(made.text))
+                }
+                function => function
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|f| f.ends_with("Path")),
+            }),
+        false => None,
+    };
+    // `p.read_text()`: only a path has these, so `p` is one.
+    let receiver = call.function[..call.function.len() - name.len()].strip_suffix('.');
+    let of_a_path = kind == Kind::Python
+        && matches!(name, "read_text" | "read_bytes")
+        && receiver.is_some_and(is_name);
+    let chained = match &made_path {
+        None if kind == Kind::Python && call.function.starts_with('.') => {
+            let reads = matches!(name, "read_text" | "read_bytes" | "open");
+            path_before(code, call.start).filter(|_| reads)
+        }
+        _ => None,
+    };
+    // `require('./wallet.json')` reads the file: a path of its own, not a module.
+    let required = kind == Kind::Node && call.function == "require";
+    let module = match made_path {
+        Some(_) => ".",
+        None if of_a_path || chained.is_some() => ".",
+        None if required => "require",
+        None => module_of(code, kind, call.function, name),
+    };
+    let open = call.start + call.function.len();
+    let inner = code
+        .get(open..call.start + call.text.len())?
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let from = open + 1;
+    let args = split_top(inner, ',');
+    let options: String = args
+        .iter()
+        .filter(|(_, arg)| arg.trim_start().starts_with('{'))
+        .flat_map(|(_, arg)| arg.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    let recursive = options.contains("recursive") && !options.contains("recursive:false");
+    let (op, setting) = file_op(kind, module, name, recursive)?;
+    let none = (usize::MAX, usize::MAX);
+    let value = |at: usize, text: &str| {
+        value_parts(code, at, text, none, "", 0).unwrap_or_else(|| vec![Piece::Unknown])
+    };
+    // The arguments: a method of a path has the path first. Python's keyword arguments
+    // (`ignore_errors=True`), node's options and callbacks are none.
+    let mut given: Vec<(usize, &str)> = Vec::new();
+    if let Some(path) = chained {
+        given.push(path);
+    } else if let Some(made) = &made_path {
+        given.push((made.start, made.text));
+    } else if module == "." {
+        let receiver = call.function[..call.function.len() - name.len()].trim_end_matches('.');
+        given.push((call.start, receiver));
+    }
+    given.extend(
+        args.iter()
+            .filter(|(_, arg)| {
+                let arg = arg.trim();
+                !arg.is_empty()
+                    && !arg.starts_with('{')
+                    && keyword_value(arg, "").is_none()
+                    && !is_function(arg)
+            })
+            .map(|&(at, arg)| (from + at, arg)),
+    );
+    let text = |word: &str| vec![Piece::Text(word.to_string())];
+    let path = |i: usize| {
+        let parts = given.get(i).map(|&(at, arg)| value(at, arg))?;
+        // Node takes a required file from the folder of the script.
+        match parts.first() {
+            Some(Piece::Text(text)) if required && text.starts_with('.') => {
+                let beside = Piece::Text(format!("{SCRIPT}/../"));
+                Some(std::iter::once(beside).chain(parts).collect())
+            }
+            _ => Some(parts),
+        }
+    };
+    let mut words: Vec<Vec<Piece>> = match op {
+        FileOp::RemoveTree => vec![text("rm"), text("-rf")],
+        FileOp::Remove => vec![text("rm")],
+        FileOp::RemoveDir => vec![text("rmdir")],
+        FileOp::Move => vec![text("mv")],
+        FileOp::Copy(false) => vec![text("cp")],
+        FileOp::Copy(true) => vec![text("cp"), text("-r")],
+        FileOp::Owner => vec![text("chown")],
+        FileOp::Mode => vec![text("chmod")],
+        FileOp::Read => vec![text("cat")],
+    };
+    match (op, setting) {
+        (FileOp::Owner, Some(at)) => {
+            let part = |i: usize| -> Option<Vec<Piece>> {
+                let &(offset, arg) = given.get(i)?;
+                match arg.trim() {
+                    "-1" | "None" | "null" | "undefined" => None,
+                    number if number.parse::<u32>().is_ok() => Some(text(number)),
+                    _ => Some(value(offset, arg)),
+                }
+            };
+            words.push(match (part(at), part(at + 1)) {
+                (None, None) => return None,
+                (Some(user), None) => user,
+                (None, Some(group)) => [text(":"), group].concat(),
+                (Some(user), Some(group)) => [user, text(":"), group].concat(),
+            });
+        }
+        (FileOp::Mode, Some(at)) => {
+            let spelled = given
+                .get(at)
+                .map(|(_, arg)| arg.trim().to_lowercase().replace('_', ""));
+            let spelled = spelled.unwrap_or_default();
+            let mode = if let Some(digits) = spelled.strip_prefix("0o") {
+                u32::from_str_radix(digits, 8).ok()
+            } else if let Some(digits) = spelled.strip_prefix("0x") {
+                u32::from_str_radix(digits, 16).ok()
+            } else if spelled.len() > 1 && spelled.starts_with('0') {
+                u32::from_str_radix(&spelled[1..], 8).ok()
+            } else {
+                spelled.parse::<u32>().ok()
+            };
+            words.push(match mode {
+                Some(mode) => text(&format!("{mode:o}")),
+                None => path(at).unwrap_or_else(|| vec![Piece::Unknown]),
+            });
+        }
+        // A read only: a mode the code spells that writes, appends or makes the file is no read,
+        // nor is one it does not spell.
+        (FileOp::Read, Some(at)) => {
+            let mode = given.get(at).map(|(_, arg)| arg.trim()).or_else(|| {
+                args.iter()
+                    .find_map(|(_, arg)| keyword_value(arg, "mode"))
+                    .map(|(_, mode)| mode.trim())
+            });
+            let reads = mode.is_none_or(|mode| {
+                let quoted = mode.len() >= 2 && mode.starts_with(['\'', '"']);
+                quoted && !mode.contains(['w', 'a', 'x', '+'])
+            });
+            if !reads {
+                return None;
+            }
+        }
+        _ => {}
+    }
+    let paths = match op {
+        FileOp::Move | FileOp::Copy(_) => 2,
+        _ => 1,
+    };
+    let first = words.len();
+    words.extend((0..paths).filter_map(path));
+    if words.len() == first {
+        return None;
+    }
+    // A module is no file the code shows; a JSON file it requires is one.
+    let json = |parts: &Vec<Piece>| {
+        let last = parts.last();
+        matches!(last, Some(Piece::Text(text)) if text.ends_with(".json"))
+    };
+    if required && !words.last().is_some_and(json) {
+        return None;
+    }
+    let parts = LineParts::new(words, false, env_changed(code), call.start);
+    let span = call.start..call.start + call.text.len();
+    Some(match op {
+        FileOp::Read => Start::file_read(span, parts),
+        _ => Start::file_call(span, parts),
+    })
 }
 
 /// Whether code other than its known program starts calls something that may start one: a name
@@ -297,11 +1161,187 @@ fn script_folder(folder: &Path, file: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// [`rebuilt_text`] of a string's `inner` text, which starts at `start` of `code`: as it is, or
-/// with each value put into it (`filled`: `${…}` of a template, `js`, or `{…}` of an f-string)
-/// known.
+/// Python's `'…%s…' % values` and `'…{}…'.format(values)`, at `from` of `code`: the string with
+/// each value put in its place ([`value_parts`]), by its name too (`'{at}'.format(at='x')`,
+/// `'%(at)s' % {'at': 'x'}`), a part past them or one no value names unknown ([`percent_filled`],
+/// [`format_filled`]). None for any other value.
+fn formatted_parts(
+    code: &str,
+    from: usize,
+    expr: &str,
+    value: (usize, usize),
+    path: &str,
+    depth: u8,
+) -> Option<Vec<Piece>> {
+    let literal = |text: &str| -> Option<String> {
+        let text = text.trim();
+        let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
+        let plain = !inner.contains(['\\', '\u{E000}', quote]);
+        plain.then(|| restored(inner))
+    };
+    let arg = |at: usize, text: &str| {
+        value_parts(code, from + at, text, value, path, depth + 1)
+            .unwrap_or_else(|| vec![Piece::Unknown])
+    };
+    if let [(_, format), (values_at, values)] = split_top(expr, '%').as_slice() {
+        let format = literal(format)?;
+        let lead = values.len() - values.trim_start().len();
+        let trimmed = values.trim();
+        // A dict gives each value by its key: a string, `:` and the value.
+        let dict = trimmed.strip_prefix('{').and_then(|d| d.strip_suffix('}'));
+        if let Some(inner) = dict {
+            let named: Named = split_top(inner, ',')
+                .into_iter()
+                .filter_map(|(at, pair)| {
+                    let (key, given) = pair.split_once(':')?;
+                    let given_at = values_at + lead + 1 + at + key.len() + 1;
+                    Some((literal(key)?, arg(given_at, given)))
+                })
+                .collect();
+            return Some(percent_filled(&format, &[], &named));
+        }
+        let args: Vec<Vec<Piece>> = match trimmed
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+        {
+            Some(inner) => split_top(inner, ',')
+                .into_iter()
+                .filter(|(_, text)| !text.trim().is_empty())
+                .map(|(at, text)| arg(values_at + lead + 1 + at, text))
+                .collect(),
+            None => vec![arg(*values_at, values)],
+        };
+        return Some(percent_filled(&format, &args, &[]));
+    }
+    if let [(_, format), (call_at, call)] = split_top(expr, '.').as_slice() {
+        let format = literal(format)?;
+        let inner = call.strip_prefix("format(")?.strip_suffix(')')?;
+        let (mut args, mut named): (Vec<Vec<Piece>>, Named) = (Vec::new(), Vec::new());
+        let given = split_top(inner, ',').into_iter();
+        for (at, text) in given.filter(|(_, text)| !text.trim().is_empty()) {
+            let at = call_at + "format(".len() + at;
+            match keyword_value(text, "") {
+                Some((from, value)) => {
+                    let name = text[..from].trim_end_matches('=').trim();
+                    named.push((name.to_string(), arg(at + from, value)));
+                }
+                None => args.push(arg(at, text)),
+            }
+        }
+        return Some(format_filled(&format, &args, &named));
+    }
+    None
+}
+
+/// The values a string is filled with by name.
+type Named = Vec<(String, Vec<Piece>)>;
+
+/// The value `named` gives `name`; the last one, as Python takes it.
+fn by_name<'v>(named: &'v [(String, Vec<Piece>)], name: &str) -> Option<&'v Vec<Piece>> {
+    let mut given = named.iter().rev();
+    given.find(|(key, _)| key == name).map(|(_, value)| value)
+}
+
+/// `text` with each `%s`-like part Python's `%` fills as the value `args` gives in its place, or
+/// `named` by its `(name)` key; a part past them, or one no value names, unknown; `%%` is `%`.
+fn percent_filled(text: &str, args: &[Vec<Piece>], named: &[(String, Vec<Piece>)]) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut literal = String::new();
+    let mut place = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            literal.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+                literal.push('%');
+            }
+            Some(_) => {
+                // A `(name)` key, flags and width, then the conversion letter.
+                let key: Option<String> = (chars.peek() == Some(&'(')).then(|| {
+                    let inner = chars.by_ref().skip(1);
+                    inner.take_while(|c| *c != ')').collect()
+                });
+                while chars.peek().is_some_and(|c| !c.is_ascii_alphabetic()) {
+                    chars.next();
+                }
+                chars.next();
+                out.push(Piece::Text(std::mem::take(&mut literal)));
+                let given = match &key {
+                    Some(key) => by_name(named, key),
+                    None => args.get(place),
+                };
+                match given {
+                    Some(arg) => out.extend(arg.iter().cloned()),
+                    None => out.push(Piece::Unknown),
+                }
+                place += 1;
+            }
+            None => literal.push('%'),
+        }
+    }
+    out.push(Piece::Text(literal));
+    out
+}
+
+/// `text` with each `{}` or `{n}` part `format` fills as the argument of `args` in that place, and
+/// each `{name}` as the one `named` gives; any other part unknown; `{{` and `}}` are braces.
+fn format_filled(text: &str, args: &[Vec<Piece>], named: &[(String, Vec<Piece>)]) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut literal = String::new();
+    let mut count = 0;
+    let mut rest = text;
+    while let Some(i) = rest.find(['{', '}']) {
+        literal.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if tail.starts_with("{{") || tail.starts_with("}}") || tail.starts_with('}') {
+            let skip = if tail[1..].starts_with(&tail[..1]) {
+                2
+            } else {
+                1
+            };
+            literal.push_str(&tail[..1]);
+            rest = &tail[skip..];
+            continue;
+        }
+        let Some(end) = tail.find('}') else {
+            rest = tail;
+            break;
+        };
+        out.push(Piece::Text(std::mem::take(&mut literal)));
+        let key = tail[1..end]
+            .split([':', '!'])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let place = match key {
+            "" => Some(count),
+            key => key.parse::<usize>().ok(),
+        };
+        let filled = match place {
+            Some(place) => args.get(place),
+            None => by_name(named, key),
+        };
+        let filled = filled.cloned();
+        out.extend(filled.unwrap_or_else(|| vec![Piece::Unknown]));
+        count += 1;
+        rest = &tail[end + 1..];
+    }
+    literal.push_str(rest);
+    out.push(Piece::Text(literal));
+    out
+}
+
+/// The parts of a string's `inner` text, which starts at `start` of `code`: as it is, or with
+/// what each value put into it makes (`filled`: `${…}` of a template, `js`, or `{…}` of an
+/// f-string). Its text is [`Piece::Loose`] where it holds an escape; a brace an f-string spells,
+/// and all after it, [`Piece::Unknown`].
 #[allow(clippy::too_many_arguments)]
-fn filled_text(
+fn filled_parts(
     code: &str,
     start: usize,
     inner: &str,
@@ -310,32 +1350,40 @@ fn filled_text(
     value: (usize, usize),
     path: &str,
     depth: u8,
-) -> Option<String> {
-    if inner.contains(['\\', '\u{E000}']) {
-        return None;
-    }
+) -> Option<Vec<Piece>> {
+    let loose = inner.contains(['\\', '\u{E000}']);
+    let literal = |text: &str| match loose {
+        true => Piece::Loose(loosely(text)),
+        false => Piece::Text(restored(text)),
+    };
     if !filled {
-        return Some(restored(inner));
+        return Some(vec![literal(inner)]);
     }
     let open = if js { "${" } else { "{" };
-    let (mut text, mut rest, mut at) = (String::new(), inner, start);
+    let (mut out, mut rest, mut at) = (Vec::new(), inner, start);
     while let Some(i) = rest.find(open) {
         if !js && rest[i..].starts_with("{{") {
-            return None;
+            out.push(literal(&rest[..i]));
+            out.push(Piece::Unknown);
+            return Some(out);
         }
-        text.push_str(&restored(&rest[..i]));
+        out.push(literal(&rest[..i]));
         let from = i + open.len();
-        let close = from + rest[from..].find('}')?;
-        let made = rebuilt_text(code, at + from, &rest[from..close], value, path, depth + 1)?;
-        text.push_str(&made);
+        let Some(close) = rest[from..].find('}').map(|c| from + c) else {
+            out.push(Piece::Unknown);
+            return Some(out);
+        };
+        let made = value_parts(code, at + from, &rest[from..close], value, path, depth + 1);
+        out.extend(made.unwrap_or_else(|| vec![Piece::Unknown]));
         at += close + 1;
         rest = &rest[close + 1..];
     }
     if !js && rest.contains('}') {
-        return None;
+        out.push(Piece::Unknown);
+        return Some(out);
     }
-    text.push_str(&restored(rest));
-    Some(text)
+    out.push(literal(rest));
+    Some(out)
 }
 
 /// The value of the member `key` of the object literal `object` (`{ key: [...] }`, or `{ key }`,
@@ -354,18 +1402,53 @@ fn member_of<'t>(object: &'t str, key: &str) -> Option<(usize, &'t str)> {
     })
 }
 
-/// The words of the list literal `list` at `from` of `code` (`['solana', 'balance', p]`), or of
-/// the one a variable of that name was given, each known ([`rebuilt_text`]).
-fn list_words(
+/// Whether `text` at `at` of `code` is a list: a literal, a string split into its words, a variable
+/// given one (`cmd = ['solana', …]; run(cmd)`), or lists joined with `+`, each of them one of these
+/// (`RM + [path]`).
+fn is_list_at(code: &str, text: &str, at: usize) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with('[') || is_split(trimmed) {
+        return true;
+    }
+    if is_name(trimmed) {
+        return value_of(code, trimmed, at).is_some_and(|given| {
+            let given = statement_of(given.trim_start());
+            given.starts_with('[') || is_split(given)
+        });
+    }
+    let joined = split_top(text, '+');
+    joined.len() > 1
+        && joined
+            .iter()
+            .all(|&(part_at, part)| is_list_at(code, part, at + part_at))
+}
+
+/// The parts of each word of the list literal `list` at `from` of `code`, or of the one a
+/// variable of that name was given ([`value_parts`]). None when it is no list the code shows.
+fn list_parts(
     code: &str,
     from: usize,
     list: &str,
     value: (usize, usize),
     path: &str,
-) -> Option<Vec<String>> {
+) -> Option<Vec<Vec<Piece>>> {
     let from = from + (list.len() - list.trim_start().len());
     let list = list.trim();
     if let Some(words) = split_words(code, from, list, value, path) {
+        return Some(
+            words
+                .into_iter()
+                .map(|word| vec![Piece::Text(word)])
+                .collect(),
+        );
+    }
+    // Lists joined with `+` are one list (`RM + [path]`).
+    let joined = split_top(list, '+');
+    if joined.len() > 1 {
+        let mut words = Vec::new();
+        for (at, part) in joined {
+            words.extend(list_parts(code, from + at, part, value, path)?);
+        }
         return Some(words);
     }
     if is_name(list) {
@@ -375,14 +1458,19 @@ fn list_words(
             return None;
         }
         let given = statement_of(given.trim_start());
-        return list_words(code, offset_of(code, given)?, given, value, path);
+        return list_parts(code, offset_of(code, given)?, given, value, path);
     }
     let inner = list.strip_prefix('[')?.strip_suffix(']')?;
     let items = split_top(inner, ',');
     let items = items.iter().filter(|(_, item)| !item.trim().is_empty());
-    items
-        .map(|(at, item)| rebuilt_text(code, from + 1 + at, item, value, path, 0))
-        .collect()
+    Some(
+        items
+            .map(|(at, item)| {
+                value_parts(code, from + 1 + at, item, value, path, 0)
+                    .unwrap_or_else(|| vec![Piece::Unknown])
+            })
+            .collect(),
+    )
 }
 
 /// Whether `text` makes a list of the words of a literal ([`split_words`]).
@@ -472,21 +1560,135 @@ fn shlex_words(line: &str) -> Option<Vec<String>> {
 
 /// Words of a command line, quoted where they hold more than plain characters.
 fn shell_words(words: &[String]) -> String {
-    let plain = |word: &str| {
-        !word.is_empty()
-            && word
-                .chars()
-                .all(|c| c.is_alphanumeric() || "-_./~=:@%+,".contains(c))
-    };
-    let quoted = words.iter().map(|word| match plain(word) {
-        true => word.clone(),
+    let quoted: Vec<String> = words.iter().map(|word| quoted_word(word)).collect();
+    quoted.join(" ")
+}
+
+/// `word` as a shell word: as it is where it holds only plain characters, else in single quotes.
+fn quoted_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./~=:@%+,".contains(c));
+    match plain {
+        true => word.to_string(),
         false => format!("'{}'", word.replace('\'', r"'\''")),
-    });
-    quoted.collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// `parts` with the texts next to each other as one (loose text as text), the empty ones left out.
+fn merged(parts: &[Piece]) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    for part in parts {
+        let part = match part {
+            Piece::Loose(text) => Piece::Text(text.clone()),
+            other => other.clone(),
+        };
+        match (out.last_mut(), part) {
+            (_, Piece::Text(text)) if text.is_empty() => {}
+            (Some(Piece::Text(last)), Piece::Text(text)) => last.push_str(&text),
+            (_, part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// `parts` as one shell word that holds the same: the text quoted where a shell would read it
+/// ([`quoted_word`]), the home as `~` where the word starts with it before a `/` or its end and as
+/// `"$HOME"` elsewhere, what the code computes as [`CODE_PART`].
+pub(super) fn shell_word(parts: &[Piece]) -> String {
+    let parts = merged(parts);
+    let mut out = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        match part {
+            Piece::Text(text) => {
+                // The `/` after a `~` that starts the word ends its prefix: it stays bare.
+                let text = match (i, out.as_str()) {
+                    (1, "~") => {
+                        out.push('/');
+                        &text[1..]
+                    }
+                    _ => text.as_str(),
+                };
+                if !text.is_empty() {
+                    out.push_str(&quoted_word(text));
+                }
+            }
+            Piece::Home => {
+                let tilde = i == 0
+                    && match parts.get(1) {
+                        None => true,
+                        Some(Piece::Text(text)) => text.starts_with('/'),
+                        _ => false,
+                    };
+                out.push_str(if tilde { "~" } else { "\"$HOME\"" });
+            }
+            Piece::Unknown | Piece::Loose(_) => out.push_str(CODE_PART),
+        }
+    }
+    if out.is_empty() {
+        out.push_str("''");
+    }
+    out
+}
+
+/// `parts` of a command line, as the shell reads it: the text as it is; the home as `~` where it
+/// starts a word before a `/` or the word's end, and as `$HOME` elsewhere; what the code computes
+/// as [`CODE_PART`]; each spelled for the quotes the text before it leaves open.
+pub(super) fn shell_line(parts: &[Piece]) -> String {
+    let parts = merged(parts);
+    let mut out = String::new();
+    let word_edge = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
+    for (i, part) in parts.iter().enumerate() {
+        let name = match part {
+            Piece::Text(text) => {
+                out.push_str(text);
+                continue;
+            }
+            Piece::Unknown | Piece::Loose(_) => "__CODE_PART",
+            Piece::Home => {
+                let starts = out.is_empty() || out.ends_with(word_edge);
+                let ends = match parts.get(i + 1) {
+                    None => true,
+                    Some(Piece::Text(text)) => text.starts_with(|c: char| c == '/' || word_edge(c)),
+                    _ => false,
+                };
+                if starts && ends && open_quote(&out).is_none() {
+                    out.push('~');
+                    continue;
+                }
+                "HOME"
+            }
+        };
+        match open_quote(&out) {
+            Some('\'') => out.push_str(&format!("'\"${name}\"'")),
+            Some(_) => out.push_str(&format!("${name}")),
+            None => out.push_str(&format!("\"${name}\"")),
+        }
+    }
+    out
+}
+
+/// The quote (`'` or `"`) the shell text `text` leaves open, if any.
+fn open_quote(text: &str) -> Option<char> {
+    let mut open: Option<char> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            (None, '\'' | '"') => open = Some(c),
+            (Some(quote), c) if c == quote => open = None,
+            _ => {}
+        }
+    }
+    open
 }
 
 /// A program's command line rebuilt as typed ([`rebuilt_line`], [`rebuilt_template`]), and the
 /// folder it runs in where the code names one (`cwd='../app'`, `os.chdir('../app')`).
+#[derive(Clone)]
 pub(super) struct Rebuilt {
     pub(super) line: String,
     folder: Option<PathBuf>,
@@ -495,6 +1697,8 @@ pub(super) struct Rebuilt {
     /// The environment the program gets is known: the code changes none ([`env_changed`]), and what
     /// the start gives it is known ([`environment_of`]), on the line as its assignments.
     pub(super) known_env: bool,
+    /// The read of a file the code makes in its own process ([`Start::file_read`]).
+    pub(super) read: bool,
 }
 
 /// How the arguments of a program start give the line it runs, by the function it calls.
@@ -548,6 +1752,101 @@ pub(super) fn rebuilt_line(
     end: usize,
     path: &str,
 ) -> Option<Rebuilt> {
+    line_parts(code, call, at, end, path)?.known()
+}
+
+/// The command line a program start runs, in parts ([`line_parts`], [`rebuilt_template`]): its
+/// words, how they make a line, the folder it runs in and the variables it gets.
+pub(super) struct LineParts {
+    /// Each word, in parts.
+    words: Vec<Vec<Piece>>,
+    /// The words are a shell's line as they stand: the line given at once, the program alone, or
+    /// words a shell joins (`shell=True`); else each is one word of its own.
+    as_line: bool,
+    /// The folder it runs in where the code names one; None when that is not known.
+    folder: Option<Option<PathBuf>>,
+    /// The variables the start gives it, as the line's assignments; None when not known.
+    env: Option<Vec<String>>,
+    /// The code may change its own environment ([`env_changed`]).
+    env_changed: bool,
+    at: usize,
+}
+
+impl LineParts {
+    /// The line `words` make (one shell line where `as_line`), which a start at `at` runs in the
+    /// hook's folder with the code's own environment, which the code may change (`env_changed`):
+    /// Perl's and Ruby's starts ([`super::perl_ruby`]).
+    pub(super) fn new(
+        words: Vec<Vec<Piece>>,
+        as_line: bool,
+        env_changed: bool,
+        at: usize,
+    ) -> LineParts {
+        LineParts {
+            words,
+            as_line,
+            folder: Some(None),
+            env: Some(Vec::new()),
+            env_changed,
+            at,
+        }
+    }
+
+    /// The line as typed, where every part of it is known ([`Rebuilt`]).
+    pub(super) fn known(&self) -> Option<Rebuilt> {
+        let words: Vec<String> = self
+            .words
+            .iter()
+            .map(|word| known_text(word))
+            .collect::<Option<_>>()?;
+        let line = match (words.len(), self.as_line) {
+            (1, _) => words[0].clone(),
+            (_, true) => words.join(" "),
+            _ => shell_words(&words),
+        };
+        let folder = self.folder.clone()?;
+        let line = match self.env.clone().unwrap_or_default() {
+            set if set.is_empty() => line,
+            set => format!("{} {line}", set.join(" ")),
+        };
+        Some(Rebuilt {
+            line,
+            folder,
+            at: self.at,
+            known_env: self.env.is_some() && !self.env_changed,
+            read: false,
+        })
+    }
+
+    /// The line a shell would be given to run the same, each part the hook cannot know as a name
+    /// nothing sets, the home as `~` or `$HOME`.
+    pub(super) fn launched(&self) -> String {
+        let line = match (self.words.len(), self.as_line) {
+            (1, _) | (_, true) => {
+                let words: Vec<String> = self.words.iter().map(|word| shell_line(word)).collect();
+                words.join(" ")
+            }
+            _ => {
+                let words: Vec<String> = self.words.iter().map(|word| shell_word(word)).collect();
+                words.join(" ")
+            }
+        };
+        match self.env.clone().unwrap_or_default() {
+            set if set.is_empty() => line,
+            set => format!("{} {line}", set.join(" ")),
+        }
+    }
+}
+
+/// The command line that the program start `call` of `code` runs, in parts ([`LineParts`]): see
+/// [`rebuilt_line`]. None for a start whose line is not read at all (`os.execv`).
+pub(super) fn line_parts(
+    code: &str,
+    call: &calls::Bracket,
+    at: usize,
+    end: usize,
+    path: &str,
+) -> Option<LineParts> {
     let value = (at, end);
     let form = form_of(call.function);
     if form == Form::Other {
@@ -563,21 +1862,17 @@ pub(super) fn rebuilt_line(
     let args = split_top(inner, ',');
     let (first_at, first) = *args.first()?;
     let rest = &args[1..];
-    // A list, also through a variable given one (`cmd = ['solana', …]; run(cmd)`).
-    let named_list = is_name(first.trim())
-        && value_of(code, first.trim(), from + first_at).is_some_and(|given| {
-            let given = statement_of(given.trim_start());
-            given.starts_with('[') || is_split(given)
-        });
-    let listed = first.trim_start().starts_with('[') || named_list || is_split(first);
-    let (mut words, options) = if listed {
-        (list_words(code, from + first_at, first, value, path)?, rest)
+    let unknown = || vec![vec![Piece::Unknown]];
+    let (words, options) = if is_list_at(code, first, from + first_at) {
+        let words = list_parts(code, from + first_at, first, value, path);
+        (words.unwrap_or_else(unknown), rest)
     } else if first.trim_start().starts_with('{') {
         let (at, cmd) = member_of(first, "cmd")?;
-        let words = list_words(code, from + first_at + at, cmd, value, path)?;
-        (words, &args[..])
+        let words = list_parts(code, from + first_at + at, cmd, value, path);
+        (words.unwrap_or_else(unknown), &args[..])
     } else {
-        let mut words = vec![rebuilt_text(code, from + first_at, first, value, path, 0)?];
+        let program = value_parts(code, from + first_at, first, value, path, 0);
+        let mut words = vec![program.unwrap_or_else(|| vec![Piece::Unknown])];
         match (form, rest.first()) {
             (Form::ProgramThenEach, _) => {
                 for &(at, arg) in rest {
@@ -585,38 +1880,29 @@ pub(super) fn rebuilt_line(
                     if arg_text.starts_with("**") || keyword_value(arg, "").is_some() {
                         break;
                     }
-                    words.push(rebuilt_text(code, from + at, arg, value, path, 0)?);
+                    let made = value_parts(code, from + at, arg, value, path, 0);
+                    words.push(made.unwrap_or_else(|| vec![Piece::Unknown]));
                 }
             }
             (Form::ProgramThenList | Form::NodeModule, Some(&(at, second))) => {
-                words.extend(arguments_of(code, from + at, second, value, path)?);
+                let made = arguments_of(code, from + at, second, value, path);
+                words.extend(made.unwrap_or_else(unknown));
             }
             _ => {}
         }
         if form == Form::NodeModule {
-            words.insert(0, "node".to_string());
+            words.insert(0, vec![Piece::Text("node".to_string())]);
         }
         (words, rest)
     };
-    let line = match words.len() {
-        // The line given at once, or the program alone.
-        1 => words.remove(0),
-        _ if says_shell(code, from, options) => words.join(" "),
-        _ => shell_words(&words),
-    };
-    let folder = folder_of(code, call.start, from, options, value, path)?;
-    // The variables the start gives it, as the line's assignments (`HOME=/x solana …`).
-    let set = environment_of(code, from, options, value, path);
-    let known_env = set.is_some() && !env_changed(code);
-    let line = match set.unwrap_or_default() {
-        set if set.is_empty() => line,
-        set => format!("{} {line}", set.join(" ")),
-    };
-    Some(Rebuilt {
-        line,
-        folder,
+    Some(LineParts {
+        as_line: words.len() == 1 || says_shell(code, from, options),
+        folder: folder_of(code, call.start, from, options, value, path),
+        // The variables the start gives it, as the line's assignments (`HOME=/x solana …`).
+        env: environment_of(code, from, options, value, path),
+        env_changed: env_changed(code),
+        words,
         at: call.start,
-        known_env,
     })
 }
 
@@ -710,6 +1996,14 @@ const OWN_ENVIRONMENT: &[&str] = &["process.env", "os.environ", "Deno.env.toObje
 /// `.set(…)`), a call of it (`` $`…`.env(…) ``), `delete` or `del`, or all of it given to a name or
 /// a function (`e = process.env`, `Object.assign(process.env, …)`).
 fn env_changed(code: &str) -> bool {
+    match Facts::held(code) {
+        Some(facts) => facts.env_changed,
+        None => changes_env(code),
+    }
+}
+
+/// [`env_changed`], read from all of `code`.
+fn changes_env(code: &str) -> bool {
     const LOADS: &[&str] = &["dotenv", "loadEnvFile", "putenv", "unsetenv", "setenv"];
     const CHANGES: &[&str] = &[
         "update",
@@ -798,14 +2092,14 @@ fn arguments_of(
     second: &str,
     value: (usize, usize),
     path: &str,
-) -> Option<Vec<String>> {
+) -> Option<Vec<Vec<Piece>>> {
     if is_split(second) {
-        return list_words(code, at, second, value, path);
+        return list_parts(code, at, second, value, path);
     }
     match given_as(code, at, second)? {
-        Given::List => list_words(code, at, second, value, path),
+        Given::List => list_parts(code, at, second, value, path),
         Given::Object(object_at, object) => match member_of(object, "args") {
-            Some((member, list)) => list_words(code, object_at + member, list, value, path),
+            Some((member, list)) => list_parts(code, object_at + member, list, value, path),
             None if spreads(object) => None,
             None => Some(Vec::new()),
         },
@@ -992,11 +2286,29 @@ fn changed_folder(
     path: &str,
 ) -> Option<Option<PathBuf>> {
     let before = code.get(..start)?;
+    // Where the changes before `start` stand: from the text's facts while it is read.
+    let found: Vec<(usize, &str)> = match Facts::held(code) {
+        Some(facts) => {
+            let before_start = facts.folders.partition_point(|(at, _)| *at < start);
+            facts.folders[..before_start]
+                .iter()
+                .filter(|(at, change)| at + change.len() <= start)
+                .copied()
+                .collect()
+        }
+        None => folder_changes(before),
+    };
     let mut changes: Vec<(usize, &str)> = Vec::new();
-    for (found, _) in before
-        .match_indices("chdir(")
-        .chain(before.match_indices("cd("))
-    {
+    for (found, change) in found {
+        if change == "$.cwd" {
+            let after = &before[found + change.len()..];
+            let given = after.trim_start().strip_prefix('=');
+            if let Some(given) = given.filter(|given| !given.starts_with('=')) {
+                let given = statement_of(given);
+                changes.push((offset_of(code, given)?, given));
+            }
+            continue;
+        }
         let open = found + before[found..].find('(')? + 1;
         // `os.chdir(`, `process.chdir(`, `chdir(` imported by name, zx's `cd(`; not `abcd(`.
         let named = before[..found]
@@ -1005,14 +2317,6 @@ fn changed_folder(
             .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         if named {
             changes.push((open, inside(code, open)?));
-        }
-    }
-    for (found, _) in before.match_indices("$.cwd") {
-        let after = &before[found + "$.cwd".len()..];
-        let given = after.trim_start().strip_prefix('=');
-        if let Some(given) = given.filter(|given| !given.starts_with('=')) {
-            let given = statement_of(given);
-            changes.push((offset_of(code, given)?, given));
         }
     }
     changes.sort_by_key(|(at, _)| *at);
@@ -1026,6 +2330,72 @@ fn changed_folder(
         }
     }
     Some(folder)
+}
+
+/// How code changes folder ([`changed_folder`]).
+const FOLDER_CHANGES: &[&str] = &["chdir(", "cd(", "$.cwd"];
+
+/// Where each change of folder of [`FOLDER_CHANGES`] stands in `text`, with which it is, in the
+/// order they stand.
+fn folder_changes(text: &str) -> Vec<(usize, &'static str)> {
+    let mut changes: Vec<(usize, &'static str)> = FOLDER_CHANGES
+        .iter()
+        .flat_map(|change| text.match_indices(change).map(move |(at, _)| (at, *change)))
+        .collect();
+    changes.sort_unstable();
+    changes
+}
+
+/// What every start read in a text of code asks of all of it ([`program_starts`]): whether the
+/// code may change its environment ([`env_changed`]) and where it changes folder
+/// ([`changed_folder`]). Read once while the text is read, not again for each start: each was a
+/// scan of all of the text, and a long script starts thousands of programs.
+struct Facts {
+    /// The text, by where it starts and its length: it is borrowed, so unchanged, while held.
+    at: usize,
+    len: usize,
+    env_changed: bool,
+    /// Where it changes folder, in order ([`folder_changes`]).
+    folders: Vec<(usize, &'static str)>,
+}
+
+thread_local! {
+    /// The facts of the texts being read ([`Facts::hold`]), the innermost last.
+    static FACTS: RefCell<Vec<Rc<Facts>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The facts of a text, held while it is read ([`Facts::hold`]); let go when dropped.
+struct HeldFacts;
+
+impl Drop for HeldFacts {
+    fn drop(&mut self) {
+        FACTS.with(|held| held.borrow_mut().pop());
+    }
+}
+
+impl Facts {
+    /// Read the facts of `code`, held until what this returns is dropped.
+    fn hold(code: &str) -> HeldFacts {
+        let facts = Facts {
+            at: code.as_ptr() as usize,
+            len: code.len(),
+            env_changed: changes_env(code),
+            folders: folder_changes(code),
+        };
+        FACTS.with(|held| held.borrow_mut().push(Rc::new(facts)));
+        HeldFacts
+    }
+
+    /// The facts held for `code`, while it is being read.
+    fn held(code: &str) -> Option<Rc<Facts>> {
+        FACTS.with(|held| {
+            held.borrow()
+                .iter()
+                .rev()
+                .find(|facts| facts.at == code.as_ptr() as usize && facts.len == code.len())
+                .cloned()
+        })
+    }
 }
 
 /// The folder the expression `folder` at `at` of `code` names ([`rebuilt_text`]), `~` for the home
@@ -1069,24 +2439,40 @@ pub(super) fn rebuilt_template(
     end: usize,
     path: &str,
 ) -> Option<Rebuilt> {
+    template_parts(code, command, at, end, path)?.known()
+}
+
+/// The command line a template of zx's or Bun's `$` runs, in parts ([`rebuilt_template`]).
+pub(super) fn template_parts(
+    code: &str,
+    command: &str,
+    at: usize,
+    end: usize,
+    path: &str,
+) -> Option<LineParts> {
     let start = offset_of(code, command)?;
-    let line = filled_text(code, start, command, true, true, (at, end), path, 0)?;
-    let mut folder = changed_folder(code, start, (at, end), path)?;
-    // Bun's `` $`…`.cwd('../app') ``.
-    let after = code.get(start + command.len() + 1..).unwrap_or_default();
-    if let Some(rest) = after.strip_prefix(".cwd(") {
-        let open = offset_of(code, rest)?;
-        let named = folder_text(code, open, inside(code, open)?, (at, end), path)?;
-        folder = match (folder, named) {
-            (Some(base), Some(named)) => Some(base.join(named)),
-            (base, named) => named.or(base),
-        };
-    }
-    Some(Rebuilt {
-        line,
-        folder,
+    let line = filled_parts(code, start, command, true, true, (at, end), path, 0)?;
+    let folder = || {
+        let mut folder = changed_folder(code, start, (at, end), path)?;
+        // Bun's `` $`…`.cwd('../app') ``.
+        let after = code.get(start + command.len() + 1..).unwrap_or_default();
+        if let Some(rest) = after.strip_prefix(".cwd(") {
+            let open = offset_of(code, rest)?;
+            let named = folder_text(code, open, inside(code, open)?, (at, end), path)?;
+            folder = match (folder, named) {
+                (Some(base), Some(named)) => Some(base.join(named)),
+                (base, named) => named.or(base),
+            };
+        }
+        Some(folder)
+    };
+    Some(LineParts {
+        words: vec![line],
+        as_line: true,
+        folder: folder(),
+        env: Some(Vec::new()),
+        env_changed: env_changed(code),
         at: start,
-        known_env: !env_changed(code),
     })
 }
 

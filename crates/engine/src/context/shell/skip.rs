@@ -152,6 +152,21 @@ impl Skip<'_> {
         self.chars.get(i).copied()
     }
 
+    /// The start of the line after the one `i` is on, as the shell reads lines: a newline in quotes
+    /// or in a substitution goes on with this one. `None` when there is none.
+    pub(super) fn next_line(&mut self, mut i: usize) -> Option<usize> {
+        loop {
+            match self.at(i)? {
+                '\n' => return Some(i + 1),
+                '\\' => i += 2,
+                '#' if cmd_word_boundary(self.chars, i) => i = self.line_end(i),
+                '(' => i = self.code(i + 1, 0)? + 1,
+                c if is_metachar(c) => i += 1,
+                _ => i = self.word(i, 0)?.max(i + 1),
+            }
+        }
+    }
+
     /// After the `(` of shell code (a subshell or a substitution): its `)`.
     pub(super) fn code(&mut self, start: usize, nesting: usize) -> Option<usize> {
         if nesting > MAX_NESTING {

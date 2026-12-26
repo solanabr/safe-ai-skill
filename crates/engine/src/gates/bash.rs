@@ -62,10 +62,12 @@ mod session_key;
 mod writes;
 
 pub(crate) use memo::memo_verdict;
+pub(crate) use ranfiles::launched_lines;
 pub(crate) use ranfiles::typed_default_sent;
 pub(crate) use ranfiles::typed_keypair_kept;
 pub(crate) use ranfiles::typed_started_lines;
 pub(crate) use ranfiles::verdict as ran_files_verdict;
+pub(crate) use ranfiles::without_prose;
 pub(crate) use runs::{anchor_commands, AnchorCommand};
 pub(crate) use writes::solana_written;
 
@@ -1484,10 +1486,12 @@ struct Directories {
 /// Most directories followed.
 const MAX_DIRECTORIES: usize = 16;
 
-/// Where `cmd` may run, following the `cd`s before it on the line from `start`. `None` when one
-/// leads to no directory there is, or something else changes it (`env -C`). A `cd` to a folder the
-/// hook cannot spell out (`cd "$(cat dir.txt)"`), or past the bounds of a walk through links, could
-/// lead anywhere: the command is taken to run in each worst folder, the homes, the project and `/`.
+/// Where `cmd` may run, following the `cd`s before it on the line from `start`, but for those of a
+/// subshell or a script that has ended by then ([`holds_at`]). `None` when one leads to no directory
+/// there is, or something else changes it (`env -C`). A `cd` after it changes nothing for it
+/// (`python3 x.py; cd src`). A `cd` to a folder the hook cannot spell out (`cd "$(cat dir.txt)"`), or
+/// past the bounds of a walk through links, could lead anywhere: the command is taken to run in each
+/// worst folder, the homes, the project and `/`.
 ///
 /// A directory counts where its text folds, as the shell spells it in `$PWD`, and where it physically
 /// resolves, as `cd -P`, a shell set to follow links (which a user's startup files may set unseen)
@@ -1507,7 +1511,8 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
     let at = position(parsed, cmd);
     let before = parsed.commands.iter().enumerate().take(at);
     let mut moved = false;
-    for (i, c) in before.filter(|(_, c)| matches!(c.program().as_str(), "cd" | "pushd" | "popd")) {
+    let moves = |c: &SimpleCommand| matches!(c.program().as_str(), "cd" | "pushd" | "popd");
+    for (i, c) in before.filter(|(i, c)| moves(c) && holds_at(parsed, *i, at)) {
         // Back to where the shell was before the line, which the line does not say.
         let first = !moved;
         moved = true;
@@ -1569,7 +1574,38 @@ fn directories(cmd: &SimpleCommand, parsed: &Parsed, start: &Path) -> Option<Dir
     if cmd.canonical && !dirs.certain {
         dirs.current = dirs.visited.clone();
     }
-    moved.then_some(dirs)
+    // Without a `cd` before it, what changed the folder is a `cd` after it or one that has ended;
+    // not where `env -C app` may have, or a runner whose folder the parser counts for the Solana
+    // tools alone (`pnpm --filter app exec anchor deploy`).
+    let spelled = |option: &&str| parsed.source.contains(*option);
+    let by_env = cmd.indirect
+        && parsed.wrappers.iter().any(|wrapper| wrapper == "env")
+        && ["-C", "--chdir"].iter().any(spelled);
+    let carried = parsed.streams_of(at).is_some_and(|streams| streams.carried);
+    let by_runner = carried && matches!(cmd.program().as_str(), "anchor" | "surfpool");
+    let others = !by_env && !by_runner && parsed.commands.iter().any(moves);
+    (moved || others).then_some(dirs)
+}
+
+/// Whether what the command at `index` changes in its shell still holds where the command at `at`
+/// runs: no subshell, substitution or `sh -c` script around the first has ended between them
+/// ([`shell::Step::Leave`]). Also where the steps of the line do not say.
+fn holds_at(parsed: &Parsed, index: usize, at: usize) -> bool {
+    use shell::Step;
+    let place = |command: usize| parsed.steps.iter().position(|s| *s == Step::Run(command));
+    let (Some(from), Some(to)) = (place(index), place(at)) else {
+        return true;
+    };
+    let mut inside = 0usize;
+    parsed.steps.iter().take(to).skip(from).all(|step| {
+        match step {
+            Step::Enter { .. } => inside += 1,
+            Step::Leave if inside == 0 => return false,
+            Step::Leave => inside -= 1,
+            _ => {}
+        }
+        true
+    })
 }
 
 /// Where `cmd` stands among the line's commands; past the last one when it is none of them as written
@@ -3372,10 +3408,10 @@ fn ask_lists_unavailable(program: &str) -> (Decision, GateMeta) {
     )
 }
 
-/// The verdict of the Python or Node code typed on the line when it is what names a solana-family
-/// program where the parser cannot follow, and every program it starts is known: each line
-/// rebuilt and judged by both hooks typed ([`ranfiles::typed_starts_verdict`]), None inside for no
-/// opinion. None when the interpreter is not alone at the head of the line, when the rest of the
+/// The verdict of the Python, Node, Perl or Ruby code typed on the line when it is what names a
+/// solana-family program where the parser cannot follow, and every program it starts is known: each
+/// line rebuilt and judged by both hooks typed ([`ranfiles::typed_starts_verdict`]), None inside
+/// for no opinion. None when the interpreter is not alone at the head of the line, when the rest of the
 /// line names one too, or when the code's starts are not all known: the ask about code the gate
 /// cannot read stays.
 fn typed_code_verdict(
@@ -3417,13 +3453,14 @@ fn typed_code_verdict(
     {
         return None;
     }
-    let pieces = crate::gates::creddump::typed_pieces(parsed);
+    let pieces = ranfiles::typed_code_pieces(parsed);
     if pieces.is_empty() {
         return None;
     }
     // The line with that code taken out names none where the parser cannot follow.
     let mut rest = command.to_string();
-    for (_, code) in &pieces {
+    for piece in &pieces {
+        let code = piece.text;
         let single = format!("'{}'", code.replace('\'', r"'\''"));
         let spelled = [single.as_str(), code];
         let found = spelled.iter().find(|spelled| rest.contains(**spelled))?;
@@ -3434,8 +3471,8 @@ fn typed_code_verdict(
         return None;
     }
     let verdicts = pieces
-        .into_iter()
-        .map(|(python, code)| ranfiles::typed_starts_verdict(code, python, cwd, policy));
+        .iter()
+        .map(|piece| ranfiles::typed_starts_verdict(&piece.read, piece.tongue, cwd, policy));
     let verdicts: Option<Vec<_>> = verdicts.collect();
     Some(crate::gates::shellcmd::strictest(verdicts?))
 }

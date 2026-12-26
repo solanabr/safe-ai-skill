@@ -812,6 +812,9 @@ pub struct Listed {
     /// Non-following file types of the entries, as the listing read them ([`Listed::kind`]).
     /// A failed type lookup keeps its slot so it still counts against the walk's cap.
     kinds: Vec<Option<std::fs::FileType>>,
+    /// Whether an entry read so far may be a link: one is, by the type the listing gives, or its
+    /// type is not known.
+    may_hold_links: bool,
     /// The interpreter falls back to individual lookups after a read error.
     pub(crate) entry_error: bool,
 }
@@ -848,9 +851,12 @@ impl Reading {
             };
             let Ok(entry) = next else {
                 seen.entry_error = true;
+                seen.may_hold_links = true;
                 continue;
             };
-            seen.kinds.push(entry.file_type().ok());
+            let kind = entry.file_type().ok();
+            seen.may_hold_links |= kind.is_none_or(|kind| kind.is_symlink());
+            seen.kinds.push(kind);
             seen.names.push(entry.file_name());
         }
         if count == MAX_LISTED {
@@ -1144,6 +1150,21 @@ pub fn link_reading(path: &Path, literal: &Path) -> Option<PathBuf> {
 /// The paths `found` that `pattern` matched, each followed by its [`link_reading`] where that is
 /// elsewhere, each once.
 pub fn with_link_readings(found: Vec<PathBuf>, pattern: &str) -> Vec<PathBuf> {
+    // A pattern with a wildcard in its last part only, over a folder this line has listed whose
+    // entries hold no link by the types the listing gives: no match leads elsewhere, and none needs
+    // a lookup of its own (tens of thousands of files in an archive's sources).
+    let listing = |dir: &str| {
+        LISTINGS.with(|cache| {
+            let cache = cache.borrow();
+            let folder = cache.as_ref()?.folders.get(Path::new(dir))?.clone();
+            let seen = folder.borrow().seen.clone();
+            Some(seen)
+        })
+    };
+    let plain = last_part(pattern).and_then(|(dir, _)| listing(dir));
+    if plain.is_some_and(|listed| !listed.may_hold_links) {
+        return found;
+    }
     let literal = literal_prefix(pattern);
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(found.len());
@@ -1875,6 +1896,39 @@ mod tests {
         assert_eq!(walked, [lk.join("f")]);
         assert_eq!(with_link_readings(walked, &pattern).len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A pattern over one folder whose listing holds no link gives its matches with no lookup of
+    /// each; one link among the entries, and the matches are read through it as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_with_no_link_needs_no_lookup_per_match() {
+        let dir = folder("no-links");
+        let target = folder("no-links-target");
+        for n in 0..3 {
+            std::fs::write(dir.join(format!("f{n}.txt")), "").unwrap();
+        }
+        std::fs::write(target.join("in.txt"), "").unwrap();
+        let options = glob::MatchOptions::new();
+        let pattern = format!("{}/*", dir.display());
+        {
+            let _listings = Listings::enter();
+            let (found, _) = expand_first(&pattern, options, usize::MAX).unwrap();
+            assert_eq!(found.len(), 3, "{found:?}");
+            let looked = FACTS.with(|facts| {
+                let facts = facts.borrow();
+                found.iter().any(|path| facts.links.contains_key(path))
+            });
+            assert!(!looked, "a lookup per match");
+        }
+        std::os::unix::fs::symlink(&target, dir.join("lk")).unwrap();
+        let _listings = Listings::enter();
+        let (found, _) = expand_first(&pattern, options, usize::MAX).unwrap();
+        let real = std::fs::canonicalize(&target).unwrap();
+        assert!(found.contains(&dir.join("lk")), "{found:?}");
+        assert!(found.contains(&real), "{found:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
     }
 
     #[test]

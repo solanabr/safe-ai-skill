@@ -385,9 +385,12 @@ fn extended_clobber(
             None
         }
         _ => {
-            // What `rm`, `srm`, `unlink` and `mv` take away or replace: a link with no slash after
-            // it goes, not what it points to, as [`clobber`] reads them.
-            let follows = !matches!(program.as_str(), "rm" | "srm" | "unlink" | "mv");
+            // What `rm`, `srm`, `unlink`, `mv` and `ln` take away or replace: a link with no slash
+            // after it goes, not what it points to, as [`clobber`] reads them.
+            let follows = !matches!(
+                program.as_str(),
+                "rm" | "srm" | "unlink" | "mv" | "ln" | "gln"
+            );
             let changed = |w: &Word| match path_hit_as(
                 &w.text, w.splits, dirs, homes, wallets, true, follows,
             ) {
@@ -1026,8 +1029,71 @@ impl Wallets {
     /// The wallet a copy of `source` into directory `dir` would overwrite.
     fn hit_in_dir(&self, dir: &Path, source: &str) -> Option<String> {
         let name = Path::new(source).file_name()?;
-        self.hit(&dir.join(name))
+        let pattern = name.to_string_lossy();
+        if !pattern.contains(['*', '?', '[']) {
+            return self.hit(&dir.join(name));
+        }
+        // A pattern source (`cp *.json dir`) lands under each name it matches: a wallet there by
+        // a name it could match.
+        let real = crate::localfs::canonicalize(dir).ok()?;
+        let named = |wallet: &&PathBuf| {
+            let name = wallet.file_name().map(|n| n.to_string_lossy());
+            wallet.parent() == Some(real.as_path())
+                && name.is_some_and(|n| glob_match(&pattern, &n))
+        };
+        self.canonical
+            .iter()
+            .find(named)
+            .map(|wallet| wallet.display().to_string())
     }
+}
+
+/// `text` with each expansion it holds (`$X`, `${X:-y}`, `$(cmd)`, a backquoted command) as `*`:
+/// a pattern of every name it may give.
+fn unknown_parts_as_patterns(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => {
+                for c in chars.by_ref() {
+                    if c == '`' {
+                        break;
+                    }
+                }
+                out.push('*');
+            }
+            '$' => {
+                match chars.peek() {
+                    Some(&open @ ('{' | '(')) => {
+                        let close = if open == '{' { '}' } else { ')' };
+                        let mut depth = 0usize;
+                        for c in chars.by_ref() {
+                            if c == open {
+                                depth += 1;
+                            } else if c == close {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        while chars
+                            .peek()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        {
+                            chars.next();
+                        }
+                    }
+                }
+                out.push('*');
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Where `path` is on disk, its links resolved; with `follows_last` false, a link at its end is the
@@ -1308,32 +1374,73 @@ fn path_hit_as(
     ancestors: bool,
     follows_last: bool,
 ) -> Option<Hit> {
+    // A brace group the shell expands first (`"$D"/{sl,a}/`): each word it gives.
+    if globs && raw.contains('{') {
+        let words = crate::gates::targets::braces(raw);
+        if words.len() > 1 {
+            let found = words.iter().find_map(|word| {
+                match path_hit_as(word, globs, dirs, homes, wallets, ancestors, follows_last) {
+                    Some(Hit::Wallet(t)) => Some(t),
+                    _ => None,
+                }
+            });
+            if let Some(t) = found {
+                return Some(Hit::Wallet(t));
+            }
+        }
+    }
     // A slash after it, spelled, as what the line sets (`S=/; rm -rf "$D"/sl$S`), or as what a
-    // substitution or a default in its last part may give (`sl$(printf /)`, `sl${S:-/}`), takes a
-    // link at its end as what it points to.
+    // default or a printing substitution in its last part may give (`sl${S:-/}`, `sl$(printf /)`),
+    // takes a link at its end as what it points to. Another substitution gives a name within its
+    // part, no slash: `"$TMPDIR"/$(cat n.txt)` takes away what it names, a link there included, not
+    // what the link points to.
     let texts = dirs.expand(raw);
-    let computed =
-        (raw.ends_with(')') && raw.contains("$(")) || raw.ends_with('`') || raw.ends_with("/}");
+    let printed = |code: &str| {
+        let program = code.split_whitespace().next().unwrap_or("");
+        matches!(shell::base_name(program).as_str(), "printf" | "echo")
+    };
+    let substituted = raw
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once("$("))
+        .or_else(|| raw.strip_suffix('`').and_then(|rest| rest.rsplit_once('`')));
+    let computed = raw.ends_with("/}") || substituted.is_some_and(|(_, code)| printed(code));
     let follows_last =
         follows_last || raw.ends_with('/') || computed || texts.iter().any(|t| t.ends_with('/'));
     let resolved = dirs.resolve_all(raw, homes);
     if resolved.is_empty() {
+        // A `..` right after a part with an expansion steps back from whatever name the part gives,
+        // a folder the line itself may make included: `~/.config/x$(cat n.txt)/../solana` is judged
+        // as `~/.config/solana`.
+        if let Some(folded) = crate::gates::wipe::folded_unknown(raw) {
+            let hit = path_hit_as(
+                &folded,
+                globs,
+                dirs,
+                homes,
+                wallets,
+                ancestors,
+                follows_last,
+            );
+            if let Some(Hit::Wallet(t)) = hit {
+                return Some(Hit::Wallet(format!("{t} (`{raw}` may name it)")));
+            }
+        }
         // An expansion: a delete or move under a directory holding the wallet may reach it
         // (`rm -rf ~/.config/$X`), and one right after a name may be a slash after it, which takes
-        // a link there as what it points to (`rm -rf "$D"/sl$(printf /)`).
-        if ancestors {
-            // The longest part of the word before an expansion the gate cannot fill in, as each
-            // text it stands for (`"$TMPDIR"/sl` of `"$TMPDIR"/sl${S:-/}`).
-            let head_texts = raw.match_indices(['$', '`']).rev().find_map(|(at, _)| {
-                let head = &raw[..at];
-                let texts = match (head.is_empty(), dirs.expand(head)) {
-                    (true, _) => return None,
-                    (false, texts) if texts.is_empty() => vec![head.to_string()],
-                    (false, texts) => texts,
-                };
-                (!texts.iter().any(|t| t.contains(['$', '`']))).then_some(texts)
-            });
-            for head in head_texts.unwrap_or_default() {
+        // a link there as what it points to (`rm -rf "$D"/sl$(printf /)`). The longest part of the
+        // word before an expansion the gate cannot fill in, as each text it stands for
+        // (`"$TMPDIR"/sl` of `"$TMPDIR"/sl${S:-/}`), and where that expansion starts.
+        let head = raw.match_indices(['$', '`']).rev().find_map(|(at, _)| {
+            let head = &raw[..at];
+            let texts = match (head.is_empty(), dirs.expand(head)) {
+                (true, _) => return None,
+                (false, texts) if texts.is_empty() => vec![head.to_string()],
+                (false, texts) => texts,
+            };
+            (!texts.iter().any(|t| t.contains(['$', '`']))).then_some((texts, at))
+        });
+        if let (true, Some((heads, _))) = (ancestors, &head) {
+            for head in heads {
                 let base = match head.strip_suffix('/') {
                     Some("") => "/",
                     Some(dir) => dir,
@@ -1341,6 +1448,25 @@ fn path_hit_as(
                 };
                 for dir in dirs.resolve_all(base, homes) {
                     if let Some(t) = wallets.hit_or_holds(&dir, true) {
+                        return Some(Hit::Wallet(format!("{t} (`{raw}` may name it)")));
+                    }
+                }
+            }
+        }
+        // A name only partly known (`s$(printf l)/`): each name there it may be, on disk.
+        if let Some((heads, at)) = &head {
+            let rest = unknown_parts_as_patterns(&raw[*at..]);
+            for head in heads {
+                let pattern = format!("{head}{rest}");
+                for base in &dirs.known {
+                    let Some(path) = rooted(&pattern, base, homes) else {
+                        continue;
+                    };
+                    let matched = crate::gates::targets::matched(&path.to_string_lossy(), None);
+                    if let Some(t) = matched
+                        .iter()
+                        .find_map(|m| wallets.hit_or_holds_as(m, ancestors, follows_last))
+                    {
                         return Some(Hit::Wallet(format!("{t} (`{raw}` may name it)")));
                     }
                 }
@@ -1524,7 +1650,21 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
                 (*last, rest.to_vec())
             }
         };
-        return hit(dest, false)
+        // `ln` replaces a link it is given (with `-f`) or stops; it never writes what one points to.
+        let follows = !matches!(program.as_str(), "ln" | "gln");
+        let replaced = match path_hit_as(
+            &dest.text,
+            dest.splits,
+            dirs,
+            homes,
+            wallets,
+            false,
+            follows,
+        ) {
+            Some(Hit::Wallet(t)) => Some(t),
+            _ => None,
+        };
+        return replaced
             .or_else(|| into_dir(dest, &sources))
             .map(|t| format!("`{program}` overwrites {t}"));
     }
@@ -1959,6 +2099,122 @@ mod tests {
             format!("find {t}/hl -name id.json -delete"),
             format!("find -L -P {t}/hl -name id.json -delete"),
             "find . -name '*.json' -delete".to_string(),
+        ] {
+            assert_eq!(found(&line), None, "{line}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The default wallet reached in ways spelled less directly: a brace group that leads through a
+    /// link to its folder, a source pattern that could name its file copied or moved into a link to
+    /// its folder, and a name only partly known before a slash. `ln -sf` onto a link to it replaces
+    /// the link, and a pattern that cannot name it, or braces that do not lead to it, leave it as
+    /// it is.
+    #[cfg(unix)]
+    #[test]
+    fn the_wallet_reached_other_ways_counts_as_spelled_out() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base =
+            std::env::temp_dir().join(format!("wallet-other-{}-{nanos}", std::process::id()));
+        let (home, temp, work) = (base.join("home"), base.join("temp"), base.join("work"));
+        let solana = home.join(".config/solana");
+        for dir in [&solana, &temp.join("a"), &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let wallet = solana.join("id.json");
+        std::fs::write(&wallet, "[1]").unwrap();
+        std::fs::write(work.join("id.json"), "[9]").unwrap();
+        std::os::unix::fs::symlink(&solana, temp.join("sl")).unwrap();
+        std::os::unix::fs::symlink(&wallet, temp.join("wl")).unwrap();
+        let files = [wallet.clone()];
+        let load = |_: &Homes| Wallets::from_files(&files);
+        let target = Target {
+            load: &load,
+            keygen: false,
+            extended: false,
+        };
+        let t = temp.display();
+        let found = |line: &str| scan(line, &work, 0, &target);
+        for line in [
+            format!("rm -rf {t}/{{sl,a}}/"),
+            format!("rm -rf {t}/{{sl,a}}/*"),
+            format!("cp *.json {t}/sl"),
+            format!("mv id.* {t}/sl"),
+            format!("mv -f *.json {t}/sl"),
+            format!("rm -rf {t}/s$(printf l)/"),
+            format!("rm -rf {t}/s$SAS_UNIT_UNSET_PART/"),
+        ] {
+            assert!(found(&line).is_some(), "{line}");
+        }
+        for line in [
+            format!("ln -sf /dev/null {t}/wl"),
+            format!("ln -sfn /dev/null {t}/wl"),
+            format!("cp *.txt {t}/sl"),
+            format!("rm -rf {t}/{{a,b}}/"),
+            format!("rm -rf {t}/a$(printf x)/"),
+        ] {
+            assert_eq!(found(&line), None, "{line}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A substitution the gate cannot work out gives a name within its part, with no slash after
+    /// it: a delete of what it names in a folder that holds the wallet only through a link there
+    /// takes the link away and leaves the wallet as it is. Through such a link (`$(…)/id.json`), in
+    /// a folder that holds the wallet (`~/.config/$(…)`), and after a slash a printing substitution
+    /// gives (`sl$(printf /)`), the wallet counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_a_substitution_gives_stays_in_its_part() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("wallet-part-{}-{nanos}", std::process::id()));
+        let (home, temp, work) = (base.join("home"), base.join("temp"), base.join("work"));
+        let solana = home.join(".config/solana");
+        for dir in [&solana, &temp.join("a"), &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let wallet = solana.join("id.json");
+        std::fs::write(&wallet, "[1]").unwrap();
+        std::fs::write(temp.join("a/keep.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&home, temp.join("hl")).unwrap();
+        std::os::unix::fs::symlink(&solana, temp.join("sl")).unwrap();
+        let files = [wallet.clone()];
+        let load = |_: &Homes| Wallets::from_files(&files);
+        let target = Target {
+            load: &load,
+            keygen: false,
+            extended: false,
+        };
+        let (t, h) = (temp.display(), home.display());
+        let found = |line: &str| scan(line, &work, 0, &target);
+        for line in [
+            format!("rm -rf {t}/$(cat n.txt)/id.json"),
+            format!("rm -rf {h}/.config/$(cat n.txt)"),
+            format!("rm -rf {t}/sl$(printf /)"),
+            format!("rm -rf {t}/sl`printf /`"),
+            // A `..` right after it steps back from whatever name it gives, a folder the line
+            // makes included.
+            format!("rm -rf {h}/.config/x$(mkdir -p {h}/.config/xz && echo z)/../solana/id.json"),
+            format!("rm -rf {h}/.config/x$(cat n.txt)/../solana"),
+            format!("rm -rf {h}/.config/solana/x$(cat n.txt)/../id.json"),
+            format!("rm -rf {h}/.config/x$(cat n.txt)/sub/../../solana"),
+            format!("rm -rf {h}/.config/x$(cat n.txt)/./../solana"),
+        ] {
+            assert!(found(&line).is_some(), "{line}");
+        }
+        for line in [
+            format!("rm -rf {t}/$(cat n.txt)"),
+            format!("rm -rf {t}/`cat n.txt`"),
+            format!("rm -rf {t}/x$(cat n.txt)"),
+            format!("rm -rf {t}/$(cat n.txt)/keep.txt"),
+            format!("rm -rf {h}/.config/x$(cat n.txt)"),
+            format!("rm -rf {h}/.config/x$(cat n.txt)/../other"),
         ] {
             assert_eq!(found(&line), None, "{line}");
         }

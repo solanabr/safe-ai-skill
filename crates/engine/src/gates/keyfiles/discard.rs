@@ -146,11 +146,12 @@ pub(crate) fn losing_nothing(command: &str, cwd: &Path) -> Vec<usize> {
     spared
 }
 
-/// The top-level `git checkout <word>` commands of the line `command`, typed in `cwd`, whose one
-/// word git reads as a path ([`names_path`]), by index into [`shell::parse`]'s commands. The
-/// directory each runs in is followed through `cd`, `pushd` and `git -C`; a line this module
-/// cannot follow that far (a `cd` it cannot place, `popd`, a subshell, an assignment, `GIT_*`
-/// variables) is judged up to there.
+/// The `git checkout <word>` commands of the line `command`, typed in `cwd`, whose one word git reads
+/// as a path ([`names_path`]), by index into [`shell::parse`]'s commands. The directory each runs in
+/// is followed through `cd`, `pushd` and `git -C`, and past the scripts inside the line (a subshell,
+/// a compound command that writes a pipe), whose `cd` is gone after them; a line this module cannot
+/// follow that far (a `cd` it cannot place, `popd`, an assignment, `GIT_*` variables) is judged up to
+/// there, or up to the end of the script it is in.
 pub(crate) fn checkouts_of_paths(command: &str, cwd: &Path) -> Vec<usize> {
     let mut found = Vec::new();
     let moved = GIT_VARS.iter().any(|v| std::env::var_os(v).is_some());
@@ -163,6 +164,10 @@ pub(crate) fn checkouts_of_paths(command: &str, cwd: &Path) -> Vec<usize> {
     }
     let mut dir = cwd.to_path_buf();
     let mut moves: Vec<usize> = Vec::new();
+    // The folder and the moves outside each script the walk is inside of.
+    let mut outer: Vec<(PathBuf, usize)> = Vec::new();
+    // How deep the script is whose folder the walk lost: its commands are passed over.
+    let mut lost: Option<usize> = None;
     let mut entered = false;
     for step in &parsed.steps {
         let at = match *step {
@@ -170,6 +175,20 @@ pub(crate) fn checkouts_of_paths(command: &str, cwd: &Path) -> Vec<usize> {
                 entered = true;
                 continue;
             }
+            Step::Enter { .. } => {
+                outer.push((dir.clone(), moves.len()));
+                continue;
+            }
+            Step::Leave => match outer.pop() {
+                Some((back, made)) => {
+                    dir = back;
+                    moves.truncate(made);
+                    lost = lost.filter(|&depth| outer.len() >= depth);
+                    continue;
+                }
+                None => break,
+            },
+            Step::Run(_) if lost.is_some() => continue,
             Step::Run(at) if entered => at,
             _ => break,
         };
@@ -185,8 +204,10 @@ pub(crate) fn checkouts_of_paths(command: &str, cwd: &Path) -> Vec<usize> {
                     dir = to;
                     moves.push(at);
                 }
+                _ if !outer.is_empty() => lost = Some(outer.len()),
                 _ => break,
             },
+            Some("popd") if !outer.is_empty() => lost = Some(outer.len()),
             Some("popd") => break,
             Some("git") if moves.iter().all(|&m| parsed.ran_before_strictly(m, at)) => {
                 let Some((dir, "checkout", rest)) = git_at(&dir, &cmd.words) else {
@@ -325,9 +346,9 @@ fn cd(dir: &Path, cmd: &SimpleCommand) -> Option<PathBuf> {
     if to.dynamic || to.splits || t.is_empty() || t.starts_with(['-', '~']) {
         return None;
     }
-    let explicit = t == "." || t == ".." || t.starts_with(['/']) || t.starts_with("./");
-    let explicit = explicit || t.starts_with("../");
-    if !explicit && std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()) {
+    if crate::gates::targets::searches_cdpath(t)
+        && std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty())
+    {
         return None;
     }
     let to = dir.join(t);
@@ -2733,6 +2754,12 @@ mod tests {
                 "git -C src checkout lib.rs",
                 "git status && git checkout src/lib.rs",
                 "git checkout -q src/lib.rs",
+                // Inside the scripts of the line, and past them.
+                "{ git checkout src/lib.rs; } | cat",
+                "{ echo a; } | cat; git checkout src/lib.rs",
+                "if true; then echo a; fi | cat; git checkout src/lib.rs",
+                "(echo a) | cat; git checkout src/lib.rs",
+                "(cd src); git checkout src/lib.rs",
             ],
         );
         assert_eq!(
@@ -2749,6 +2776,10 @@ mod tests {
                 "cd \"$D\" && git checkout src/lib.rs",
                 "ls x && cd src; git checkout lib.rs",
                 "(cd src && git checkout lib.rs)",
+                // A subshell's `cd`, and one in a compound command that writes a pipe, is gone
+                // after it.
+                "(cd src); git checkout lib.rs",
+                "{ cd src; } | cat; git checkout lib.rs",
                 "GIT_DIR=/tmp/x git checkout src/lib.rs",
             ],
         );

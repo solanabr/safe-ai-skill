@@ -319,6 +319,10 @@ pub(crate) fn names_home(code: &str) -> bool {
     .any(|n| lower.contains(n))
 }
 
+/// The word a part of a launched command that the code computes stands as: a variable nothing sets,
+/// so each guard takes it at its worst as it takes such a word typed.
+pub(crate) const CODE_PART: &str = "\"$__CODE_PART\"";
+
 #[cfg(test)]
 mod tests {
     use super::*;

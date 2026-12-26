@@ -32,6 +32,7 @@ mod output;
 mod skip;
 mod variables;
 mod written;
+mod xargs;
 mod zsh;
 
 use std::cell::RefCell;
@@ -200,6 +201,19 @@ pub struct Redirection {
     pub target: Option<Word>,
 }
 
+impl Redirection {
+    /// Whether its target is a descriptor it copies (`2>&1`, `<&3`), moves (`2>&3-`) or closes
+    /// (`2>&-`), not a file. After another operator the same word is a file (`> 1`).
+    pub fn is_descriptor(&self) -> bool {
+        let digits = |text: &str| text.chars().all(|c| c.is_ascii_digit());
+        self.op.ends_with('&')
+            && self.target.as_ref().is_some_and(|w| {
+                let number = w.text.strip_suffix('-').unwrap_or(&w.text);
+                !w.text.is_empty() && digits(number)
+            })
+    }
+}
+
 /// The redirections of one simple command the command line spells, the pipes it reads and
 /// feeds, and the environment it is given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -244,8 +258,9 @@ impl Streams {
     fn files<'s>(&'s self, ops: &'s [&str]) -> impl Iterator<Item = &'s Word> {
         let redirections = self.redirections.iter();
         let files = redirections.filter(move |r| ops.contains(&r.op.as_str()));
+        let files = files.filter(|r| !r.is_descriptor());
         let targets = files.filter_map(|r| r.target.as_ref());
-        targets.filter(|w| w.text != "-" && !w.text.chars().all(|c| c.is_ascii_digit()))
+        targets.filter(|w| !w.text.is_empty())
     }
 
     /// The files it reads from (`< F`).
@@ -354,6 +369,9 @@ pub struct Parsed {
     /// The wrappers stripped from the head of a command (`sudo`, `env`, `nohup`, …), by name, in
     /// the order they were met: [`SimpleCommand::words`] no longer shows them.
     pub wrappers: Vec<String>,
+    /// The options of each `env` stripped from the head of a command, as the shell reads them
+    /// (`\env '-P' /tmp/e cat`: `-P`), in the order they were met.
+    pub env_options: Vec<String>,
     /// The positional parameters a `set --` or a `sh -c SCRIPT ARG0 ARG…` gives the commands being
     /// read, `$0` first: a command that names them is also read with them in place.
     pub(crate) positional: Option<Vec<Word>>,
@@ -390,6 +408,9 @@ pub struct Parsed {
     pub steps: Vec<Step>,
     /// The next script read is a subshell or a substitution, not a process of its own.
     pub(crate) subshell: bool,
+    /// The commands `xargs` runs on the standard input of the group, the compound command or the
+    /// script they are in, by index into [`Parsed::commands`], until what that is has been read.
+    pub(crate) unfed: Vec<(usize, xargs::Handing)>,
 }
 
 /// An alias the line defines.
@@ -623,6 +644,7 @@ fn parse_uncached(command: &str) -> Parsed {
         ..Parsed::default()
     };
     parse_into(command, 0, false, &mut out);
+    out.unfed.clear();
     out
 }
 
@@ -719,6 +741,8 @@ struct Script {
     output: Output,
     /// What its commands read from its standard input.
     reads: Reads,
+    /// How many commands had been read before it; `None` for a function's body, which runs later.
+    since: Option<usize>,
 }
 
 /// What a command finds on its standard input.
@@ -727,6 +751,10 @@ struct Stdin {
     text: Output,
     /// The commands that write it (what a shell reading it runs).
     from: String,
+    /// The here-documents among them that reach it as they are (`cat <<EOF | xargs rm`).
+    copied: Vec<Word>,
+    /// Those commands as a line spells them, where that is known ([`xargs::spelled`]).
+    line: Option<String>,
 }
 
 /// Parse `script` into `out` at nesting `depth`; `indirect` marks every command found. Returns
@@ -753,11 +781,13 @@ fn parse_given(
         return Script {
             output: Output::Unknown,
             reads: Reads::Data,
+            since: None,
         };
     }
     #[cfg(test)]
     SCRIPTS_LEXED.with(|n| n.set(n.get() + 1));
     let before = out.variables.len();
+    let since = Some(out.commands.len());
     let here = out.order.here();
     out.steps.push(Step::Enter { process });
     let mut lx = Lexer::new(script, depth, out);
@@ -766,6 +796,7 @@ fn parse_given(
     let script = Script {
         output: lx.output,
         reads: lx.reads,
+        since,
     };
     out.steps.push(Step::Leave);
     out.order.back(here);
@@ -807,6 +838,8 @@ struct Pending {
     /// How many here-documents it has, and their bodies once they are read.
     heredocs: usize,
     documents: Vec<Word>,
+    /// Those bodies, read ahead of the rest of their line, on a line that runs `xargs`.
+    ahead: Vec<Word>,
     /// How many the stages before it in its pipeline have.
     heredocs_before: usize,
     writes_file: bool,
@@ -844,6 +877,9 @@ struct Pending {
     always: bool,
     /// How many of its words [`Lexer::enter`] has seen.
     entered: usize,
+    /// Where in [`Parsed::steps`] the line stood as [`Lexer::enter`] saw each of its words that
+    /// opens a compound command: where its steps begin.
+    openers: Vec<usize>,
 }
 
 impl Pending {

@@ -15,14 +15,19 @@ pub(super) fn read_code(code: &str) -> String {
 /// What stands, in code read for its starts ([`read_starts`]), for a character that a string
 /// literal holds escaped or over several lines and that, decoded, would end the literal or its
 /// line: a backslash, `"`, `'`, `` ` ``, a line feed and a carriage return.
-const KEPT: [(char, char); 6] = [
+const KEPT: [(char, char); 7] = [
     ('\\', '\u{E000}'),
     ('"', '\u{E001}'),
     ('\'', '\u{E002}'),
     ('`', '\u{E003}'),
     ('\n', '\u{E004}'),
     ('\r', '\u{E005}'),
+    ('\n', LINE_END),
 ];
+
+/// What stands for a line end of the code itself inside a string literal that goes on over lines
+/// ([`flattened`]), as against an escaped one (`\n`): where a start stands is told by its line.
+pub(super) const LINE_END: char = '\u{E006}';
 
 /// Code as its program starts are read ([`read_code`]), with each string literal on one line of
 /// text: what would end it early decoded (`\"`, `\n`, a quote or a line inside `"""…"""` or a
@@ -107,8 +112,8 @@ fn escape_value(text: &str) -> (Option<u32>, usize) {
 }
 
 /// `code` with each string literal that goes on over lines on one: in Python a `"""…"""` or
-/// `\'\'\'…\'\'\'` one, with its line ends and quotes as placeholders ([`KEPT`]); in Node a template
-/// literal, with the line ends of its text (not of the code in its `${…}`).
+/// `\'\'\'…\'\'\'` one, with its line ends ([`LINE_END`]) and quotes as placeholders ([`KEPT`]); in
+/// Node a template literal, with the line ends of its text (not of the code in its `${…}`).
 pub(super) fn flattened(code: &str, kind: Kind) -> String {
     let kept = |c: char| kept_for(c as u32).unwrap_or(c);
     let mut out = String::with_capacity(code.len());
@@ -137,10 +142,10 @@ pub(super) fn flattened(code: &str, kind: Kind) -> String {
                 chars.nth(1);
                 long = None;
             } else {
-                out.push(if matches!(c, '\n' | '"' | '\'') {
-                    kept(c)
-                } else {
-                    c
+                out.push(match c {
+                    '\n' => LINE_END,
+                    '"' | '\'' => kept(c),
+                    _ => c,
                 });
             }
             continue;
@@ -166,7 +171,7 @@ pub(super) fn flattened(code: &str, kind: Kind) -> String {
                     continue;
                 }
                 '\n' => {
-                    out.push(kept(c));
+                    out.push(LINE_END);
                     continue;
                 }
                 _ => {}

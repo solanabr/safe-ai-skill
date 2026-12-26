@@ -16,7 +16,7 @@
 //! kernel takes it ([`readings`]): a `..` after a link steps back from where the link leads, so
 //! `$TMPDIR/l/..` is also the home's folder when `l` links into the home, and the stricter verdict
 //! counts. Before a folder, `..` lands in the same folder either way. After a name that is not
-//! there yet, where it leads is not known ([`Text::unplaced`]): a link the line makes there may
+//! there yet, where it leads is not known ([`Text::unplaced_of`]): a link the line makes there may
 //! point anywhere. `cd` keeps the shell's logical directory unless it is `cd -P`. On Windows, where
 //! Claude Code runs Git Bash, `..` folds lexically, `/c/x` is `C:/x` and `/tmp` the temporary
 //! folder ([`native`]).
@@ -91,6 +91,8 @@ pub(crate) struct Text {
     pub(crate) pattern: bool,
     /// The variables in it that read as empty because nothing sets them.
     pub(crate) empty: Vec<String>,
+    /// The variables in it that nothing sets read as any name there ([`Scope::filled`]).
+    pub(crate) any: Vec<String>,
 }
 
 impl Text {
@@ -106,6 +108,7 @@ impl Text {
             text: format!("{}{}", self.text, next.text),
             pattern: self.pattern || next.pattern,
             empty: [&self.empty[..], &next.empty[..]].concat(),
+            any: [&self.any[..], &next.any[..]].concat(),
         }
     }
 
@@ -124,11 +127,8 @@ impl Text {
     /// its first wildcard counts; a `..` after a wildcard steps back from each match. A guard takes
     /// it only where the line could make a link, or past what the kernel takes
     /// ([`Scope::unplaced`]).
-    pub(crate) fn unplaced(&self, dir: Option<&Path>) -> Option<PathBuf> {
-        self.unplaced_of(dir).map(|(tail, _)| tail)
-    }
-
-    /// [`Text::unplaced`], and whether the path is past what the kernel takes in one lookup
+    ///
+    /// With it, whether the path is past what the kernel takes in one lookup
     /// ([`crate::localfs::Landed::over_cap`]).
     pub(crate) fn unplaced_of(&self, dir: Option<&Path>) -> Option<(PathBuf, bool)> {
         let text = match self.pattern {
@@ -153,8 +153,8 @@ impl Text {
 
     /// Every part of it, for a command running in `dir`, that is not there now (or cannot be looked
     /// up, a link to what is not there yet included) and that the path goes on through: the first
-    /// such part and each one after it.
-    fn missing_parts(&self, dir: Option<&Path>) -> Vec<PathBuf> {
+    /// such part and each one after it, each with what follows it.
+    fn missing_parts(&self, dir: Option<&Path>) -> Vec<(PathBuf, String)> {
         let literal = match self.pattern {
             true => literal_part(&self.text),
             false => self.text.as_str(),
@@ -178,10 +178,31 @@ impl Text {
                 // The last part is removed itself, a link included.
                 on.pop();
             }
-            parts.extend(on.into_iter().map(Path::to_path_buf));
+            // What the path goes on with: the rest of this reading, and the pattern after it.
+            let pattern = self.text[literal.len()..].trim_start_matches('/');
+            parts.extend(on.into_iter().map(|part| {
+                let rest = path.strip_prefix(part).unwrap_or(Path::new(""));
+                let mut rest = rest.to_string_lossy().into_owned();
+                if goes_on && !rest.is_empty() {
+                    rest.push('/');
+                }
+                rest.push_str(pattern);
+                (part.to_path_buf(), rest)
+            }));
         }
         parts
     }
+}
+
+/// A part of a path that the line may make or re-point as a link ([`Text::made_parts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MadePart {
+    pub(crate) part: PathBuf,
+    /// What the path goes on with after it, a `/` at the end kept; empty for all it leads to.
+    pub(crate) rest: String,
+    /// Where the link leads, when the line spells it out for each link it makes there
+    /// (`ln -sfn app current`); else it may lead anywhere.
+    pub(crate) leads: Option<Vec<PathBuf>>,
 }
 
 impl Text {
@@ -189,11 +210,20 @@ impl Text {
     /// and that the path goes on through ([`LineLinks`]): one that is not there now where the line
     /// may make a link ([`Text::missing_parts`]); one the line makes or re-points a link at, there
     /// now or not, a `..` after it included; or, in a pattern, a wildcard part with more after it
-    /// that could match such a name, or any name where the line makes links where it does not say.
+    /// that could match such a name, or any name where the line makes links where it does not say
+    /// or in a folder it makes links in under names it does not give.
     /// `None` on a line that makes no links.
+    // Other guards call it on their own branches; the delete guard takes [`Text::made_parts`].
+    #[allow(dead_code)]
     pub(crate) fn made_part(&self, dir: Option<&Path>, links: &LineLinks) -> Option<PathBuf> {
+        let first = self.made_parts(dir, links).into_iter().next()?;
+        Some(first.part)
+    }
+
+    /// Each part [`Text::made_part`] could name, with what follows it and where it leads.
+    pub(crate) fn made_parts(&self, dir: Option<&Path>, links: &LineLinks) -> Vec<MadePart> {
         if !links.makes {
-            return None;
+            return Vec::new();
         }
         // A part not there now may be a link where the line makes links it does not place, where it
         // names one, inside a folder it fills, or where a link to what is not there yet leads; a
@@ -207,17 +237,37 @@ impl Text {
                     .any(|w| part.starts_with(w) && part != w)
                 || crate::localfs::symlink_metadata(part).is_ok_and(|m| m.file_type().is_symlink())
         };
-        self.missing_parts(dir)
+        let missing = self.missing_parts(dir).into_iter();
+        let mut found: Vec<(PathBuf, String)> = missing.filter(|(p, _)| may_link(p)).collect();
+        found.extend(self.re_pointed_parts(dir, links));
+        found
             .into_iter()
-            .find(may_link)
-            .or_else(|| self.re_pointed_part(dir, links))
+            .map(|(part, rest)| MadePart {
+                leads: links.leads_of(&part),
+                part,
+                rest,
+            })
+            .collect()
     }
 
-    /// The part [`Text::made_part`] finds that is there now: a link the line re-points, or a
-    /// wildcard part that may match a link it makes.
-    fn re_pointed_part(&self, dir: Option<&Path>, links: &LineLinks) -> Option<PathBuf> {
-        let path = rooted(&self.text, dir)?;
+    /// The parts [`Text::made_parts`] finds that are there now: a link the line re-points, or a
+    /// wildcard part that may match a link it makes. Each `..` steps back as the text spells it.
+    fn re_pointed_parts(&self, dir: Option<&Path>, links: &LineLinks) -> Vec<(PathBuf, String)> {
+        let mut found = Vec::new();
+        let Some(path) = rooted(&self.text, dir) else {
+            return found;
+        };
         let parts: Vec<Component> = path.components().collect();
+        let after = |i: usize| {
+            let rest = parts[i + 1..]
+                .iter()
+                .map(|c| c.as_os_str().to_string_lossy());
+            let mut rest = rest.collect::<Vec<_>>().join("/");
+            if self.text.ends_with('/') && !rest.is_empty() {
+                rest.push('/');
+            }
+            rest
+        };
         let goes_on = self.text.ends_with('/');
         let mut at = PathBuf::new();
         for (i, part) in parts.iter().enumerate() {
@@ -237,26 +287,30 @@ impl Text {
             if self.pattern && is_pattern(&name) {
                 // A last part a pattern matches is removed itself, a link included.
                 if last {
-                    return None;
+                    return found;
                 }
-                if links.anywhere {
-                    return Some(at.join(name.as_ref()));
+                // Links of names the line does not give, anywhere or in this folder.
+                if links.anywhere || links.within.contains(&at) {
+                    found.push((at.join(name.as_ref()), after(i)));
                 }
-                let pattern = glob::Pattern::new(&name).ok()?;
-                let matches = |made: &&PathBuf| {
-                    made.parent() == Some(at.as_path())
-                        && made
-                            .file_name()
-                            .is_some_and(|n| pattern.matches(&n.to_string_lossy()))
-                };
-                return links.made.iter().find(matches).cloned();
+                if let Ok(pattern) = glob::Pattern::new(&name) {
+                    let matches = |made: &&PathBuf| {
+                        made.parent() == Some(at.as_path())
+                            && made
+                                .file_name()
+                                .is_some_and(|n| pattern.matches(&n.to_string_lossy()))
+                    };
+                    let made = links.made.iter().filter(matches);
+                    found.extend(made.map(|made| (made.clone(), after(i))));
+                }
+                return found;
             }
             at.push(name.as_ref());
             if !last && links.made.contains(&at) {
-                return Some(at);
+                found.push((at.clone(), after(i)));
             }
         }
-        None
+        found
     }
 }
 
@@ -386,6 +440,15 @@ pub(crate) struct Scope<'a> {
     /// The last `cd` went into a folder a substitution names that the hook cannot work out
     /// ([`Scope::in_unknown_folder`]).
     unknown_cd: bool,
+    /// A `cd` took the command into a folder that a variable nothing in sight sets names (`cd "$X"`),
+    /// or below it.
+    unseen_cd: bool,
+    /// The `cd`, `pushd` or `popd` that took it where it is, by number ([`Scope::moved`]), and how
+    /// many the line has run.
+    moved: usize,
+    moves: Rc<std::cell::Cell<usize>>,
+    /// What `CDPATH` holds for the command [`walk`] is at, a `cd` ([`cdpath_at`]).
+    cdpath: Cdpath,
     variables: HashMap<String, Variable>,
     /// What only the next command and the scripts it starts see.
     prefix: Vec<(String, Variable)>,
@@ -396,7 +459,7 @@ pub(crate) struct Scope<'a> {
     /// Any of them may: a file was sourced, or the line is a part of another one.
     open: bool,
     /// A command of the line could make a link ([`may_make_links`]): only then is a `..` after a
-    /// name that is not there taken at its worst ([`Text::unplaced`]); else it folds as text.
+    /// name that is not there taken at its worst ([`Text::unplaced_of`]); else it folds as text.
     /// [`walk`] sets it for the line; elsewhere it stays on. With [`Scope::in_order`], for each
     /// command from what runs before it and itself.
     links_may: bool,
@@ -407,11 +470,20 @@ pub(crate) struct Scope<'a> {
     /// A command before this one could make a folder (a link among them, or `mkdir`). Only with
     /// [`Scope::in_order`]; else it stays on.
     folders_may: bool,
+    /// The line runs in the order it spells its commands, but is read line-wide (not
+    /// [`Scope::in_order`]), and its container runs ([`runs_a_container`]) count as link makers
+    /// only from where they run on: [`walk`] leaves them out of [`Scope::links_may`] until it
+    /// passes one.
+    containers_later: bool,
     /// What the temporary folder's variables name on this pass over the line ([`walk`]).
     temp: TempPass,
     /// What they were read as on the hook's own pass, which other passes follow
     /// ([`Scope::other_passes`]).
     temp_read: Rc<RefCell<TempRead>>,
+    /// What the line's loops give their variables on this pass over it ([`walk`]).
+    round: Rc<Round>,
+    /// What the line changes about the programs its substitutions run ([`Scope::known_source`]).
+    retooled: Rc<Retooled>,
 }
 
 /// What the temporary folder's variables name on one pass over a line.
@@ -464,6 +536,10 @@ impl<'a> Scope<'a> {
             left_physical: Physical::Same,
             pushed: Vec::new(),
             unknown_cd: false,
+            unseen_cd: false,
+            moved: 0,
+            moves: Rc::default(),
+            cdpath: Cdpath::Unset,
             variables: home.into_iter().map(|v| ("HOME".into(), v)).collect(),
             prefix: Vec::new(),
             exports: false,
@@ -472,9 +548,38 @@ impl<'a> Scope<'a> {
             links_may: true,
             in_order: false,
             folders_may: true,
+            containers_later: false,
             temp: TempPass::Own,
             temp_read: Rc::default(),
+            round: Rc::default(),
+            retooled: Rc::default(),
         }
+    }
+
+    /// The number of the pass [`walk`] is on: a visitor that keeps what commands before one did
+    /// starts over with each.
+    pub(crate) fn pass(&self) -> usize {
+        self.round.pass
+    }
+
+    /// Which `cd`, `pushd` or `popd` took the command where it is: a number of its own for each, 0
+    /// where the line started. A subshell's go with it, so a guard that keeps what each one means
+    /// ([`crate::gates::cds::ByCd`]) finds the one before it again.
+    pub(crate) fn moved(&self) -> usize {
+        self.moved
+    }
+
+    fn moves_on(&mut self) {
+        self.moves.set(self.moves.get() + 1);
+        self.moved = self.moves.get();
+    }
+
+    /// The same command in the folder `dir`.
+    pub(crate) fn place_in(&mut self, dir: &Path) {
+        self.dir = Some(dir.to_path_buf());
+        self.physical = Physical::Same;
+        self.unknown_cd = false;
+        self.unseen_cd = false;
     }
 
     /// At tier Off (narrowing 171): a `..` after a part that is not there is taken at its worst
@@ -565,16 +670,15 @@ impl<'a> Scope<'a> {
     pub(crate) fn paths(&self, word: &Word) -> Vec<PathBuf> {
         let texts = self.texts(word);
         let dirs = self.dirs();
+        if let [dir] = dirs[..] {
+            return texts.iter().flat_map(|t| t.paths(dir)).collect();
+        }
         let paths = dirs
             .iter()
             .flat_map(|dir| texts.iter().flat_map(|t| t.paths(*dir)));
-        let mut out: Vec<PathBuf> = Vec::new();
-        for path in paths {
-            if !out.contains(&path) {
-                out.push(path);
-            }
-        }
-        out
+        // Each once, in a time that grows with the count: a pattern may match tens of thousands.
+        let mut seen = std::collections::HashSet::new();
+        paths.filter(|path| seen.insert(path.clone())).collect()
     }
 
     /// The directories a relative path is taken from: as the shell spells the directory (`dir`),
@@ -627,7 +731,7 @@ impl<'a> Scope<'a> {
         found
     }
 
-    /// [`Text::unplaced`] of `text` where the line could make a link there ([`may_make_links`]),
+    /// [`Text::unplaced_of`] of `text` where the line could make a link there ([`may_make_links`]),
     /// or past what the kernel takes, whatever the line makes; else `None`, and its `..` folds as
     /// text.
     // The ssh guard calls it; the delete guard takes [`Scope::unplaced_of`].
@@ -690,7 +794,10 @@ impl<'a> Scope<'a> {
         Some((home, rest))
     }
 
-    /// `text` with its expansions in place; `None` when one cannot be known.
+    /// `text` with its expansions in place; `None` when one cannot be known. A variable that
+    /// nothing sets reads as empty and, after a literal part of a name in its part, as any name
+    /// too: `~/.s$N` may be `~/.ssh`. Where nothing comes before it in its part, the empty reading
+    /// is that folder already.
     fn filled(&self, text: &str, depth: usize) -> Option<Vec<Text>> {
         let mut found = vec![Text::default()];
         let mut rest = text;
@@ -698,10 +805,59 @@ impl<'a> Scope<'a> {
             let (before, expansion) = rest.split_at(at);
             let (spelled, after) = spelled_expansion(expansion)?;
             found = joined(&found, &[Text::of(before)]);
-            found = joined(&found, &self.expansion(spelled, depth)?);
+            let mut values = self.expansion(spelled, depth)?;
+            let named_before = before
+                .rsplit('/')
+                .next()
+                .is_some_and(|part| !part.is_empty());
+            if let Some(name) = self.unset_name(spelled).filter(|_| named_before) {
+                values.push(Text {
+                    text: "*".to_string(),
+                    pattern: true,
+                    any: vec![name.to_string()],
+                    ..Text::default()
+                });
+            }
+            found = joined(&found, &values);
             rest = after;
         }
         Some(joined(&found, &[Text::of(rest)]))
+    }
+
+    /// The name of the variable `$NAME` or `${NAME}` spells, when neither the line nor the hook sets
+    /// it and nothing tested it or may have set it.
+    fn unset_name<'t>(&self, spelled: &'t str) -> Option<&'t str> {
+        let name = spelled.strip_prefix('$')?;
+        let name = match name.strip_prefix('{') {
+            Some(braced) => braced.strip_suffix('}')?,
+            None => name,
+        };
+        let unset = matches!(self.value(name), Value::Unset);
+        (is_name(name) && unset && !self.open && !self.tested.contains(name)).then_some(name)
+    }
+
+    /// Whether `word` is a path made only of variables that nothing in sight sets, with a temporary
+    /// folder's among them or not, and slashes (`"$OUT/$NAME"`).
+    pub(crate) fn only_unseen(&self, word: &Word) -> bool {
+        let quoted = |c: &char| matches!(c, '"' | '\'');
+        let text: String = word.text.chars().filter(|c| !quoted(c)).collect();
+        let (mut rest, mut unseen) = (text.as_str(), false);
+        while let Some(at) = rest.find(['$', '`']) {
+            let (before, expansion) = rest.split_at(at);
+            let Some((spelled, after)) = spelled_expansion(expansion) else {
+                return false;
+            };
+            let name = spelled.trim_start_matches(['$', '{']).trim_end_matches('}');
+            let is_unseen = self.unset_name(spelled).is_some();
+            if !before.trim_matches('/').is_empty()
+                || !(is_unseen || shell::TEMP_VARS.contains(&name))
+            {
+                return false;
+            }
+            unseen |= is_unseen;
+            rest = after;
+        }
+        unseen && rest.trim_matches('/').is_empty()
     }
 
     /// The code a shell gets as the script `text`, whose expansions this shell makes: those of a
@@ -812,6 +968,24 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// The project root, while the command is still inside the project.
+    fn root_here(&self) -> Option<PathBuf> {
+        let at = match &self.physical {
+            Physical::At(real) => real,
+            Physical::Same => self.dir.as_ref()?,
+            Physical::Unknown => return None,
+        };
+        // Where the system has each, by the nearest folder that is there: a link in the project may
+        // lead out of it, and the line may be in a folder it is yet to make.
+        let real = |path: &Path| {
+            let mut there = path.ancestors();
+            there.find_map(|p| crate::localfs::canonicalize(p).ok())
+        };
+        let root = self.root.as_ref()?;
+        let inside = real(at)?.starts_with(real(root)?);
+        inside.then(|| root.clone())
+    }
+
     /// What the hook can know of a command substitution without running anything: `pwd` (`-P`:
     /// where the system has the folder), `git rev-parse --show-toplevel`, `echo` of words it
     /// expands, `realpath`, `readlink -f` and `dirname` of such a path, and the fresh path `mktemp`
@@ -821,7 +995,11 @@ impl<'a> Scope<'a> {
         let [cmd] = parsed.commands.as_slice() else {
             return None;
         };
-        let (_, args) = cmd.words.split_first()?;
+        let (first, args) = cmd.words.split_first()?;
+        // A program of the line's own under a known name prints what it likes.
+        if !runs_by_name(first) || self.retooled.renames(&cmd.program()) {
+            return None;
+        }
         let options = args
             .iter()
             .take_while(|w| w.text.starts_with('-') && w.text.len() > 1);
@@ -857,7 +1035,7 @@ impl<'a> Scope<'a> {
                     .collect::<Vec<_>>()
                     .as_slice()
                 {
-                    ["rev-parse", "--show-toplevel"] => self.root.clone()?,
+                    ["rev-parse", "--show-toplevel"] => self.root_here()?,
                     _ => return None,
                 }
             }
@@ -917,29 +1095,113 @@ impl<'a> Scope<'a> {
 
     /// Whether `word` names all of a folder through a command substitution the hook cannot work
     /// out: `"$(cmd)"`, `"$(cmd)"/*`, but not `mktemp`'s, a fresh folder, and not a part named
-    /// inside it (`"$(cmd)"/build`).
+    /// inside it (`"$(cmd)"/build`, [`Scope::unknown_folder_rest`]). After a `cd` into such a
+    /// folder, `$PWD` is that folder too.
     pub(crate) fn unknown_folder(&self, word: &Word) -> bool {
-        let text: String = word
-            .text
-            .chars()
-            .filter(|c| !matches!(c, '"' | '\''))
-            .collect();
-        if !text.starts_with(['$', '`']) {
-            return false;
+        self.after_unknown_folder(word)
+            .is_some_and(|after| matches!(after.as_str(), "" | "/" | "/*" | "/." | "/.*" | "/*/"))
+    }
+
+    /// The part `word` names inside a folder [`Scope::unknown_folder`] reads it to start with,
+    /// without the slash before it: `.ssh` of `"$(cat d.txt)"/.ssh`, and of `"$PWD"/.ssh` after a
+    /// `cd` into such a folder. A guard judges it as it judges that part after a `cd` into the
+    /// folder, in each folder the command could be in at worst. `None` for all of the folder and
+    /// where the word starts with no such folder.
+    pub(crate) fn unknown_folder_rest(&self, word: &Word) -> Option<String> {
+        let after = self.after_unknown_folder(word)?;
+        let rest = after.strip_prefix('/')?.trim_start_matches('/');
+        let whole = rest
+            .split('/')
+            .all(|part| matches!(part, "" | "." | "*" | ".*"));
+        (!whole).then(|| rest.to_string())
+    }
+
+    /// What follows a leading part of `word` that names a folder the hook cannot work out: a
+    /// command substitution it cannot read (not `mktemp`'s, a fresh folder), or `$PWD` after a
+    /// `cd` into such a folder. `None` where it starts with no such part.
+    fn after_unknown_folder(&self, word: &Word) -> Option<String> {
+        let (spelled, after) = leading_expansion(word)?;
+        if self.unknown_cd && matches!(spelled, "$PWD" | "${PWD}") {
+            return Some(after);
         }
-        let Some((spelled, after)) = spelled_expansion(&text) else {
-            return false;
-        };
         let code = spelled
             .strip_prefix("$(")
             .and_then(|c| c.strip_suffix(')'))
-            .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')));
-        let Some(code) = code else {
-            return false;
+            .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')))?;
+        // All of what these print may go too.
+        let known = match self.known_source(code) {
+            Some(KnownSource::Fresh | KnownSource::Own) => true,
+            Some(KnownSource::Listed) => self.lists_in_the_open(code),
+            Some(KnownSource::Names) | None => false,
         };
-        let whole = matches!(after, "" | "/" | "/*" | "/." | "/.*" | "/*/");
-        let fresh = known_source(code) == Some(KnownSource::Fresh);
-        whole && !fresh && self.texts(word).is_empty()
+        let unknown = !known && self.texts(word).is_empty();
+        unknown.then_some(after)
+    }
+
+    /// [`known_source`] of `code`, a command substitution of this line, unless the line changes what a
+    /// program of it runs or prints: it gives a function or an alias its name, puts a folder of its
+    /// own ahead in PATH, or changes the settings of a tool asked for its folder. Every guard that
+    /// has the line asks here.
+    pub(crate) fn known_source(&self, code: &str) -> Option<KnownSource> {
+        let source = known_source(code)?;
+        let parsed = shell::parse(code);
+        let changed = parsed.commands.iter().any(|cmd| {
+            let program = cmd.program();
+            self.retooled.renames(&program)
+                || (source == KnownSource::Own && self.retooled.sets(&program))
+        });
+        (!changed).then_some(source)
+    }
+
+    /// Whether the `find` and `ls` commands of `code`, a [`KnownSource::Listed`], start in no guarded
+    /// folder from where the command is.
+    fn lists_in_the_open(&self, code: &str) -> bool {
+        let parsed = shell::parse(code);
+        let dirs = self.dirs();
+        let mut homes = session_homes();
+        if let Value::Set(texts) = self.value("HOME") {
+            homes.extend(texts.iter().map(|t| PathBuf::from(&t.text)));
+        }
+        !self.unplaced_dir()
+            && listers(&parsed).is_some_and(|lists| {
+                lists.iter().all(|cmd| {
+                    let open = |dir: &Option<&Path>| {
+                        dir.is_some() && lists_from_the_open(cmd, *dir, &homes)
+                    };
+                    dirs.iter().all(open)
+                })
+            })
+    }
+
+    /// What lists the paths `word` is, all of it or a part each takes the same way after it, when that
+    /// is the output of [`listers`]; `None` for a word of another kind. A guard judges what they list
+    /// as spelled out.
+    pub(crate) fn listing(&self, word: &Word) -> Option<Listing> {
+        let (spelled, _) = leading_expansion(word)?;
+        let code = spelled
+            .strip_prefix("$(")
+            .and_then(|c| c.strip_suffix(')'))
+            .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')))?;
+        if self.known_source(code) != Some(KnownSource::Listed) {
+            return None;
+        }
+        let parsed = shell::parse(code);
+        let lists: Vec<SimpleCommand> = listers(&parsed)?.into_iter().cloned().collect();
+        let passes_on = |cmd: &&SimpleCommand| !lists.contains(cmd);
+        let mut filters = parsed.commands.iter().filter(passes_on);
+        let some = filters
+            .clone()
+            .any(|cmd| !matches!(cmd.program().as_str(), "sort" | "uniq"));
+        let leaves_git = filters.any(|cmd| {
+            let words = || cmd.words.iter().map(|w| w.text.as_str());
+            words().any(|w| w.contains("git"))
+                && words().any(|w| w.starts_with('-') && w.contains('v'))
+        });
+        Some(Listing {
+            lists,
+            some,
+            leaves_git,
+        })
     }
 
     /// Whether a `cd` took the command into a folder a substitution names that the hook cannot
@@ -950,10 +1212,14 @@ impl<'a> Scope<'a> {
 
     /// `$PWD` after the line's `cd`s: the folder as the shell spells it, and where the system has
     /// it when that differs. bash and zsh set `$PWD` to the latter when the spelled folder is not
-    /// there, as a physical shell always does; not known where the shell's is not.
+    /// there, as a physical shell always does. After a `cd` the hook cannot place, `.`, where the
+    /// command is; else not known where the shell's is not.
     fn pwd(&self) -> Value {
         let Some(dir) = &self.dir else {
-            return Value::Unknown;
+            return match self.physical {
+                Physical::Unknown => Value::Set(vec![Text::of(".")]),
+                _ => Value::Unknown,
+            };
         };
         let mut texts = vec![Text::of(&spelled(dir))];
         if let Physical::At(real) = &self.physical {
@@ -1072,6 +1338,8 @@ impl<'a> Scope<'a> {
                 let (back, physical) = self.pushed.pop().unwrap_or((None, Physical::Same));
                 self.left = std::mem::replace(&mut self.dir, back);
                 self.left_physical = std::mem::replace(&mut self.physical, physical);
+                self.unseen_cd = false;
+                self.moves_on();
             }
             "export" | "declare" | "typeset" | "local" | "readonly" => {
                 let flagged = |w: &Word| w.text.starts_with('-') && w.text.contains('x');
@@ -1108,19 +1376,15 @@ impl<'a> Scope<'a> {
                 }
             }
             "for" | "foreach" | "select" => {
-                let Some((name, words)) = args.split_first() else {
+                let Some(name) = args.first() else {
                     return;
                 };
-                // zsh: `for d (dist build)`.
-                let list: Vec<Word> = match words.first() {
-                    Some(first) if first.text == "in" => words[1..].to_vec(),
-                    Some(first) if first.text.starts_with('(') => {
-                        let names = first.text.trim_matches(['(', ')']).split_whitespace();
-                        names.map(Word::spelled).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                let texts: Vec<Text> = list.iter().flat_map(|w| self.texts(w)).collect();
+                let mut texts = self.loop_texts(args);
+                // Read word by word: this pass's one.
+                if let Some(at) = self.round.words.get(&loop_key(args)) {
+                    let word = texts.get(at % texts.len().max(1)).cloned();
+                    texts = word.into_iter().collect();
+                }
                 let value = match texts.is_empty() {
                     true => Value::Unknown,
                     false => Value::Set(texts.into_iter().take(MAX_TEXTS).collect()),
@@ -1152,6 +1416,20 @@ impl<'a> Scope<'a> {
             }
             _ => {}
         }
+    }
+
+    /// The words a loop with `args` (`d in app site`; zsh's `d (app site)`) goes over.
+    fn loop_texts(&self, args: &[Word]) -> Vec<Text> {
+        let words = args.get(1..).unwrap_or_default();
+        let list: Vec<Word> = match words.first() {
+            Some(first) if first.text == "in" => words[1..].to_vec(),
+            Some(first) if first.text.starts_with('(') => {
+                let names = first.text.trim_matches(['(', ')']).split_whitespace();
+                names.map(Word::spelled).collect()
+            }
+            _ => Vec::new(),
+        };
+        list.iter().flat_map(|w| self.texts(w)).collect()
     }
 
     /// Take what the `${NAME:=word}` and `${NAME:?}` in `text` change.
@@ -1201,19 +1479,72 @@ impl<'a> Scope<'a> {
             return;
         }
         let unknown_cd = matches!(targets.as_slice(), [word] if self.unknown_folder(word));
+        let unseen_cd = matches!(targets.as_slice(), [word] if self.enters_unseen(word));
         let (to, physical) = match targets.as_slice() {
             [] if push => self.pushed.pop().unwrap_or((None, Physical::Same)),
             [] => (home(), Physical::Same),
             [word] if word.text == "-" => (self.left.clone(), self.left_physical.clone()),
-            [word] => self.place(word, home),
+            [word] => self
+                .searched(word)
+                .unwrap_or_else(|| self.place(word, home)),
             _ => (None, Physical::Same),
         };
         if push {
             self.pushed.push((self.dir.clone(), self.physical.clone()));
         }
         self.unknown_cd = unknown_cd;
+        self.unseen_cd = unseen_cd;
         self.left = std::mem::replace(&mut self.dir, to);
         self.left_physical = std::mem::replace(&mut self.physical, physical);
+        self.moves_on();
+    }
+
+    /// Whether `cd word` goes into a folder that a variable nothing in sight sets names, or from one
+    /// into a folder below it.
+    fn enters_unseen(&self, word: &Word) -> bool {
+        let texts = self.texts(word);
+        let below = |t: &Text| t.empty.is_empty() && !t.text.is_empty() && !t.text.starts_with('/');
+        let enters = |t: &Text| !t.empty.is_empty() && matches!(t.text.as_str(), "" | "/");
+        word.text != "-"
+            && texts
+                .iter()
+                .any(|t| enters(t) || (self.unseen_cd && below(t)))
+    }
+
+    /// What `word` names below a folder that a variable nothing in sight sets names: `/Documents` of
+    /// `"$X/Documents"`, and `Documents` after `cd "$X"`.
+    pub(crate) fn below_unseen(&self, word: &Word) -> Vec<String> {
+        let expands = word.text.trim_start_matches(['"', '\'']).starts_with('$');
+        let below = |t: &Text| match t.text.starts_with('/') {
+            true => expands && !t.empty.is_empty(),
+            false => self.unseen_cd,
+        };
+        let texts = self.texts(word).into_iter();
+        texts.filter(below).map(|t| t.text).collect()
+    }
+
+    /// Where `cd word` takes the command through `CDPATH` ([`cdpath_search`]): one folder that
+    /// holds the operand is where it goes; more than one, or a value or a folder the hook cannot
+    /// read, may be any of them: at worst. `None` where `CDPATH` does not apply or no folder holds
+    /// it.
+    fn searched(&self, word: &Word) -> Option<(Option<PathBuf>, Physical)> {
+        let at_worst = Some((None, Physical::Unknown));
+        let texts = self.texts(word);
+        let [operand] = texts.as_slice() else {
+            return None;
+        };
+        if operand.pattern {
+            return None;
+        }
+        match cdpath_search(&operand.text, self.dir.as_deref(), &self.cdpath) {
+            Searched::Not => None,
+            Searched::Anywhere => at_worst,
+            Searched::In(found) => match found.as_slice() {
+                [] => None,
+                [path] => Some(self.place(&Word::spelled(&path.to_string_lossy()), || None)),
+                _ => at_worst,
+            },
+        }
     }
 
     /// Whether `cd word` fails ([`Scope::in_order`]): it names a folder that is not there, which
@@ -1221,6 +1552,10 @@ impl<'a> Scope<'a> {
     /// place the system has elsewhere than it can tell are not judged.
     fn fails_to_enter(&self, word: &Word) -> bool {
         if !self.in_order || self.folders_may || word.text == "-" {
+            return false;
+        }
+        // A folder `CDPATH` lists holds it, or may.
+        if self.searched(word).is_some() {
             return false;
         }
         let texts = self.texts(word);
@@ -1321,35 +1656,364 @@ pub(crate) struct LineLinks {
     /// where a copy or move of a link goes.
     pub(crate) made: Vec<PathBuf>,
     /// Folders they make links in under names the line does not give: the folder a clone makes,
-    /// one a copy or move of links whose names are patterns goes into. The folder itself is none.
+    /// one a copy or move of links whose names are patterns goes into, one a finder's `ln` makes a
+    /// link in for each path it finds. The folder itself is none.
     pub(crate) within: Vec<PathBuf>,
     /// One of them makes links where the line does not say: an unpacker, a checkout, typed code.
     pub(crate) anywhere: bool,
+    /// For each of `made`, in its order, where it leads as the line spells it ([`spelled_leads`]);
+    /// none where it does not. Shorter where a caller fills `made` itself: not known for the rest.
+    pub(crate) leads: Vec<Vec<PathBuf>>,
 }
+
+impl LineLinks {
+    /// Take the links `made` by a command that leads each as `leads` says ([`spelled_leads`]).
+    fn add(&mut self, made: &Made, leads: &[String], dir: Option<&Path>) {
+        self.makes = true;
+        match made {
+            Made::At { links, within } => {
+                self.leads.resize(self.made.len(), Vec::new());
+                self.made.extend_from_slice(links);
+                self.within.extend_from_slice(within);
+                // A relative one counts from the link's folder and, as `ln -r` and a link that is no
+                // symbolic one take it, from where the command runs.
+                let from = |link: &PathBuf| {
+                    let folders = [link.parent(), dir];
+                    let mut found: Vec<PathBuf> = Vec::new();
+                    // Of several (`ln -s a b dir/`), the one it is named after.
+                    let named = |to: &&String| {
+                        Path::new(to.trim_end_matches('/')).file_name() == link.file_name()
+                    };
+                    let one = leads.iter().find(named).filter(|_| leads.len() > 1);
+                    for to in leads.iter().filter(|to| one.is_none_or(|one| one == *to)) {
+                        for path in folders.iter().filter_map(|dir| rooted(to, *dir)) {
+                            // One to its own name leads nowhere.
+                            if path != *link && !found.contains(&path) {
+                                found.push(path);
+                            }
+                        }
+                    }
+                    found
+                };
+                self.leads.extend(links.iter().map(from));
+            }
+            Made::Anywhere => self.anywhere = true,
+        }
+    }
+
+    /// Take the links the code `cmd` hands an interpreter makes at paths it spells ([`code_links`]).
+    fn add_code(&mut self, cmd: &SimpleCommand, scope: &Scope) {
+        let links = code_links(cmd, scope);
+        if !links.is_empty() {
+            let within = Vec::new();
+            self.add(&Made::At { links, within }, &[], None);
+        }
+    }
+
+    /// Take the links of `other` too.
+    fn join(&mut self, other: &LineLinks) {
+        self.makes |= other.makes;
+        self.anywhere |= other.anywhere;
+        self.leads.resize(self.made.len(), Vec::new());
+        self.made.extend_from_slice(&other.made);
+        self.within.extend_from_slice(&other.within);
+        self.leads.extend_from_slice(&other.leads);
+    }
+
+    /// Where the link at `part` leads, when each command that makes one there spells it out; `None`
+    /// where one does not, or may make one anywhere or in its folder.
+    fn leads_of(&self, part: &Path) -> Option<Vec<PathBuf>> {
+        let filled = |w: &PathBuf| part.starts_with(w) && part != w;
+        if self.anywhere || self.within.iter().any(filled) {
+            return None;
+        }
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (at, _) in self.made.iter().enumerate().filter(|(_, m)| *m == part) {
+            match self.leads.get(at) {
+                Some(leads) if !leads.is_empty() => out.extend_from_slice(leads),
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// What `cmd`, an `ln` run with `scope`, makes its links lead to, as the line spells it; empty for
+/// another command, and where the hook cannot work out one of them.
+fn spelled_leads(cmd: &SimpleCommand, scope: &Scope) -> Vec<String> {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    if !matches!(cmd.program().as_str(), "ln" | "gln") {
+        return Vec::new();
+    }
+    let target = ln_target_dir(args);
+    let dir_at = target.as_ref().and_then(|(at, _)| *at);
+    let operands = args.iter().enumerate();
+    let operands = operands.filter(|&(at, w)| !w.text.starts_with('-') && Some(at) != dir_at);
+    let mut sources: Vec<&Word> = operands.map(|(_, w)| w).collect();
+    if target.is_none() && sources.len() > 1 {
+        sources.pop();
+    }
+    let mut leads = Vec::new();
+    for source in sources {
+        let texts = scope.texts(source);
+        let known = |t: &Text| {
+            !t.pattern && t.empty.is_empty() && !t.text.is_empty() && !t.text.contains('{')
+        };
+        if texts.is_empty() || !texts.iter().all(known) {
+            return Vec::new();
+        }
+        leads.extend(texts.into_iter().map(|t| t.text));
+    }
+    leads
+}
+
+/// Whether `cmd`, a command that makes links ([`link_maker`]), only may make one: an unpacker, a
+/// clone or a checkout, whose content the hook has not read, and code typed on a line that names no
+/// way to make one (`links_named`, [`names_a_link`]). The folders and files such a command makes are
+/// far more often what the line goes on with, so at Relaxed it counts for none. The accepted cost
+/// there: code that builds the name of the call from pieces (`getattr(os, 'sym' + 'link')`) passes,
+/// as it did before links were looked for.
+fn only_may_link(cmd: &SimpleCommand, links_named: bool) -> bool {
+    let program = cmd.program();
+    let runs_code = is_interpreter(&program) || CODE_RUNNERS.contains(&program.as_str());
+    UNPACKERS.contains(&program.as_str()) || (runs_code && !links_named)
+}
+
+/// Whether `text`, a line with the code typed on it, names a way to make a link: `symlink` in a
+/// name (`os.symlink`, `symlinkSync`, `symlink_to`), Ruby's `ln_s`, or the program `ln`.
+fn names_a_link(text: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    text.contains("symlink")
+        || text
+            .split(|c: char| !is_name(c))
+            .any(|word| word == "ln" || word.starts_with("ln_s"))
+}
+
+/// Programs that run code typed on the line, beside the interpreters.
+const CODE_RUNNERS: &[&str] = &["awk", "gawk", "mawk", "nawk", "uv", "poetry", "pipx"];
+
+/// Programs whose links, where they make any, are in what they read or fetch.
+const UNPACKERS: &[&str] = &[
+    "tar", "gtar", "bsdtar", "unzip", "7z", "7za", "7zz", "7zr", "cpio", "git",
+];
 
 /// What the commands of the line `parsed`, whose start sees `start`, do to links ([`LineLinks`]).
 pub(crate) fn line_links(parsed: &Parsed, start: &Scope) -> LineLinks {
     let mut links = LineLinks::default();
-    walk(
-        parsed,
-        start.clone(),
-        &mut |cmd, _, scope| match link_maker(cmd, scope) {
-            Some(Made::At {
-                links: paths,
-                within,
-            }) => {
-                links.makes = true;
-                links.made.extend(paths);
-                links.within.extend(within);
-            }
-            Some(Made::Anywhere) => {
-                links.makes = true;
-                links.anywhere = true;
-            }
-            None => {}
-        },
-    );
+    walk(parsed, start.clone(), &mut |cmd, _, scope| {
+        if let Some(made) = link_maker(cmd, scope, &links.made) {
+            links.add(&made, &spelled_leads(cmd, scope), scope.dir.as_deref());
+        }
+        // Where typed code makes a link at a path it spells, a later `..` after it is taken at its
+        // worst as after one `ln` makes.
+        links.add_code(cmd, scope);
+    });
     links
+}
+
+/// What a line does to links, as each of its commands finds it: what the commands that start only
+/// once it has ended make leads it nowhere. A command that may run later than the line spells it,
+/// or again, finds all the line does.
+#[derive(Default)]
+pub(crate) struct LinksByThen {
+    /// All the line does.
+    line: LineLinks,
+    /// For each command that runs where the line spells it, the first command that starts only
+    /// once it has ended ([`Parsed::ends`]).
+    ends: Vec<Option<usize>>,
+    /// What each command at the line's own level makes, by its number, in order.
+    makers: Vec<(usize, LineLinks)>,
+    /// How many of them [`LinksByThen::by_then`] holds.
+    taken: usize,
+    /// What the scripts inside the line make: wherever they are spelled, it counts from the start.
+    inner: LineLinks,
+    /// What is made by the time the command reached last has ended.
+    by_then: LineLinks,
+    /// That command finds [`LinksByThen::by_then`]; else all the line does.
+    placed: bool,
+}
+
+impl LinksByThen {
+    /// For the commands of the line `parsed`, whose start sees `start`. Those that only may make a
+    /// link ([`only_may_link`]) count where `unread` says so.
+    pub(crate) fn new(parsed: &Parsed, start: &Scope, unread: bool) -> LinksByThen {
+        let mut found = LinksByThen::default();
+        let own = own_level(parsed);
+        let links_named = names_a_link(&parsed.source);
+        walk(parsed, start.clone(), &mut |cmd, streams, scope| {
+            if !unread && only_may_link(cmd, links_named) {
+                return;
+            }
+            let mut links = LineLinks::default();
+            if let Some(made) = link_maker(cmd, scope, &found.line.made) {
+                // Code that spells out where each of its links goes makes them there: that it may
+                // make others too counts with what the hook has not read.
+                if unread || !spells_each_link(cmd, scope) {
+                    links.add(&made, &spelled_leads(cmd, scope), scope.dir.as_deref());
+                }
+            }
+            links.add_code(cmd, scope);
+            if !links.makes {
+                return;
+            }
+            found.line.join(&links);
+            match streams.map(|s| s.command) {
+                Some(at) if own.get(at) == Some(&true) => found.makers.push((at, links)),
+                // What a script inside the line makes may be spelled after where it runs
+                // (`bash <<E && x`).
+                _ => found.inner.join(&links),
+            }
+        });
+        // [`walk`] may pass over the line more than once ([`Round`]).
+        found.makers.sort_by_key(|(at, _)| *at);
+        found.by_then = found.inner.clone();
+        if found.line.makes && runs_where_spelled(parsed) {
+            let carried = |at: usize| parsed.streams_of(at).is_none_or(|s| s.carried);
+            let ends = parsed.ends().into_iter().enumerate();
+            found.ends = ends
+                .map(|(at, end)| (own.get(at) == Some(&true) && !carried(at)).then_some(end))
+                .collect();
+        }
+        found
+    }
+
+    /// The command with `streams` runs now: the next one [`walk`] visits.
+    pub(crate) fn reach(&mut self, streams: Option<&Streams>) {
+        let end = streams.and_then(|s| self.ends.get(s.command).copied().flatten());
+        self.placed = end.is_some();
+        while let Some((at, made)) = self.makers.get(self.taken) {
+            if end.is_none_or(|end| *at >= end) {
+                break;
+            }
+            self.by_then.join(made);
+            self.taken += 1;
+        }
+    }
+
+    /// [`walk`] begins another pass over the line.
+    pub(crate) fn restart(&mut self) {
+        self.by_then = self.inner.clone();
+        self.taken = 0;
+    }
+
+    /// What the line does to links, as the command reached last finds it.
+    pub(crate) fn now(&self) -> &LineLinks {
+        match self.placed {
+            true => &self.by_then,
+            false => &self.line,
+        }
+    }
+}
+
+/// Which commands of `parsed` the line spells at its own level: in no substitution, subshell or
+/// other script inside it.
+fn own_level(parsed: &Parsed) -> Vec<bool> {
+    let mut own = vec![false; parsed.commands.len()];
+    let mut level = 0usize;
+    for step in &parsed.steps {
+        match step {
+            Step::Enter { .. } => level += 1,
+            Step::Leave => level = level.saturating_sub(1),
+            // The first step enters the line itself.
+            Step::Run(at) if level == 1 => {
+                if let Some(own) = own.get_mut(*at) {
+                    *own = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    own
+}
+
+/// Whether the commands at the own level of the line `parsed` run where it spells them, but for the
+/// pipelines, compound commands and background lists [`Parsed::ends`] knows: it defines no
+/// function, makes no script the parse does not see into, and names neither `coproc`, which runs a
+/// command beside the rest, nor zsh's `repeat`, which runs one again. Any such word counts, quoted
+/// or not.
+fn runs_where_spelled(parsed: &Parsed) -> bool {
+    let mut words = parsed
+        .source
+        .split(|c: char| c.is_whitespace() || ";&|(){}".contains(c));
+    !parsed.unparseable
+        && !parsed.source.is_empty()
+        && parsed.functions.is_empty()
+        && parsed.opaque_shell_scripts.is_empty()
+        && !parsed
+            .commands
+            .iter()
+            .any(|cmd| dynamic_script(cmd).is_some())
+        && !words.any(|word| matches!(word, "coproc" | "repeat"))
+}
+
+/// The links code an interpreter is handed on the line makes at a path it spells as a string
+/// literal: the second argument of a `symlink` call (Python's `os.symlink(src, dst)`, node's
+/// `fs.symlinkSync(target, path)` and `fs.symlink`), where `cmd` runs.
+fn code_links(cmd: &SimpleCommand, scope: &Scope) -> Vec<PathBuf> {
+    if !is_interpreter(&cmd.program()) {
+        return Vec::new();
+    }
+    let literal = |arg: &str| -> Option<String> {
+        let arg = arg.trim();
+        let quote = arg.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let inner = arg.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!inner.contains([quote, '\\'])).then(|| inner.to_string())
+    };
+    let mut out = Vec::new();
+    for word in cmd.words.iter().skip(1) {
+        let code = word.text.as_str();
+        for (at, _) in code.match_indices("symlink") {
+            let rest = &code[at + "symlink".len()..];
+            let rest = rest.strip_prefix("Sync").unwrap_or(rest);
+            let Some(args) = rest.strip_prefix('(').and_then(call_arguments) else {
+                continue;
+            };
+            let dest = args.get(1).and_then(|arg| literal(arg));
+            out.extend(dest.and_then(|dest| absolute(&dest, scope.dir.as_deref())));
+        }
+    }
+    out
+}
+
+/// Whether every way to make a link that the code of `cmd` names is a call whose place
+/// [`code_links`] reads.
+fn spells_each_link(cmd: &SimpleCommand, scope: &Scope) -> bool {
+    let code: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    let code = code.join(" ");
+    let spelled = code_links(cmd, scope).len();
+    spelled > 0
+        && code.matches("symlink").count() == spelled
+        && !names_a_link(&code.replace("symlink", ""))
+}
+
+/// The top-level arguments of a call whose text after its `(` is `rest`, up to the `)` that
+/// closes it; `None` when none does.
+fn call_arguments(rest: &str) -> Option<Vec<&str>> {
+    let (mut depth, mut quote, mut start) = (0usize, None::<char>, 0usize);
+    let mut args = Vec::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some(_) if c == '\\' => _ = chars.next(),
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' if depth == 0 => {
+                    args.push(&rest[start..i]);
+                    return Some(args);
+                }
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    args.push(&rest[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    None
 }
 
 /// Whether a command of the line `parsed`, whose start sees `start`, makes or re-points a link a
@@ -1369,6 +2033,128 @@ enum Made {
     },
     /// Where the line does not say.
     Anywhere,
+}
+
+/// Whether `cd` looks for `operand` in the folders `CDPATH` lists, as bash and zsh do: a relative
+/// name that does not start with `./` or `../` and is not `.` or `..`. Every guard that follows a
+/// `cd` asks it.
+pub(crate) fn searches_cdpath(operand: &str) -> bool {
+    !(operand.is_empty()
+        || matches!(operand, "." | "..")
+        || operand.starts_with('/')
+        || operand.starts_with("./")
+        || operand.starts_with("../"))
+}
+
+/// What `CDPATH` holds for a `cd` ([`cdpath_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Cdpath {
+    /// Nothing sets it: a `cd` looks only where it is.
+    Unset,
+    /// The folders it lists, `:` between them; an empty one is the folder the command is in.
+    Set(String),
+    /// The line gives it a value the hook cannot read: a `cd` may go anywhere.
+    Unknown,
+}
+
+/// What `CDPATH` holds for command `at` of `parsed`, a `cd` or `pushd`: its own prefix
+/// (`CDPATH=x cd y`), else the last value a statement of the line gives it before it (`CDPATH=x;`,
+/// `export CDPATH=x`), else what `env`, the hook's environment, holds. A value with an expansion or
+/// a `~` in it is one the hook cannot read. Every guard that follows a `cd` reads it here.
+pub(crate) fn cdpath_at(
+    parsed: &Parsed,
+    at: usize,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Cdpath {
+    let read = |word: &Word| -> Option<Cdpath> {
+        // zsh ties the list `cdpath` to it: `cdpath=(~ /srv)`.
+        let list = word.text.strip_prefix("cdpath=");
+        let list = list.and_then(|v| v.strip_prefix('(')?.strip_suffix(')'));
+        let value = match list {
+            Some(list) => list.split_whitespace().collect::<Vec<_>>().join(":"),
+            None => word.text.strip_prefix("CDPATH=")?.to_string(),
+        };
+        let value = value.trim_matches(['"', '\'']);
+        Some(match value.contains(['$', '`', '~']) {
+            true => Cdpath::Unknown,
+            false => Cdpath::Set(value.to_string()),
+        })
+    };
+    let statement = |cmd: &SimpleCommand| {
+        let declares = ["export", "declare", "typeset", "local", "readonly"];
+        let words = cmd.words.iter().skip(1);
+        declares
+            .contains(&cmd.program().as_str())
+            .then(|| words.rev().find_map(read))?
+    };
+    let (mut line, mut prefix) = (None, None);
+    for step in &parsed.steps {
+        match step {
+            Step::Run(i) if *i == at => break,
+            Step::Run(i) => {
+                prefix = None;
+                if let Some(value) = parsed.commands.get(*i).and_then(statement) {
+                    line = Some(value);
+                }
+            }
+            Step::Prefix(words) => prefix = words.iter().rev().find_map(read),
+            Step::Assign(word) => line = read(word).or(line),
+            _ => {}
+        }
+    }
+    prefix.or(line).unwrap_or_else(|| match env("CDPATH") {
+        Some(value) if !value.is_empty() => Cdpath::Set(value),
+        _ => Cdpath::Unset,
+    })
+}
+
+/// Where a `cd` may go through `CDPATH` ([`cdpath_search`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Searched {
+    /// `CDPATH` does not apply: the `cd` goes where its operand names from where it is.
+    Not,
+    /// Each folder that holds the operand, where the command is and in each folder `CDPATH`
+    /// lists, in that order and once each, as spelled from them.
+    In(Vec<PathBuf>),
+    /// A folder the hook cannot read: the `cd` may go anywhere.
+    Anywhere,
+}
+
+/// Where `cd operand` from `here` may go through `cdpath`: bash takes a folder it lists first, zsh
+/// the one it is in where that holds the operand, so each that holds it counts. `None` for `here`
+/// is a folder the hook cannot place.
+pub(crate) fn cdpath_search(operand: &str, here: Option<&Path>, cdpath: &Cdpath) -> Searched {
+    if !searches_cdpath(operand) {
+        return Searched::Not;
+    }
+    let value = match cdpath {
+        Cdpath::Unset => return Searched::Not,
+        Cdpath::Unknown => return Searched::Anywhere,
+        Cdpath::Set(value) => value,
+    };
+    let mut found: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for folder in std::iter::once("").chain(value.split(':')) {
+        let base = match folder {
+            "" | "." => here.map(Path::to_path_buf),
+            _ => absolute(folder, here),
+        };
+        let Some(base) = base else {
+            return Searched::Anywhere;
+        };
+        let path = lexical(&base.join(operand));
+        match crate::localfs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                let real = crate::localfs::canonicalize(&path).ok();
+                if !found.iter().any(|(_, r)| r.is_some() && *r == real) {
+                    found.push((path, real));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound) => {}
+            Err(_) => return Searched::Anywhere,
+        }
+    }
+    Searched::In(found.into_iter().map(|(path, _)| path).collect())
 }
 
 /// The folders `$TMPDIR` may name for the commands of a line: the hook's own, Claude Code's for the
@@ -1481,6 +2267,37 @@ const PARALLEL_VALUES: &[&str] = &[
 /// The command `parallel` runs (its `words`): from its first word that is no option or an option's
 /// value up to the arguments it is given (`:::`, `::::`), and what in it stands for each argument:
 /// `-I`'s string, else `{}` and the like.
+/// The target directory `ln`'s arguments `args` give it (`-t DIR`, `-tDIR`, a cluster ending in it
+/// as `-st DIR`, `--target-directory[=]DIR`): the folder's word, `None` where the option has no
+/// value, and its place among `args` where it is a word of its own. `-S`, ln's other option with a
+/// value, ends a cluster.
+fn ln_target_dir(args: &[Word]) -> Option<(Option<usize>, Option<Word>)> {
+    let own_word = |at: usize| Some((Some(at + 1), args.get(at + 1).cloned()));
+    for (at, word) in args.iter().enumerate() {
+        let text = word.text.as_str();
+        match text {
+            "--" => return None,
+            "--target-directory" => return own_word(at),
+            _ => {}
+        }
+        if let Some(dir) = text.strip_prefix("--target-directory=") {
+            return Some((None, Some(Word::spelled(dir))));
+        }
+        let Some(cluster) = text.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+            continue;
+        };
+        for (i, letter) in cluster.char_indices() {
+            match letter {
+                'S' => break,
+                't' if i + 1 == cluster.len() => return own_word(at),
+                't' => return Some((None, Some(Word::spelled(&cluster[i + 1..])))),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 fn parallel_command(words: &[Word]) -> (&[Word], Option<String>) {
     let mut fill = None;
     let mut at = 1;
@@ -1521,8 +2338,9 @@ fn fd_command(words: &[Word]) -> Option<&[Word]> {
     Some(&rest[..end]).filter(|run| !run.is_empty())
 }
 
-/// Where `cmd`, run with `scope`, makes or re-points links ([`Made`]); `None` where it makes none.
-fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
+/// Where `cmd`, run with `scope`, makes or re-points links ([`Made`]), `made` being the links the
+/// commands before it make; `None` where it makes none.
+fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Made> {
     // `fd … -x ln -s {} dir/`: the command it runs on each path it finds, with what it adds (its
     // `$LAUNCHER`). With nothing of fd's filled in (`{}`, `{/}` and the like), fd adds the path at
     // the end, where a destination goes: the link may be anywhere.
@@ -1539,9 +2357,9 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
             words,
             ..cmd.clone()
         };
-        let made = link_maker(&inner, scope)?;
+        let found = link_maker(&inner, scope, made)?;
         return match run.iter().any(|w| w.text.contains('{')) {
-            true => Some(made),
+            true => Some(found),
             false => Some(Made::Anywhere),
         };
     }
@@ -1573,9 +2391,28 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
             .filter_map(|t| absolute(&t.text, dir))
             .collect::<Vec<_>>()
     };
+    // A last part a finder or `parallel` fills in for each path it is given (`{}`, `src/{}`, fd's
+    // `{/}` and `{.}`, `parallel -I`'s string): the path's last part, which the line does not give.
+    let launched = operands
+        .last()
+        .is_some_and(|w| w.dynamic && w.text == "$LAUNCHER");
+    let filled_name = |text: &str| {
+        let text = ["{//}", "{/.}", "{/}", "{.}"]
+            .iter()
+            .fold(text.to_string(), |text, fill| text.replace(fill, "{}"));
+        let name = Path::new(text.trim_end_matches('/'))
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (launched && name.contains('{'))
+            || fills
+                .as_deref()
+                .is_some_and(|fill| name.contains(fill) || name.contains('{'))
+    };
     // Where a link with source `from` lands in `dest`: inside a folder that is there now (not a
     // link to one) under the source's name, or under any name there where the name is not known (a
-    // pattern, an expansion left in it); else `dest` itself, or inside it by the source's name.
+    // pattern, an expansion left in it, what a wrapper fills in); else `dest` itself, or inside it
+    // by the source's name.
     let into = |dest: &[PathBuf], from: &Word| -> Made {
         let names: Option<Vec<PathBuf>> = scope
             .texts(from)
@@ -1583,7 +2420,9 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
             .map(|t| {
                 let name = Path::new(t.text.trim_end_matches('/')).file_name()?;
                 let shown = name.to_string_lossy();
-                let known = !(t.pattern && is_pattern(&shown)) && !shown.contains(['$', '`']);
+                let known = !(t.pattern && is_pattern(&shown))
+                    && !shown.contains(['$', '`'])
+                    && !filled_name(&t.text);
                 known.then(|| PathBuf::from(name))
             })
             .collect();
@@ -1619,6 +2458,20 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
             within: out.1,
         }
     };
+    // Whether `word` is a folder by its spelling: a slash after each text it stands for
+    // (`"$TMPDIR"/a/`, `"$OUT"` with `OUT` ending in one). Into one that is not there `ln` fails
+    // and makes no link of its name: `made` without the links at `dest` itself.
+    let spelled_folder = |word: &Word| {
+        let texts = scope.texts(word);
+        !texts.is_empty() && texts.iter().all(|t| t.text.ends_with('/'))
+    };
+    let only_inside = |made: Made, dest: &[PathBuf]| match made {
+        Made::At { links, within } => Made::At {
+            links: links.into_iter().filter(|l| !dest.contains(l)).collect(),
+            within,
+        },
+        made => made,
+    };
     // Operands the input adds (`xargs ln -s`, `find … -exec ln -s {} … \;`): the link is made at an
     // operand the line gives after the first, or, where none is, at one only the input names.
     let appended = |w: &&Word| w.dynamic && matches!(w.text.as_str(), "$XARGS" | "$LAUNCHER");
@@ -1635,7 +2488,7 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
         {
             Some(Made::Anywhere)
         }
-        "ln" | "gln" if to_dir.is_none() && operands.last().is_some_and(appended) => {
+        "ln" | "gln" if ln_target_dir(args).is_none() && operands.last().is_some_and(appended) => {
             let given = &operands[..operands.len() - 1];
             let dests = given.get(1..).unwrap_or_default();
             // A word the input gives as it was printed (`echo ~ "$D"/l | xargs ln -s`) is not
@@ -1647,11 +2500,27 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
                 return Some(Made::Anywhere);
             }
             // What `xargs -I` fills in may be any part of a destination's last name (`l/{}`, `l/@`),
-            // as `{}` may be for `find -exec`: a link of any name in its folder.
+            // as `{}` may be for `find -exec`: a link of any name in its folder. fd's other
+            // placeholders fill in as its `{}` does: the found path's last part (`{/}`), that
+            // without its extension (`{/.}`), its folder (`{//}`), the path without its extension
+            // (`{.}`).
             let xargs = operands.last().is_some_and(|w| w.text == "$XARGS");
             let made = dests.iter().map(|dest| {
                 let sources = given.iter().filter(|w| !std::ptr::eq(**w, *dest));
+                let dest = &match launched {
+                    true => Word {
+                        text: ["{//}", "{/.}", "{/}", "{.}"]
+                            .iter()
+                            .fold(dest.text.clone(), |text, fill| text.replace(fill, "{}")),
+                        ..(**dest).clone()
+                    },
+                    false => (**dest).clone(),
+                };
                 let at = all(sources.map(|from| into(&named(dest), from)).collect());
+                let at = match spelled_folder(dest) {
+                    true => only_inside(at, &named(dest)),
+                    false => at,
+                };
                 let within = match xargs || dest.text.contains("{}") {
                     true => named(dest)
                         .iter()
@@ -1670,10 +2539,25 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
             Some(all(made.collect()))
         }
         "ln" | "gln" => {
-            let (sources, dest): (&[&Word], Vec<PathBuf>) = match (to_dir, operands.split_last()) {
-                (Some(Some(dir)), _) => (&operands[..], named(&Word::spelled(dir))),
-                (Some(None), Some((first, rest))) => (rest, named(first)),
-                (None, Some((last, rest))) if !rest.is_empty() => (rest, named(last)),
+            // With a target directory every other operand is a source; else all but the last.
+            let target = ln_target_dir(args);
+            let dir_at = target.as_ref().and_then(|(at, _)| *at);
+            let operands: Vec<&Word> = args
+                .iter()
+                .enumerate()
+                .filter(|&(at, w)| !w.text.starts_with('-') && Some(at) != dir_at)
+                .map(|(_, w)| w)
+                .collect();
+            // Whether the destination is a folder by its spelling: a target directory, or one
+            // [`spelled_folder`] reads so.
+            let mut folder = target.is_some();
+            let (sources, dest): (&[&Word], Vec<PathBuf>) = match (target, operands.split_last()) {
+                (Some((_, Some(dir))), _) => (&operands[..], named(&dir)),
+                (Some((_, None)), _) => return Some(Made::Anywhere),
+                (None, Some((last, rest))) if !rest.is_empty() => {
+                    folder = spelled_folder(last);
+                    (rest, named(last))
+                }
                 // One operand: a link of that name in the folder the line is in.
                 (None, Some((only, _))) => {
                     let name = Path::new(only.text.trim_end_matches('/')).file_name();
@@ -1685,15 +2569,27 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope) -> Option<Made> {
                 }
                 _ => return Some(Made::Anywhere),
             };
-            Some(all(sources.iter().map(|from| into(&dest, from)).collect()))
+            // A destination the hook cannot work out (`$(cat n.txt)`) may be anywhere.
+            if dest.is_empty() {
+                return Some(Made::Anywhere);
+            }
+            let made = all(sources.iter().map(|from| into(&dest, from)).collect());
+            Some(match folder {
+                true => only_inside(made, &dest),
+                false => made,
+            })
         }
         "cp" | "gcp" | "mv" | "gmv" | "rsync" | "ditto" => {
             let (sources, dest) = match operands.split_last() {
                 Some((last, sources)) if to_dir.is_none() => (sources, named(last)),
                 _ => (&operands[..], Vec::new()),
             };
+            // A link that is there, or one a command before it makes
+            // (`ln -s ~/sub x && mv -fT x tl`).
             let is_link = |path: &PathBuf| {
-                crate::localfs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+                made.contains(path)
+                    || crate::localfs::symlink_metadata(path)
+                        .is_ok_and(|m| m.file_type().is_symlink())
             };
             let links: Vec<&&Word> = sources
                 .iter()
@@ -1911,7 +2807,8 @@ fn pwsh_runs_typed_code(args: &[Word]) -> bool {
 }
 
 /// Take the line `parsed` in the order it runs: `visit` gets each command, and what it reads and
-/// writes, with what it sees. Returns what the line's end sees.
+/// writes, with what it sees. Returns what the line's end sees. A line with a loop over spelled-out
+/// words that a `cd` goes into is taken once for each word ([`rounds`], [`Scope::pass`]).
 ///
 /// In Claude Code's sandbox a command reads the temporary folder's variables as Claude Code's
 /// temporary folder, while its hook reads its own ([`shell::temp_folders`]), and outside it a
@@ -1923,20 +2820,147 @@ pub(crate) fn walk<'a>(
     visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
 ) -> Scope<'a> {
     let mut start = start;
-    start.links_may = may_make_links(parsed);
-    start.in_order = start.in_order && runs_in_order(parsed);
-    let again = start.clone();
-    let mut scripts = MAX_SCRIPTS;
-    let end = walk_at(parsed, start, 0, &mut scripts, visit);
-    for temp in again.other_passes() {
-        let mut scripts = MAX_SCRIPTS;
-        let pass = Scope {
-            temp,
-            ..again.clone()
-        };
-        walk_at(parsed, pass, 0, &mut scripts, visit);
+    let ordered = runs_in_order(parsed);
+    // A container makes links on this machine only through what it mounts, once it runs: on a line
+    // that runs in order, the line-wide reading counts a container run from there on, as the
+    // in-order one counts every command.
+    start.containers_later = ordered && !start.in_order;
+    start.links_may = match start.containers_later {
+        true => may_make_links_but(parsed, runs_a_container),
+        false => may_make_links(parsed),
+    };
+    start.in_order = start.in_order && ordered;
+    if parsed.substitution {
+        start.retooled = Rc::new(Retooled::of(parsed));
     }
-    end
+    let mut passes = 0;
+    let mut pass = |round: &Round, temp: TempPass, start: &Scope<'a>| {
+        let mut start = start.clone();
+        start.round = Rc::new(Round {
+            pass: passes,
+            ..round.clone()
+        });
+        start.temp = temp;
+        passes += 1;
+        let mut scripts = MAX_SCRIPTS;
+        walk_at(parsed, start, 0, &mut scripts, visit)
+    };
+    let mut end = None;
+    for round in rounds(parsed, &start) {
+        let mut start = start.clone();
+        start.temp_read = Rc::default();
+        end = Some(pass(&round, TempPass::Own, &start));
+        for temp in start.other_passes() {
+            pass(&round, temp, &start);
+        }
+    }
+    end.unwrap_or(start)
+}
+
+/// One pass of [`walk`] over a line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Round {
+    /// Its number.
+    pass: usize,
+    /// For each loop read word by word ([`loop_key`]), the number of the word its variable holds.
+    words: HashMap<String, usize>,
+}
+
+/// The most passes [`walk`] makes over a line for its loops ([`rounds`]).
+const MAX_ROUNDS: usize = 16;
+
+/// The words of a loop's head, which tell it from the line's others.
+fn loop_key(args: &[Word]) -> String {
+    let words: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+    words.join("\n")
+}
+
+/// The passes [`walk`] makes over the line `parsed`, whose start sees `start`: a loop over words that
+/// are spelled out is read word by word, so that `cd "$d"` goes where each says, one pass for each
+/// choice of a word for each such loop. One pass, which holds all of a loop's words for its variable
+/// at once, where none has a `cd` to a folder that is not spelled out, past [`MAX_ROUNDS`], where the
+/// line may not run as it is spelled ([`runs_where_spelled`]), and where a loop leaves its folder:
+/// its next round then starts elsewhere than the first.
+fn rounds(parsed: &Parsed, start: &Scope) -> Vec<Round> {
+    let once = || vec![Round::default()];
+    let goes = |cmd: &SimpleCommand| {
+        matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd")
+            && cmd.words.iter().skip(1).any(|w| w.dynamic)
+    };
+    let is_loop = |cmd: &SimpleCommand| matches!(cmd.program().as_str(), "for" | "foreach");
+    let commands = &parsed.commands;
+    if !(commands.iter().any(is_loop) && commands.iter().any(goes) && runs_where_spelled(parsed)) {
+        return once();
+    }
+    let dry = |mut start: Scope, visit: &mut dyn FnMut(&SimpleCommand, usize, &Scope)| {
+        start.temp_read = Rc::default();
+        let mut visit = |cmd: &SimpleCommand, streams: Option<&Streams>, scope: &Scope| {
+            visit(cmd, streams.map_or(usize::MAX, |s| s.command), scope);
+        };
+        let mut scripts = MAX_SCRIPTS;
+        let end = walk_at(parsed, start, 0, &mut scripts, &mut visit);
+        (end.dir, end.physical)
+    };
+    let mut loops: Vec<(String, usize)> = Vec::new();
+    dry(start.clone(), &mut |cmd, _, scope| {
+        let args = cmd.words.get(1..).unwrap_or_default();
+        if !is_loop(cmd) || loops.iter().any(|(key, _)| *key == loop_key(args)) {
+            return;
+        }
+        let texts = scope.loop_texts(args);
+        let spelled = |t: &Text| !t.pattern && t.empty.is_empty() && !t.text.is_empty();
+        if texts.len() > 1 && texts.iter().all(spelled) {
+            loops.push((loop_key(args), texts.len()));
+        }
+    });
+    let count = loops
+        .iter()
+        .try_fold(1usize, |all, (_, words)| all.checked_mul(*words))
+        .filter(|count| (2..=MAX_ROUNDS).contains(count));
+    let Some(count) = count else {
+        return once();
+    };
+    let rounds: Vec<Round> = (0..count)
+        .map(|pass| {
+            let mut left = pass;
+            let words = loops.iter().map(|(key, words)| {
+                let at = left % words;
+                left /= words;
+                (key.clone(), at)
+            });
+            Round {
+                pass,
+                words: words.collect(),
+            }
+        })
+        .collect();
+    // Whether each loop ends, on this pass, in the folder it began in.
+    let returns = |round: &Round| {
+        let mut start = start.clone();
+        start.round = Rc::new(round.clone());
+        // The loops begun and not ended, each with the command after it and the folder it began in.
+        let mut open: Vec<(usize, Option<PathBuf>, Physical)> = Vec::new();
+        let mut returns = true;
+        let end = dry(start, &mut |cmd, at, scope| {
+            open.retain(|(end, dir, physical)| {
+                let ended = at >= *end;
+                returns &= !ended || (*dir == scope.dir && *physical == scope.physical);
+                !ended
+            });
+            if is_loop(cmd) {
+                let end = parsed.compound_end(at);
+                open.push((end, scope.dir.clone(), scope.physical.clone()));
+            }
+        });
+        returns
+            && open
+                .iter()
+                .all(|(_, dir, physical)| (dir, physical) == (&end.0, &end.1))
+    };
+    match rounds.iter().all(returns) {
+        true => rounds,
+        false => once(),
+    }
 }
 
 /// Commands that never make a link, whatever they are given, with those that change a file's mode,
@@ -2007,6 +3031,11 @@ const NEVER_LINKS: &[&str] = &[
 /// ([`trusted_name`]). A script, an interpreter, a package manager or a build tool may, as `ln` and
 /// the copies [`makes_links`] sees do; so may a script the parse does not see into.
 pub(crate) fn may_make_links(parsed: &Parsed) -> bool {
+    may_make_links_but(parsed, |_| false)
+}
+
+/// [`may_make_links`] leaving out the commands `later` names, which count from where they run.
+fn may_make_links_but(parsed: &Parsed, later: impl Fn(&SimpleCommand) -> bool) -> bool {
     if !parsed.opaque_shell_scripts.is_empty() {
         return true;
     }
@@ -2014,7 +3043,15 @@ pub(crate) fn may_make_links(parsed: &Parsed) -> bool {
     parsed
         .commands
         .iter()
-        .any(|cmd| may_make_link(parsed, cmd, &rebinds))
+        .any(|cmd| !later(cmd) && may_make_link(parsed, cmd, &rebinds))
+}
+
+/// Whether `cmd` runs a container (`docker run`, `docker container run`, `podman run`): what it
+/// makes on this machine, it makes through what it mounts, once it runs.
+fn runs_a_container(cmd: &SimpleCommand) -> bool {
+    let args: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    matches!(cmd.program().as_str(), "docker" | "podman")
+        && matches!(args.as_slice(), ["run", ..] | ["container", "run", ..])
 }
 
 /// Whether `cmd`, a command of the line `parsed`, could make a link ([`may_make_links`]);
@@ -2168,6 +3205,9 @@ fn walk_at<'a>(
                     scope.folders_may = made_folders;
                 }
                 visit(cmd, parsed.streams_of(*at), &scope);
+                if matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
+                    scope.cdpath = cdpath_at(parsed, *at, scope.env);
+                }
                 // `sh -c "rm -rf $D"`: this shell makes the text that one runs.
                 if let Some(text) = dynamic_script(cmd) {
                     let process = cmd.program() != "eval";
@@ -2176,6 +3216,12 @@ fn walk_at<'a>(
                 scope.after(cmd);
                 made_links |= makes;
                 made_folders |= makes || cmd.program() == "mkdir";
+                if scope.containers_later
+                    && runs_a_container(cmd)
+                    && may_make_link(parsed, cmd, &rebinds)
+                {
+                    scope.links_may = true;
+                }
             }
             // `sh <<< "rm -rf $D"`, `watch "…"`, `echo '…' | sh`.
             Step::Script(at) => {
@@ -2223,6 +3269,12 @@ pub(crate) enum KnownSource {
     /// A name or a path of a known kind: a date, the last or the folder part of a path, where the
     /// command is, a repository's folder, files or commit, a program's place, npm's folders.
     Names,
+    /// What a `find` or an `ls` lists from where the line spells out, in no guarded folder
+    /// ([`open_start`]).
+    Listed,
+    /// The folder a tool keeps its own cache or build output in (`npm config get cache`), or the
+    /// file a program is (`which foo`).
+    Own,
 }
 
 /// Whether the command substitution `code` prints a known kind of thing, which names nothing guarded
@@ -2232,6 +3284,9 @@ pub(crate) enum KnownSource {
 /// - `mktemp`; `date` with no letters of its own in its format; `basename`, `dirname`, `pwd`;
 ///   `git rev-parse` of its options and `HEAD`, `git ls-files`; `which`, `command -v`; `npm root`,
 ///   `npm bin`, `npm prefix`.
+/// - `find` and `ls` from where the line spells out ([`lists_from_the_open`]), and tools that print
+///   the folder of their own cache or build ([`prints_its_own_folder`]): all of these may go too. A
+///   relative start counts from where the command is, which only [`Scope::unknown_folder`] knows.
 /// - One after another, or one where another fails (`||`); after a `cd` (`cd "$(dirname "$0")" &&
 ///   pwd`); and through `head`, `tail`, `sort`, `uniq` or `cut`.
 /// - Each with words that name nothing either ([`names_nothing`]): `dirname "$(cat f)"` is none.
@@ -2241,6 +3296,20 @@ pub(crate) fn known_source(code: &str) -> Option<KnownSource> {
     let parsed = shell::parse(code);
     if parsed.unparseable || !parsed.opaque_shell_scripts.is_empty() {
         return None;
+    }
+    let named = |cmd: &SimpleCommand| cmd.words.first().is_some_and(runs_by_name);
+    if !parsed.commands.iter().all(named) {
+        return None;
+    }
+    if prints_its_own_folder(&parsed) {
+        return Some(KnownSource::Own);
+    }
+    if let Some(lists) = listers(&parsed) {
+        let homes = session_homes();
+        let open = lists
+            .iter()
+            .all(|cmd| lists_from_the_open(cmd, None, &homes));
+        return open.then_some(KnownSource::Listed);
     }
     // The parser keeps no lookup (`command -v node`).
     let looks_up = code.contains("command -v") || code.contains("command -V");
@@ -2279,6 +3348,365 @@ pub(crate) fn known_source(code: &str) -> Option<KnownSource> {
     found
 }
 
+/// Whether `word`, the program of a command, is the name of one, looked up as the shell does, or its
+/// path in a folder of the system's: `./find` is the line's own.
+fn runs_by_name(word: &Word) -> bool {
+    const FOLDERS: &[&str] = &[
+        "/bin/",
+        "/usr/bin/",
+        "/sbin/",
+        "/usr/sbin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/bin/",
+    ];
+    let text = word.text.as_str();
+    let in_folder = |folder: &str| text.strip_prefix(folder).is_some_and(|n| !n.contains('/'));
+    !text.contains('/') || FOLDERS.iter().any(|folder| in_folder(folder))
+}
+
+/// What a line changes about the programs its command substitutions run.
+#[derive(Debug, Default)]
+struct Retooled {
+    /// The names it gives a function or an alias.
+    names: Vec<String>,
+    /// It may have a name looked up in a folder of its own first.
+    path: bool,
+    /// The variables it sets, in lowercase.
+    variables: Vec<String>,
+    /// The programs whose settings it changes (`npm config set`, `go env -w`).
+    settings: Vec<String>,
+}
+
+impl Retooled {
+    fn of(parsed: &Parsed) -> Retooled {
+        let functions = parsed.functions.iter().map(|f| f.name().to_string());
+        let mut found = Retooled {
+            names: functions.collect(),
+            ..Retooled::default()
+        };
+        let mut given: Vec<&Word> = Vec::new();
+        for step in &parsed.steps {
+            match step {
+                Step::Assign(word) => given.push(word),
+                Step::Prefix(words) => given.extend(words),
+                _ => {}
+            }
+        }
+        for cmd in &parsed.commands {
+            let args = cmd.words.get(1..).unwrap_or_default();
+            let has = |names: &[&str]| args.iter().any(|w| names.contains(&w.text.as_str()));
+            let program = cmd.program();
+            match program.as_str() {
+                "alias" => {
+                    let names = args.iter().filter_map(|w| w.text.split_once('='));
+                    found.names.extend(names.map(|(name, _)| name.to_string()));
+                }
+                "hash" | "enable" => found.path = true,
+                "export" | "declare" | "typeset" | "local" | "readonly" => given.extend(args),
+                "go" if has(&["env"]) && has(&["-w", "-u"]) => found.settings.push(program),
+                "npm" | "pnpm" | "yarn" | "pip" | "pip3" if has(&["set"]) => {
+                    found.settings.push(program)
+                }
+                "poetry" if has(&["config"]) => found.settings.push(program),
+                _ => {}
+            }
+        }
+        for word in given {
+            let Some((name, value)) = word.text.split_once('=') else {
+                continue;
+            };
+            let name = name.trim_end_matches('+').to_lowercase();
+            if name == "path" {
+                let value = value.trim_matches(['"', '\'', '(', ')']);
+                let mut folders = value.split(|c: char| c == ':' || c.is_whitespace());
+                found.path |= folders.any(is_own_folder);
+            }
+            found.variables.push(name);
+        }
+        found
+    }
+
+    /// Whether `program` may be one of the line's own.
+    fn renames(&self, program: &str) -> bool {
+        self.path || self.names.iter().any(|name| name == program)
+    }
+
+    /// Whether the line changes where the tool `program` keeps its cache or build.
+    fn sets(&self, program: &str) -> bool {
+        let family: &[&str] = match program {
+            "npm" | "pnpm" => &["npm", "pnpm"],
+            "pip" | "pip3" => &["pip", "pip3"],
+            _ => &[program],
+        };
+        let prefixes: &[&str] = match program {
+            "npm" | "pnpm" => &["npm_config_", "pnpm_"],
+            "yarn" => &["yarn_", "npm_config_"],
+            "pip" | "pip3" => &["pip_"],
+            "go" => &["gocache", "gomodcache", "gopath", "goenv"],
+            "poetry" => &["poetry_"],
+            "brew" => &["homebrew_"],
+            "cargo" => &["cargo_"],
+            _ => &[],
+        };
+        let own = |name: &String| {
+            name.starts_with("xdg_") || prefixes.iter().any(|prefix| name.starts_with(prefix))
+        };
+        self.settings
+            .iter()
+            .any(|name| family.contains(&name.as_str()))
+            || self.variables.iter().any(own)
+    }
+}
+
+/// Whether `folder`, an entry a line gives PATH, may be one the line itself fills: where it runs, one
+/// below it by a relative name, a temporary folder, or one a substitution names.
+fn is_own_folder(folder: &str) -> bool {
+    let folder = folder.trim_matches(['"', '\'']);
+    let relative = !folder.starts_with(['/', '~', '$']);
+    relative
+        || folder.starts_with("$(")
+        || folder.contains("TMPDIR")
+        || ["/tmp", "/private/tmp", "/var/tmp"]
+            .iter()
+            .any(|temp| folder.starts_with(temp))
+}
+
+/// Whether the line `parsed` only asks a tool for the folder of its own cache or build, with no
+/// variable given to it that may set one.
+fn prints_its_own_folder(parsed: &Parsed) -> bool {
+    if parsed.streams.iter().any(|s| !s.assignments.is_empty()) {
+        return false;
+    }
+    // Where a program is: a file.
+    if let [cmd] = &parsed.commands[..] {
+        let args = cmd.words.get(1..).unwrap_or_default();
+        let name = |w: &Word| !w.dynamic && !w.text.contains('/') && names_nothing(w);
+        if cmd.program() == "which" && args.iter().all(name) {
+            return true;
+        }
+    }
+    let words = |cmd: &SimpleCommand| -> Vec<String> {
+        let args = cmd.words.iter().skip(1).map(|w| w.text.clone());
+        std::iter::once(cmd.program()).chain(args).collect()
+    };
+    let commands: Vec<Vec<String>> = parsed.commands.iter().map(words).collect();
+    let commands: Vec<Vec<&str>> = commands
+        .iter()
+        .map(|words| words.iter().map(String::as_str).collect())
+        .collect();
+    match commands.iter().map(Vec::as_slice).collect::<Vec<_>>()[..] {
+        [["npm", "config", "get", "cache"]
+        | ["yarn", "cache", "dir"]
+        | ["pnpm", "store", "path"]
+        | ["pip" | "pip3", "cache", "dir"]
+        | ["go", "env", "GOCACHE" | "GOMODCACHE"]
+        | ["poetry", "env", "info", "-p" | "--path"]
+        | ["brew", "--cache"]] => true,
+        [["cargo", "metadata", rest @ ..], ["jq", "-r" | "--raw-output", ".target_directory"]] => {
+            rest.iter().all(|w| w.starts_with("--") || *w == "1")
+        }
+        _ => false,
+    }
+}
+
+/// What prints the paths a command substitution gives ([`Scope::listing`]).
+pub(crate) struct Listing {
+    /// The commands that list them ([`listers`]).
+    pub(crate) lists: Vec<SimpleCommand>,
+    /// Only some of the lines they print go on.
+    pub(crate) some: bool,
+    /// A `grep -v` leaves git's folder out of them.
+    pub(crate) leaves_git: bool,
+}
+
+/// The commands of the line `parsed` that list paths, when it runs nothing else but what passes on
+/// some of the lines they print: `find`, `ls` and a `grep -rl`; `head`, `tail`, `sort`, `uniq` and
+/// `grep` of what a pipe hands them. `None` for any other line.
+fn listers(parsed: &Parsed) -> Option<Vec<&SimpleCommand>> {
+    let mut found = Vec::new();
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let args = cmd.words.get(1..).unwrap_or_default();
+        let passes_on = || parsed.streams_of(at).is_some_and(|s| s.pipes_in);
+        match cmd.program().as_str() {
+            "find" | "gfind" | "ls" | "gls" => found.push(cmd),
+            "head" | "tail" | "sort" | "uniq" if passes_on() && args.iter().all(is_option) => {}
+            "grep" | "egrep" | "fgrep" if passes_on() && filters_lines(args) => {}
+            "grep" | "egrep" | "fgrep" if lists_files(args) => found.push(cmd),
+            _ => return None,
+        }
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// Whether `grep` with `args` prints lines of its input as they are: one pattern, no file, and none
+/// of the options that read files or cut a line.
+fn filters_lines(args: &[Word]) -> bool {
+    let options = args.iter().filter(|w| w.text.starts_with('-'));
+    let plain = |w: &Word| w.text.chars().skip(1).all(|c| "viEFGPwxe".contains(c));
+    let given = args.iter().filter(|w| !w.text.starts_with('-')).count();
+    options.clone().all(plain) && given == 1
+}
+
+/// Whether `grep` with `args` prints the files below its folders that match (`grep -rl foo src`),
+/// and no line of theirs.
+fn lists_files(args: &[Word]) -> bool {
+    let options = args.iter().filter(|w| w.text.starts_with('-'));
+    let plain = |w: &Word| match w.text.strip_prefix("--") {
+        Some(long) => long.starts_with("include=") || long.starts_with("exclude"),
+        None => w.text.chars().skip(1).all(|c| "rliEFGPwxsI".contains(c)),
+    };
+    let given = |letter: char| {
+        let short = |w: &Word| !w.text.starts_with("--") && w.text.contains(letter);
+        options.clone().any(short)
+    };
+    options.clone().all(plain) && given('r') && given('l')
+}
+
+/// Tests, actions and options of `find` that only choose which paths it prints, each as it is found.
+const FIND_WORDS: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-type",
+    "-xtype",
+    "-maxdepth",
+    "-mindepth",
+    "-depth",
+    "-prune",
+    "-print",
+    "-print0",
+    "-o",
+    "-or",
+    "-a",
+    "-and",
+    "-not",
+    "-mtime",
+    "-mmin",
+    "-atime",
+    "-amin",
+    "-ctime",
+    "-cmin",
+    "-newer",
+    "-size",
+    "-empty",
+    "-user",
+    "-group",
+    "-perm",
+    "-links",
+    "-inum",
+    "-samefile",
+    "-xdev",
+    "-mount",
+    "-H",
+    "-P",
+    "-E",
+    "-x",
+    "-X",
+    "-s",
+];
+
+/// Whether `cmd`, one of the [`listers`], lists only paths, from places the line spells out that hold
+/// and are nothing guarded for a command in `dir` ([`open_start`]).
+fn lists_from_the_open(cmd: &SimpleCommand, dir: Option<&Path>, homes: &[PathBuf]) -> bool {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let is_option = |w: &&Word| w.text.starts_with('-');
+    let starts: Vec<&Word> = match cmd.program().as_str() {
+        "find" | "gfind" => {
+            let mut options = args.iter().filter(is_option);
+            if !options.all(|w| FIND_WORDS.contains(&w.text.as_str())) {
+                return false;
+            }
+            find_starts(args)
+        }
+        "grep" | "egrep" | "fgrep" => {
+            // Its pattern first.
+            args.iter()
+                .filter(|w| !w.text.starts_with('-'))
+                .skip(1)
+                .collect()
+        }
+        _ => {
+            // Not the long form, which prints owners and dates too.
+            let plain = |w: &Word| {
+                w.text
+                    .chars()
+                    .skip(1)
+                    .all(|c| "1dtrASaFpUcuvhkqBX".contains(c))
+            };
+            if !args.iter().filter(is_option).all(plain) {
+                return false;
+            }
+            args.iter().filter(|w| !w.text.starts_with('-')).collect()
+        }
+    };
+    let here = Word::spelled(".");
+    let starts = match starts.is_empty() {
+        true => vec![&here],
+        false => starts,
+    };
+    starts
+        .iter()
+        .all(|w| !w.dynamic && open_start(&w.text, dir, homes))
+}
+
+/// The start points of a `find` with `args`: what stands before its expression.
+fn find_starts(args: &[Word]) -> Vec<&Word> {
+    let begins = |w: &&Word| {
+        let text = w.text.as_str();
+        (text.starts_with('-') && !matches!(text, "-H" | "-P" | "-E" | "-x" | "-X" | "-s"))
+            || matches!(text, "(" | "\\(" | "!" | "\\!")
+    };
+    let starts = args.iter().take_while(|w| !begins(w));
+    starts.filter(|w| !w.text.starts_with('-')).collect()
+}
+
+/// Whether what lies at or below `text`, a path or a pattern the line spells out, is nothing guarded
+/// for a command in `dir`: its folder is no home and above none, and in a home it is no folder of
+/// documents itself and in no store of keys or settings. A relative one passes where `dir` is not
+/// known: [`Scope::unknown_folder`] asks again with it.
+fn open_start(text: &str, dir: Option<&Path>, homes: &[PathBuf]) -> bool {
+    let text = match (text.strip_prefix('~'), homes.first()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{}{rest}", home.display())
+        }
+        (Some(_), _) => return false,
+        (None, _) => text.to_string(),
+    };
+    let folder = match is_pattern(&text) {
+        true => literal_part(&text),
+        false => text.as_str(),
+    };
+    let folder = if folder.is_empty() { "." } else { folder };
+    if dir.is_none() && !Path::new(folder).has_root() {
+        return true;
+    }
+    let guarded = |path: &Path| {
+        let above = homes.iter().any(|home| home.starts_with(path));
+        let stored = split_home(path, homes).is_some_and(|(_, rest)| {
+            let mut parts = rest.components();
+            let name = parts
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+            let name = name.unwrap_or_default();
+            let kept = crate::gates::wipe::holds_stores(&name);
+            kept && (name.starts_with('.') || parts.next().is_none())
+        });
+        above || is_home(path, homes) || stored
+    };
+    let paths = readings(folder, dir);
+    let real = paths
+        .iter()
+        .filter_map(|path| crate::localfs::canonicalize(path).ok());
+    !paths.is_empty()
+        && !paths.iter().any(|path| guarded(path))
+        && !real.into_iter().any(|p| guarded(&p))
+}
+
 /// Whether what `word` spells out names nothing guarded: beside its expansions it holds no `~`, no
 /// path from the root and no dot name other than `.` and `..`. The parser records the commands of
 /// a substitution in it on their own.
@@ -2306,9 +3734,10 @@ fn cuts_an_ending(args: &[Word]) -> bool {
     matches!(args, [path, _] if !path.text.starts_with('-') && names_nothing(path))
 }
 
-/// Whether `word` is an option or a number.
+/// Whether `word` is an option or a number (`tail -n +6`).
 fn is_option(word: &Word) -> bool {
-    word.text.starts_with('-') || word.text.chars().all(|c| c.is_ascii_digit())
+    let text = word.text.strip_prefix('+').unwrap_or(&word.text);
+    text.starts_with('-') || text.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Whether `word`, an operand or option of `date`, puts no letters of its own in what it prints: a
@@ -2363,6 +3792,18 @@ fn npm_folder(args: &[Word]) -> bool {
     let mut words = args.iter().filter(|w| !w.text.starts_with('-'));
     let sub = words.next().map(|w| w.text.as_str());
     matches!(sub, Some("root" | "bin" | "prefix")) && words.next().is_none()
+}
+
+/// The expansion `word` starts with, as the line spells it, and what follows it without its quotes:
+/// `$(cat d.txt)` and `/.ssh` of `"$(cat d.txt)"/.ssh`. `None` where it starts with none.
+fn leading_expansion(word: &Word) -> Option<(&str, String)> {
+    let quoted = |c: char| matches!(c, '"' | '\'');
+    let text = word.text.trim_start_matches(quoted);
+    if !text.starts_with(['$', '`']) {
+        return None;
+    }
+    let (spelled, after) = spelled_expansion(text)?;
+    Some((spelled, after.replace(quoted, "")))
 }
 
 /// The expansion that `text` starts with, as spelled (`$NAME`, `${…}`, `$(…)`, `` `…` ``, a lone
@@ -2446,12 +3887,16 @@ fn unqualified(text: &str) -> Vec<String> {
     if qualifiers.contains('D') {
         let (dir, name) = pattern.split_at(pattern.rfind('/').map_or(0, |i| i + 1));
         found.push(format!("{dir}.{name}"));
+        // A `?` first may be the dot itself.
+        if let Some(rest) = name.strip_prefix('?') {
+            found.push(format!("{dir}.{rest}"));
+        }
     }
     found
 }
 
 /// `text` with its brace groups expanded, as the shell does first (`a{b,c{d,e}}`).
-fn braces(text: &str) -> Vec<String> {
+pub(crate) fn braces(text: &str) -> Vec<String> {
     let mut from = 0;
     while let Some(open) = text[from..].find('{').map(|i| from + i) {
         let Some(close) = closing(&text[open..], '{', '}').map(|i| open + i) else {
@@ -2623,31 +4068,51 @@ pub(crate) fn matched(text: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
     matches_within(text, cwd, MAX_ENTRIES).0
 }
 
+/// [`matched`] on a line that lets a leading `*`, `?` or `[…]` match a dot name too, where `dots`
+/// (`shopt -s dotglob`, `setopt globdots`): `?claude` is `.claude` there.
+pub(crate) fn matched_dots(text: &str, cwd: Option<&Path>, dots: bool) -> Vec<PathBuf> {
+    matches_within_dots(text, cwd, MAX_ENTRIES, dots).0
+}
+
 /// [`matches`] listing at most `limit` directory entries, with whether it listed all there were:
 /// `false` when it stopped with entries left unseen. A listing gives names; only the paths that
 /// match are looked up.
 pub(crate) fn matches_within(text: &str, cwd: Option<&Path>, limit: usize) -> (Vec<PathBuf>, bool) {
+    matches_within_dots(text, cwd, limit, false)
+}
+
+/// [`matches_within`], with a leading wildcard matching a dot name too where `dots`
+/// ([`matched_dots`]).
+pub(crate) fn matches_within_dots(
+    text: &str,
+    cwd: Option<&Path>,
+    limit: usize,
+    dots: bool,
+) -> (Vec<PathBuf>, bool) {
     // Each pattern a form the `glob` crate reads otherwise stands for, the entries shared.
     let mut entries_left = limit;
     let mut found: Vec<PathBuf> = Vec::new();
     let mut complete = true;
     for form in crate::localfs::glob_forms(text) {
-        let (more, all) = form_matches_within(&form, cwd, &mut entries_left);
+        let (more, all) = form_matches_within(&form, cwd, &mut entries_left, dots);
         complete &= all;
-        for path in more {
-            if !found.contains(&path) {
-                found.push(path);
-            }
+        // One form lists no path twice; a later one may list those of an earlier one again.
+        if found.is_empty() {
+            found = more;
+            continue;
         }
+        let seen: std::collections::HashSet<PathBuf> = found.iter().cloned().collect();
+        found.extend(more.into_iter().filter(|path| !seen.contains(path)));
     }
     (found, complete)
 }
 
-/// [`matches_within`] of one pattern in the `glob` crate's own reading.
+/// [`matches_within_dots`] of one pattern in the `glob` crate's own reading.
 fn form_matches_within(
     text: &str,
     cwd: Option<&Path>,
     entries_left: &mut usize,
+    dots: bool,
 ) -> (Vec<PathBuf>, bool) {
     let text = native(text);
     let path = Path::new(text.as_ref());
@@ -2711,9 +4176,8 @@ fn form_matches_within(
                 };
                 *entries_left = left;
                 let entry_name = entry.to_string_lossy();
-                if name.starts_with('.') == entry_name.starts_with('.')
-                    && pattern.matches(&entry_name)
-                {
+                let dot = name.starts_with('.') == entry_name.starts_with('.');
+                if (dots || dot) && pattern.matches(&entry_name) {
                     next.push(dir.join(entry));
                 }
             }
@@ -2904,6 +4368,65 @@ mod tests {
         walk(&shell::parse(command), start, &mut |cmd, _, scope| {
             visit(cmd, scope)
         });
+    }
+
+    /// A relative `cd` also looks in each folder `CDPATH` lists: set as a prefix, a statement or in
+    /// the environment. One folder that holds the name is where it goes; two, or a value the hook
+    /// cannot read, is a folder it cannot place.
+    #[cfg(unix)]
+    #[test]
+    fn a_cd_looks_in_the_folders_cdpath_lists() {
+        let base = std::env::temp_dir().join(format!("sas-cdpath-{}", std::process::id()));
+        let (temp, proj, other) = (base.join("temp"), base.join("proj"), base.join("other"));
+        for dir in [temp.join("ddir"), proj.join("src"), other.join("src")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let (t, p, o) = (shown(&temp), shown(&proj), shown(&other));
+        let env = |_: &str| None;
+        let at = |line: &str| -> (Vec<String>, bool) {
+            let start = Scope::new(&env, Some(Path::new("/home/u")), None, &proj, false);
+            let mut seen = (Vec::new(), false);
+            targets_walk(line, start, &mut |cmd, scope| {
+                if cmd.program() == "show" {
+                    seen = (
+                        scope
+                            .texts(&cmd.words[1])
+                            .into_iter()
+                            .map(|t| t.text)
+                            .collect(),
+                        scope.unplaced_dir(),
+                    );
+                }
+            });
+            seen
+        };
+        let ddir = (vec![format!("{t}/ddir")], false);
+        for line in [
+            format!("CDPATH={t} cd ddir && show \"$PWD\""),
+            format!("export CDPATH={t}; cd ddir && show \"$PWD\""),
+            format!("CDPATH={t}; cd ddir; show \"$PWD\""),
+            format!("CDPATH={o}:{t} pushd ddir && show \"$PWD\""),
+        ] {
+            assert_eq!(at(&line), ddir, "{line}");
+        }
+        // In the folder it is in and in a listed one: either.
+        let line = format!("CDPATH={o} cd src && show \"$PWD\"");
+        assert!(at(&line).1, "{line}");
+        let line = "CDPATH=$(cat p.txt) cd src && show \"$PWD\"";
+        assert!(at(line).1, "{line}");
+        // Spelled from where it is, or listed nowhere.
+        for line in [
+            format!("CDPATH={t} cd ./src && show \"$PWD\""),
+            format!("CDPATH={o} cd ddir && show \"$PWD\""),
+            format!("cd src && CDPATH={t} show \"$PWD\""),
+        ] {
+            let (texts, unplaced) = at(&line);
+            assert!(
+                !unplaced && texts.iter().all(|t| t.starts_with(&p)),
+                "{line}: {texts:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[track_caller]
@@ -3616,12 +5139,19 @@ mod tests {
             let l = links(&line);
             assert!(l.made.contains(&temp.join("l")), "{line}: {l:?}");
         }
+        // A link for each path a finder finds, named after it, in a folder that is there: any
+        // name in it. Into one that is not there, none.
+        let a = temp.join("a");
         let l = links(&format!(
             "find src -name '*.rs' -exec ln -s {{}} {t}/a/ \\;"
         ));
-        let a = temp.join("a");
         assert!(
-            !l.anywhere && l.made.iter().all(|p| p.starts_with(&a) && *p != a),
+            !l.anywhere && l.made.is_empty() && l.within == [a.clone()],
+            "{l:?}"
+        );
+        let l = links(&format!("find src -exec ln -s {{}} {t}/b/ \\;"));
+        assert!(
+            !l.anywhere && l.made.is_empty() && l.within.is_empty(),
             "{l:?}"
         );
         assert!(links("cat pairs.txt | xargs ln -s").anywhere);
@@ -3661,12 +5191,19 @@ mod tests {
         ] {
             assert!(links(&line).anywhere, "{line}");
         }
-        let l = links(&format!("fd -e rs . src -x ln -s {{}} {t}/a/"));
-        let a = temp.join("a");
-        assert!(
-            !l.anywhere && l.made.iter().all(|p| p.starts_with(&a) && *p != a),
-            "{l:?}"
-        );
+        // fd's other placeholders in a destination: a link of any name in its folder.
+        for fill in ["{/}", "{/.}", "{//}", "{.}"] {
+            let line = format!("fd -t d -d 1 '^home$' ~/.. -x ln -s {{}} {t}/{fill}");
+            let l = links(&line);
+            assert!(l.anywhere || l.within.contains(&temp), "{line}: {l:?}");
+        }
+        for fill in ["{}", "{/}", "{.}"] {
+            let l = links(&format!("fd -e rs . src -x ln -s {fill} {t}/a/"));
+            assert!(
+                !l.anywhere && l.made.is_empty() && l.within == [a.clone()],
+                "{l:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3687,6 +5224,32 @@ mod tests {
         );
         let l = links(&format!("cp -P {t}/tl {t}/c"));
         assert!(l.makes && l.made.contains(&temp.join("c")), "{l:?}");
+        // A move of a link the line made, and a link typed code makes at a path it spells, past the
+        // brackets and commas of its first argument.
+        for line in [
+            format!("ln -s ~ {t}/x && mv -fT {t}/x {t}/tl"),
+            format!("ln -s ~ {t}/x && mv -fh {t}/x {t}/tl"),
+            format!("python3 -c 'import os; os.symlink(\"/h/sub\", \"{t}/tl\")'"),
+            format!(
+                "python3 -c 'import os; os.symlink(os.path.join(\"/h\", \"a,b\"), \"{t}/tl\")'"
+            ),
+            format!("node -e 'require(\"fs\").symlinkSync(\"/h/sub\", \"{t}/tl\")'"),
+        ] {
+            let l = links(&line);
+            assert!(
+                l.makes && l.made.contains(&temp.join("tl")),
+                "{line}: {l:?}"
+            );
+        }
+        // A move of a folder, and code that spells no place for its link, name none.
+        for line in [
+            format!("mv {t}/a {t}/tl"),
+            "python3 -c 'import os; os.symlink(src, dst)'".to_string(),
+            format!("python3 -c 'print(\"{t}/tl\")'"),
+        ] {
+            let l = links(&line);
+            assert!(!l.made.contains(&temp.join("tl")), "{line}: {l:?}");
+        }
         let l = links(&format!("git clone https://example.com/x.git {t}/r"));
         assert!(l.makes && l.within.contains(&temp.join("r")), "{l:?}");
         // A folder a clone makes, or a copy or link goes into, holds the links: it is none.
@@ -3771,7 +5334,7 @@ mod tests {
         let text = |text: String, pattern: bool| Text {
             text,
             pattern,
-            empty: Vec::new(),
+            ..Text::default()
         };
         // A link the line re-points, a `..` after it, and not the link itself.
         let l = links(&format!("ln -sfn ~ {t}/tl"));
@@ -3931,6 +5494,131 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// A loop over spelled-out words that a `cd` goes into is read word by word.
+    #[test]
+    fn a_loop_over_spelled_out_words_is_read_word_by_word() {
+        let env = |_: &str| None;
+        // The folder of each `show`, on each pass.
+        let dirs = |line: &str| {
+            let mut found: Vec<String> = Vec::new();
+            walk(
+                &shell::parse(line),
+                scope(&env, false),
+                &mut |cmd, _, scope| {
+                    if cmd.program() == "show" {
+                        found.push(match &scope.dir {
+                            Some(dir) => dir.to_string_lossy().into_owned(),
+                            None => "?".to_string(),
+                        });
+                    }
+                },
+            );
+            found
+        };
+        let at = |dir: &str| absolute(dir, Some(Path::new("/work/proj"))).unwrap();
+        let at = |dir: &str| at(dir).to_string_lossy().into_owned();
+        for (line, want) in [
+            (
+                "for d in a b; do (cd \"$d\" && show); done",
+                vec![at("a"), at("b")],
+            ),
+            (
+                "for d in a b; do cd $d; show; cd -; done",
+                vec![at("a"), at("b")],
+            ),
+            ("for d (a b) { (cd $d && show) }", vec![at("a"), at("b")]),
+            (
+                "for d in a b; do for s in x y; do (cd $d/$s && show); done; done",
+                vec![at("a/x"), at("b/x"), at("a/y"), at("b/y")],
+            ),
+            // One pass: a loop that leaves its folder, words that are not spelled out, no `cd` into
+            // one, too many, and a line that may not run as it is spelled.
+            ("for d in a b; do cd $d; show; done", vec!["?".to_string()]),
+            (
+                "for d in a $X; do (cd $d; show); done",
+                vec!["?".to_string()],
+            ),
+            ("for d in a b; do show $d; done", vec![at(".")]),
+            (
+                "for d in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do (cd $d; show); done",
+                vec!["?".to_string()],
+            ),
+            (
+                "f() { for d in a b; do (cd $d; show); done; }; f",
+                vec!["?".to_string()],
+            ),
+        ] {
+            assert_eq!(dirs(line), want, "{line}");
+        }
+    }
+
+    /// A link made after a delete counts against it on no pass [`walk`] makes over the line: each has a
+    /// number of its own ([`Scope::pass`]), by which a visitor starts what it has seen over. A line
+    /// that reads the temporary folder's variables, and one with a loop read word by word.
+    #[test]
+    fn a_link_made_after_a_delete_counts_on_no_pass_over_the_line() {
+        let env = |_: &str| None;
+        for (line, passes) in [
+            ("rm -rf \"$TMPDIR\"/new/*; ln -s ~ \"$TMPDIR\"/new", 1),
+            (
+                "for d in a b; do cd \"$TMPDIR/$d\" && rm -rf ./* && cd -; done; ln -s ~ \"$TMPDIR\"/b",
+                2,
+            ),
+        ] {
+            let parsed = shell::parse(line);
+            let mut links = LinksByThen::new(&parsed, &scope(&env, false), true);
+            let (mut pass, mut seen) = (0, Vec::new());
+            walk(&parsed, scope(&env, false), &mut |cmd, streams, scope| {
+                if scope.pass() != pass {
+                    pass = scope.pass();
+                    links.restart();
+                }
+                links.reach(streams);
+                if cmd.program() == "rm" {
+                    // As a guard reads them: a pass for another temporary folder follows.
+                    assert!(cmd.words.iter().all(|word| !scope.texts(word).is_empty()));
+                    seen.push(links.now().makes);
+                }
+            });
+            assert!(seen.len() >= passes, "{line}: {seen:?}");
+            assert!(!seen.contains(&true), "{line}: {seen:?}");
+        }
+    }
+
+    /// Where the links of an `ln` lead, as far as the line spells it.
+    #[test]
+    fn a_link_leads_where_the_line_says() {
+        let env = |_: &str| None;
+        let leads = |line: &str, link: &str| {
+            let links = line_links(&shell::parse(line), &scope(&env, false));
+            let link = absolute(link, Some(Path::new("/work/proj"))).unwrap();
+            links.leads_of(&link)
+        };
+        let at = |paths: &[&str]| {
+            let paths = paths
+                .iter()
+                .map(|p| rooted(p, Some(Path::new("/work/proj"))).unwrap());
+            Some(paths.collect::<Vec<PathBuf>>())
+        };
+        assert_eq!(leads("ln -sfn app current", "current"), at(&["app"]));
+        assert_eq!(leads("ln -s /x/y l", "l"), at(&["/x/y"]));
+        assert_eq!(
+            leads("ln -s ../a out/l", "out/l"),
+            at(&["out/../a", "../a"])
+        );
+        assert_eq!(leads("ln -s a b links/", "links/b"), at(&["b"]));
+        assert_eq!(leads("D=app; ln -s $D l", "l"), at(&["app"]));
+        for line in [
+            "ln -s $X l",
+            "ln -s \"$(cat d.txt)\" l",
+            "ln -s app l; ln -s $X l",
+            "ln -s app l; tar -xf x.tar",
+            "ln -s * l",
+        ] {
+            assert_eq!(leads(line, "l"), None, "{line}");
+        }
+    }
+
     /// Rule 4.
     #[test]
     fn a_source_that_prints_a_known_kind_of_thing_is_told_from_any_other() {
@@ -3958,13 +5646,40 @@ mod tests {
             "git -C ~/code/app rev-parse --git-dir",
             "git rev-parse HEAD | cut -c1-8",
             "git ls-files '*.ts' | head -1",
-            "which node",
             "command -v gsed || command -v sed",
             "npm root -g",
             "npm prefix",
             "mktemp -d; pwd",
         ] {
             assert_eq!(known_source(code), Some(KnownSource::Names), "{code}");
+        }
+        for code in [
+            "find . -name node_modules -prune",
+            "find . -name '__pycache__' -type d",
+            "find app site -type d \\( -name dist -o -name out \\)",
+            "find . -name '*.log' -mtime +7 2>/dev/null | sort | head -20",
+            "find . -name .git -prune -o -name '*.bak' -print",
+            "ls -dt releases/* | tail -n +6",
+            "ls -1t | grep -v keep | tail -n +3",
+            "ls -d build-*",
+            "grep -rl foo src",
+            "grep -rl --include=*.ts foo app site | sort",
+        ] {
+            assert_eq!(known_source(code), Some(KnownSource::Listed), "{code}");
+        }
+        for code in [
+            "npm config get cache",
+            "which node",
+            "yarn cache dir",
+            "pnpm store path",
+            "pip cache dir",
+            "go env GOCACHE",
+            "go env GOMODCACHE",
+            "poetry env info -p",
+            "brew --cache",
+            "cargo metadata --format-version 1 --no-deps | jq -r .target_directory",
+        ] {
+            assert_eq!(known_source(code), Some(KnownSource::Own), "{code}");
         }
         for code in [
             "",
@@ -3991,6 +5706,36 @@ mod tests {
             "(cat d.txt); pwd",
             "pwd; eval \"cat d.txt\"",
             "sh -c 'cat d.txt'",
+            "find ~ -maxdepth 1",
+            "find / -name x",
+            "find ~/.ssh -name 'id_*'",
+            "find ~/Documents",
+            "find . -name '*.txt' -exec cat {} +",
+            "find . -printf .ssh",
+            "find -L . -name x",
+            "find \"$X\" -name x",
+            "find \"$(cat d.txt)\" -name x",
+            "find . -name x | cut -d/ -f1",
+            "find . -name x | xargs cat",
+            "find . -name x; cat d.txt",
+            "ls -d ~/*",
+            "ls ~",
+            "ls -l",
+            "ls | grep x d.txt",
+            "ls | grep -o x",
+            "grep -l x *",
+            "grep -r x src",
+            "grep -rl x ~",
+            "grep -rlf d.txt src",
+            "ls; head -1 < d.txt",
+            "GOCACHE=~/Documents go env GOCACHE",
+            "npm config get userconfig",
+            "go env GOROOT",
+            "cargo metadata | jq -r '.packages[0].name'",
+            "jq -r .target_directory f.json",
+            "./find . -name x",
+            "~/bin/ls",
+            "/tmp/mktemp -d",
             "command -v node; cat d.txt",
         ] {
             assert_eq!(known_source(code), None, "{code}");
@@ -4062,7 +5807,7 @@ mod tests {
             let text = Text {
                 text: text.to_string(),
                 pattern,
-                empty: Vec::new(),
+                ..Text::default()
             };
             text.unplaced_of(Some(&temp)).map(|(p, _)| shown(&p))
         };

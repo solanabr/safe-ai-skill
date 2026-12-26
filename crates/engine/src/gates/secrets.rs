@@ -473,7 +473,15 @@ fn scan_parsed(
         if !cmd.indirect {
             continue;
         }
-        let words: Vec<String> = cmd.words.into_iter().map(|w| w.text).collect();
+        let handed = from_xargs(&cmd);
+        let words: Vec<String> = cmd
+            .words
+            .into_iter()
+            .map(|w| match handed && w.dynamic {
+                true => without_source(&w.text),
+                false => w.text,
+            })
+            .collect();
         if budget.spend(words.len()).is_err() {
             return tamper::too_complex();
         }
@@ -6032,12 +6040,15 @@ impl Line {
         // A request the parser lists and this did not place (a launcher's command line, code this
         // reads otherwise than the parser) is not taken for one that carries nothing.
         let signature = |cmd: &SimpleCommand| -> Vec<String> {
-            let words = cmd.words.iter().filter(|w| !w.dynamic);
-            // The parser cuts `@<(…)` into `@` and the substitution.
+            // A word with a process substitution in it names a file this cannot know: the parser
+            // keeps it whole (`@<(…)`), and this spells it `@/dev/fd/…`.
             let process = format!("/dev/fd/{SUBSTITUTION}");
-            let words = words.map(|w| w.text.split(&process).next().unwrap_or_default());
-            let words = words.filter(|text| !text.is_empty());
-            words.map(dollars).collect()
+            let words = cmd
+                .words
+                .iter()
+                .filter(|w| !w.dynamic && !w.text.contains(&process));
+            let words = words.filter(|w| !w.text.is_empty());
+            words.map(|w| dollars(&w.text)).collect()
         };
         // A function that nothing calls can still run (`trap f EXIT`).
         loop {
@@ -6684,6 +6695,32 @@ impl Line {
 
 /// The word the parser gives a command `xargs` runs, for the arguments it cannot show.
 const XARGS: &str = "$XARGS";
+
+/// `text`, a word of a command `xargs` runs, with [`XARGS`] for each command substitution in it: that
+/// stands for what a program on the line prints (`ls -t *.md | xargs tail` is `tail $(ls -t *.md)`),
+/// whose own words are judged where it runs and are no path of this command.
+fn without_source(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        let end = match (c, chars.get(at + 1)) {
+            ('$', Some('(')) => crate::context::shell::code_end(&chars, at + 2),
+            _ => None,
+        };
+        match end {
+            Some(end) => {
+                out.push_str(XARGS);
+                at = end + 1;
+            }
+            None => {
+                out.push(c);
+                at += 1;
+            }
+        }
+    }
+    out
+}
 
 /// Whether `xargs` runs `cmd`.
 pub(crate) fn from_xargs(cmd: &SimpleCommand) -> bool {

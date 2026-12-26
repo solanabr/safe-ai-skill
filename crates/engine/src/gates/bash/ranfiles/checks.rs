@@ -3,7 +3,7 @@ use std::ops::Range;
 use super::discovery::Kind;
 #[cfg(doc)]
 use super::key_use::check_at;
-use super::source::{code_words, statement_at, string_literals, text_spans};
+use super::source::{code_words, is_literal, is_name, statement_at, string_literals, text_spans};
 use crate::gates::envread::calls;
 use crate::gates::{creddump, secrets};
 
@@ -22,7 +22,12 @@ pub(super) const CHECKS: &[&str] = &[
 ];
 
 /// The same asked of a path object: `Path(p).exists()`.
-pub(super) const PATH_CHECKS: &[&str] = &[".exists()"];
+pub(super) const PATH_CHECKS: &[&str] = &[".exists()", ".is_file()"];
+
+/// The checks that answer only whether a file is there, a yes or a no that shows none of it, by the
+/// names [`check_at`] gives them; not `stat`, whose answer shows its metadata.
+pub(super) const ANSWERS_ONLY: &[&str] =
+    &["existsSync", "accessSync", "access", "exists", "isfile"];
 
 /// Calls that make a path of the one they are given and read nothing: `os.path.expanduser(p)`,
 /// `Path(p)`.
@@ -41,6 +46,7 @@ const CHECK_NAMES: &[&str] = &[
     "stat",
     "exists",
     "isfile",
+    "is_file",
     "expanduser",
 ];
 
@@ -170,9 +176,24 @@ pub(super) fn made_path(code: &str, mut start: usize, mut end: usize) -> (usize,
                 start = before.len() - maker.len();
                 end = code.len() - after.len() + 1;
             }
+            // A path in brackets of its own: `(Path.home() / 'x').is_file()`.
+            None if after.starts_with(')') && is_group(before) => {
+                start = before.len() - 1;
+                end = code.len() - after.len() + 1;
+            }
             _ => return (start, end),
         }
     }
+}
+
+/// Whether `before` ends in a `(` that calls nothing.
+fn is_group(before: &str) -> bool {
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ')' | ']');
+    let callee = before.strip_suffix('(').map(str::trim_end);
+    callee.is_some_and(|callee| {
+        let word = callee.rsplit(|c: char| !c.is_alphanumeric()).next();
+        !callee.ends_with(name) || matches!(word, Some("not" | "and" | "or" | "if" | "return"))
+    })
 }
 
 /// Whether the value between `before` and `after` is what a check is asked of: the first argument
@@ -287,15 +308,28 @@ const FS_MODULES: &[&str] = &["fs", "node:fs", "fs/promises", "node:fs/promises"
 /// Whether a statement of Node code is all a binding of `fs` to its module:
 /// `const fs = require('fs')`, `import fs from "node:fs"`, `import * as fs from 'fs'`.
 fn binds_fs(statement: &str) -> bool {
-    let text = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    // As it stands but for its blanks, alone or in a list of plain ones (`const fs = require('fs'),
+    // os = require('os')`).
+    let text: String = statement.chars().filter(|c| !c.is_whitespace()).collect();
+    let required = |item: &str| {
+        let module = item
+            .split_once("=require(")
+            .filter(|(name, _)| is_name(name));
+        let module = module.and_then(|(_, module)| module.strip_suffix(')'));
+        module.is_some_and(is_literal)
+    };
     FS_MODULES.iter().any(|module| {
         ['\'', '"'].iter().any(|quote| {
             let module = format!("{quote}{module}{quote}");
-            ["const", "let", "var"]
-                .iter()
-                .any(|word| text == format!("{word} fs = require({module})"))
-                || text == format!("import fs from {module}")
-                || text == format!("import * as fs from {module}")
+            let list = ["const", "let", "var"].iter().find_map(|word| {
+                let rest = text.strip_prefix(&format!("{word}fs=require({module})"))?;
+                rest.is_empty()
+                    .then_some("")
+                    .or_else(|| rest.strip_prefix(','))
+            });
+            list.is_some_and(|rest| rest.is_empty() || rest.split(',').all(required))
+                || text == format!("importfsfrom{module}")
+                || text == format!("import*asfsfrom{module}")
         })
     })
 }

@@ -27,19 +27,19 @@ const MAX_FOLLOWED: usize = 64;
 /// `files` that the code writes. The code is a word of its command, or with `document` comes from the
 /// standard input.
 pub(super) fn is_used(command: &str, text: &str, document: bool, files: &[String]) -> bool {
-    let files = files
-        .iter()
-        .take(MAX_FOLLOWED)
-        .map(|file| last(file))
-        .collect();
-    let check = Output {
-        text,
-        document,
-        files,
-        variables: vec![HELD.to_string()],
-        seen: false,
-    };
+    let check = Output::of(text, document, false, files);
     !matches!(Walk::new(check).find(command), Ok(None))
+}
+
+/// [`is_used`] for the script file that the line runs as the word `script`; `None` when no command of the
+/// line is seen to run it. A stage may spell the word with a variable the line sets (`$D/x.py`): it is
+/// told by the file's name.
+pub(super) fn script_is_used(command: &str, script: &str, files: &[String]) -> Option<bool> {
+    let mut walk = Walk::new(Output::of(script, false, true, files));
+    match walk.find(command) {
+        Ok(None) => walk.check.seen.then_some(false),
+        _ => Some(true),
+    }
 }
 
 /// The last part of a path.
@@ -51,6 +51,8 @@ fn last(path: &str) -> String {
 struct Output<'a> {
     text: &'a str,
     document: bool,
+    /// The code is a script file, and `text` the word that names it.
+    script: bool,
     /// The names of the files that have the output.
     files: Vec<String>,
     /// The variables that have it.
@@ -126,7 +128,24 @@ impl Check for Output<'_> {
     }
 }
 
-impl Output<'_> {
+impl<'a> Output<'a> {
+    fn of(text: &'a str, document: bool, script: bool, files: &[String]) -> Output<'a> {
+        let files = files.iter().take(MAX_FOLLOWED);
+        Output {
+            text,
+            document,
+            script,
+            files: files.map(|file| last(file)).collect(),
+            variables: vec![HELD.to_string()],
+            seen: false,
+        }
+    }
+
+    /// Whether `word` is the code, or names the script.
+    fn is_code(&self, word: &str) -> bool {
+        word == self.text || (self.script && word.contains('/') && last(word) == last(self.text))
+    }
+
     /// `stage` with the variable [`HELD`] for each substitution that prints the output or one of the files.
     fn with_variable(&self, stage: &str) -> String {
         let mut text = stage.to_string();
@@ -150,7 +169,7 @@ impl Output<'_> {
             return own
                 .commands
                 .iter()
-                .any(|cmd| cmd.words.iter().any(|word| word.text == self.text));
+                .any(|cmd| cmd.words.iter().any(|word| self.is_code(&word.text)));
         }
         let interpreter = own
             .commands
@@ -169,7 +188,7 @@ impl Output<'_> {
     fn carries(&self, script: &str) -> bool {
         let parsed = shell::parse(script);
         let mut words = parsed.commands.iter().flat_map(|cmd| &cmd.words);
-        words.any(|word| word.text == self.text)
+        words.any(|word| self.is_code(&word.text))
             || parsed.stdin_code.iter().any(|code| code == self.text)
     }
 

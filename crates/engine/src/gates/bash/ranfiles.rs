@@ -10,11 +10,16 @@
 //!   wallet keys sent to a service) and the key files it names and can send ([`keys_sent`]), and
 //!   the mainnet rule below.
 //! - **Shell scripts.** One a shell runs (`bash x.sh`, `sh -e x.sh`) or reads (`source x.sh`,
-//!   `. x.sh`), run as a program (`./x.sh`, a `#!` shell file), or run by another one, is read from
-//!   Medium, headless or not ([`reads`]), for findings only ([`shell_finding`]): a send of a key
-//!   file or secret, and a mainnet on-chain action. A finding asks at Medium and is denied at High
-//!   and in a headless run; nothing else in the script has an opinion (#94). The scripts and
-//!   `Anchor.toml` commands it runs are read too.
+//!   `. x.sh`), run as a program (`./x.sh`, a `#!` shell file), or run by another one, is read for
+//!   findings only ([`shell_finding`]): from Medium, headless or not ([`reads_in_full`]), a send of a
+//!   key file or secret and a mainnet on-chain action; at every tier a line that would be refused
+//!   typed for what cannot be had back (below). A finding asks at Relaxed and Medium and is denied
+//!   at High and in a headless run; nothing else in the script has an opinion (#94). From Medium
+//!   the scripts and `Anchor.toml` commands it runs are read too.
+//! - **Perl and Ruby scripts.** The file `perl` or `ruby` runs (`perl -w x.pl`, `ruby x.rb`), or
+//!   one run as a program whose `#!` line or extension says so ([`tongue_script`],
+//!   [`tongue_of`]), is read for the same findings, judged on the lines it starts that are known
+//!   ([`tongue_verdict`]).
 //! - **Tests.** The files a test runner in an `Anchor.toml` command runs (`scripts.test` for
 //!   `anchor test`, the entry `anchor run <name>` names, the hooks): the files and folders its
 //!   arguments name, or, given none, the code files under the folder's `tests/` and `test/` (and
@@ -25,6 +30,16 @@
 //! reader takes for mainnet, or the cluster's name in quotes) and signs, sends or loads a keypair
 //! gets the verdict of a script run against mainnet ([`fetchexec::mainnet_verdict`]), with the
 //! Solana rules on.
+//!
+//! What cannot be had back ([`SCRIPT_FINDINGS`]): each line a script or a module of its own starts,
+//! and each file call it makes, whose every part the code spells out (its constants and the home
+//! folder count; a part it makes at run time leaves the line out), is judged as typed in Bash at
+//! Relaxed in the folder it runs in ([`ruinous`]). Refused there by the delete guard for the home
+//! folder, a folder of it or a Solana keypair, by safe-ai-skill's guard of its own files or the
+//! lock check for its folders, for Claude Code's transcripts, the state key or a keypair by the
+//! secrets gate or the credential-path rule, or by the default wallet's guard, it is a finding
+//! named by the file and its line; an ask typed is none. At most [`MOST_LINES_JUDGED`] lines are
+//! judged for one call.
 //!
 //! Only a file that may be new work is read: inside the session's project or a temporary folder,
 //! not under `node_modules`, a regular UTF-8 file of at most [`MAX_FILE_BYTES`] whose content is not
@@ -37,15 +52,19 @@ mod checks;
 mod discovery;
 mod key_use;
 mod modules;
+mod perl_ruby;
 mod program_imports;
 mod programs;
+mod prose;
 mod reader;
 mod signers;
 mod source;
 mod wallet;
+mod wrappers;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -55,8 +74,9 @@ use crate::context;
 use crate::context::shell::{base_name, SimpleCommand, Word};
 use crate::context::{shell, Network};
 use crate::gate::{Scope, Verdict};
+use crate::gates::codeuse::CODE_PART;
 use crate::gates::envread::calls;
-use crate::gates::{creddump, envread, exfil, fetchexec, secrets};
+use crate::gates::{creddump, envread, exfil, fetchexec, secrets, targets};
 use crate::io::Decision;
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -64,24 +84,25 @@ use crate::policy::Policy;
 use crate::verify::gitobj;
 use checks::only_checked;
 use discovery::{
-    kind_of, language_of, may_run_a_script, named, ran_script, test_targets, zx_script, Kind,
-    Language, STARTERS,
+    kind_of, language_of, may_run_a_script, named, quoted, ran_script, reads_script_on_input,
+    test_targets, tongue_of, tongue_script, zx_script, Kind, Language, STARTERS,
 };
 #[cfg(doc)]
 use key_use::held_keypair;
 use modules::{local_modules, module_calls, Module};
 use program_imports::{imports, statements, zx_shebang};
+pub(crate) use programs::Tongue;
 #[cfg(doc)]
 use programs::SCRIPT;
 use programs::{
-    changes_files, may_send, placed_in, program_starts, started_lines, starts_elsewhere,
-    typed_file, Rebuilt,
+    changes_files, may_send, placed_in, started, starts_elsewhere, typed_file, Rebuilt, Started,
 };
+pub(crate) use prose::without_prose;
 use reader::{File, Reader};
 #[cfg(doc)]
 use reader::{Heads, MAX_FILE_BYTES};
 use signers::{names_made_at_run_time, Signers};
-use source::{has_word, is_name, read_code, read_starts, text_spans};
+use source::{has_word, is_name, read_code, text_spans};
 #[cfg(doc)]
 use wallet::key_sent;
 use wallet::{
@@ -96,10 +117,24 @@ const MAX_NESTED: usize = 8;
 /// not run. Shell scripts are read for findings instead ([`shell_finding`]).
 const FULL_SHELL_PARITY: bool = false;
 
+/// Whether the scripts a line runs are read for the lines of theirs that would be refused typed for
+/// what cannot be had back ([`code_findings`], [`shell_ruinous`]): Python's and Node's, shell
+/// scripts at every tier, Perl's and Ruby's ([`tongue_verdict`]). Off, the files read and their
+/// verdicts are those of 1.3.12.
+const SCRIPT_FINDINGS: bool = true;
+
 /// Whether a script of `kind` is read under `policy`: Python and Node ones always; shell scripts
-/// from Medium, headless or not ([`FULL_SHELL_PARITY`] reads them at every tier).
+/// from Medium, headless or not ([`reads_in_full`]), and at every tier for their findings
+/// ([`SCRIPT_FINDINGS`]).
 fn reads(kind: Kind, policy: &Policy) -> bool {
-    kind != Kind::Shell || FULL_SHELL_PARITY || policy.tier() >= Tier::Medium
+    kind != Kind::Shell || SCRIPT_FINDINGS || reads_in_full(policy)
+}
+
+/// Whether a shell script is read in full under `policy`: for both findings of 1.3.11
+/// ([`older_findings`]), and for the scripts and `Anchor.toml` commands it runs. From Medium
+/// ([`FULL_SHELL_PARITY`]: at every tier).
+fn reads_in_full(policy: &Policy) -> bool {
+    FULL_SHELL_PARITY || policy.tier() >= Tier::Medium
 }
 
 /// Most shell scripts whose text the Bash gates judge for one call; past it the rest are not judged.
@@ -130,50 +165,107 @@ pub(crate) fn verdict(
     // shell scripts read before lead to it.
     let mut texts: Vec<(String, PathBuf, Option<Rc<AnchorCommand>>, usize)> =
         typed.chain(anchored).collect();
-    if texts.is_empty() {
+    // The code typed on the line, or in shell code it hands a shell, in its language: Python, Node,
+    // Perl and Ruby alike, where a word may name an interpreter.
+    let parsed: Vec<shell::Parsed> = std::iter::once(line)
+        .chain(scripts.iter().map(String::as_str))
+        .filter(|text| may_hold_code(text))
+        .map(shell::parse)
+        .collect();
+    let pieces: Vec<TypedCode> = parsed.iter().flat_map(typed_code_pieces).collect();
+    if texts.is_empty() && pieces.is_empty() {
         return (None, Vec::new());
     }
     // Values of variables are read from the project's env files, as for a line.
     let _project = crate::gates::envread::Project::enter(cwd);
-    let mut reader = Reader::new(cwd);
-    // The programs that Python or Node code typed on the line, or in shell code it hands a shell,
-    // starts: each that runs a Solana-family program or a script file, by its line typed.
-    let mut found: Vec<Option<Verdict>> = std::iter::once(line)
-        .chain(scripts.iter().map(String::as_str))
-        .flat_map(|text| {
-            let parsed = shell::parse(text);
-            creddump::typed_pieces(&parsed)
-                .into_iter()
-                .map(|(python, code)| typed_starts_judged(code, python, cwd, policy))
-                .collect::<Vec<_>>()
-        })
+    // The programs that code starts: each that runs a Solana-family program or a script file, by
+    // its line typed.
+    let mut found: Vec<Option<Verdict>> = pieces
+        .iter()
+        .map(|piece| typed_starts_judged(&piece.read, piece.tongue, cwd, policy))
         .collect();
+    if texts.is_empty() {
+        return (crate::gates::shellcmd::strictest(found), Vec::new());
+    }
+    let mut reader = Reader::new(cwd);
+    if JUDGING_DEPTH.get() == 0 {
+        RUINOUS_JUDGED.set(0);
+    }
     let mut shells = Vec::new();
     // A file is judged once for each way it runs, whatever line runs it first.
     let mut judged: HashSet<(PathBuf, Option<Kind>)> = HashSet::new();
+    // A Perl or Ruby file is judged once ([`tongue_verdict`]).
+    let mut tongues: HashSet<PathBuf> = HashSet::new();
     while let Some((text, dir, held, depth)) = texts.pop() {
         let dir = dir.as_path();
         let run = held.as_deref();
         let parsed = shell::parse(&text);
-        for cmd in &parsed.commands {
-            let script = ran_script(cmd);
+        // The files the line feeds a shell that reads its script on its input.
+        let fed = match parsed.commands.iter().any(reads_script_on_input) {
+            true => fed_files(&parsed),
+            false => Vec::new(),
+        };
+        // The scripts only the line names, by a loop's variable.
+        let looped = named_by_line(&parsed, dir);
+        for (at, cmd) in parsed.commands.iter().enumerate() {
+            // The input given as the script is read as what feeds it.
+            let script =
+                ran_script(cmd).filter(|(_, word, _)| !fetchexec::is_stdin_path(&word.text));
+            // A Perl or Ruby script, for its findings.
+            let tongued = match script {
+                None if SCRIPT_FINDINGS => tongue_script(cmd),
+                _ => None,
+            };
             let given = run.and(test_targets(cmd));
-            if script.is_none() && given.is_none() {
+            let fed = match script.is_none() && reads_script_on_input(cmd) {
+                true => fed.as_slice(),
+                false => &[],
+            };
+            if script.is_none() && tongued.is_none() && given.is_none() && fed.is_empty() {
                 continue;
             }
             let Some(dirs) = super::directories(cmd, &parsed, dir) else {
                 continue;
             };
+            // Each file fed to it is read as `sh <file>` would be, in each folder it runs in.
             for dir in &dirs.current {
+                for file in fed {
+                    let line = format!("sh {}", quoted(file));
+                    texts.push((line, dir.to_path_buf(), held.clone(), depth));
+                }
+            }
+            let looped = looped.get(&at).map_or(&[][..], Vec::as_slice);
+            for (dir, path) in places(script_word(cmd), &dirs.current, looped) {
+                if let Some((what, _, tongue)) = &tongued {
+                    let file = path.as_ref().and_then(|path| reader.read(path));
+                    if let Some(file) = file.filter(|f| tongues.insert(f.real.clone())) {
+                        found.push(tongue_verdict(&file, what, *tongue, run, dir, policy));
+                    }
+                }
                 if let Some((what, word, kind)) = &script {
                     if kind.is_some_and(|kind| !reads(kind, policy)) {
                         continue;
                     }
-                    let file = named(word, dir).and_then(|path| reader.read(&path));
+                    let file = path.as_ref().and_then(|path| reader.read(path));
+                    // A loop's variable says nothing of the file's language: its path does.
+                    let spelled = path.as_ref().filter(|_| word.dynamic);
+                    let spelled = spelled.map(|path| path.to_string_lossy().into_owned());
+                    let spelled = spelled.unwrap_or_else(|| word.text.clone());
                     let kind = file
                         .as_ref()
-                        .and_then(|f| kind.or_else(|| kind_of(&word.text, f)))
-                        .filter(|kind| reads(*kind, policy));
+                        .and_then(|f| kind.or_else(|| kind_of(&spelled, f)));
+                    // A Perl or Ruby file run as a program ([`tongue_of`]), for its findings.
+                    let tongue = match (&file, kind) {
+                        (Some(f), None) if SCRIPT_FINDINGS => tongue_of(&spelled, f),
+                        _ => None,
+                    };
+                    if let (Some(file), Some(tongue)) = (&file, tongue) {
+                        if tongues.insert(file.real.clone()) {
+                            found.push(tongue_verdict(file, what, tongue, run, dir, policy));
+                        }
+                        continue;
+                    }
+                    let kind = kind.filter(|kind| reads(*kind, policy));
                     let file = file
                         .zip(kind)
                         .filter(|(f, k)| judged.insert((f.real.clone(), Some(*k))));
@@ -182,7 +274,18 @@ pub(crate) fn verdict(
                     };
                     if kind != Kind::Shell {
                         let modules = local_modules(&file, kind, &mut reader);
-                        found.push(judge_script(&file, &modules, what, kind, run, dir, policy));
+                        // What the line does with what the script writes is known where the line
+                        // itself runs it.
+                        let ran = Ran {
+                            what,
+                            lines: match depth == 0 && run.is_none() {
+                                true if text == line => vec![line],
+                                true => vec![line, &text],
+                                false => Vec::new(),
+                            },
+                            script: &word.text,
+                        };
+                        found.push(judge_script(&file, &modules, &ran, kind, run, dir, policy));
                         continue;
                     }
                     // A shell script is judged for findings ([`shell_verdict`]), or with full
@@ -202,7 +305,9 @@ pub(crate) fn verdict(
                             source: source.clone(),
                         });
                     }
-                    if depth >= MAX_NESTED {
+                    // Read below Medium for its findings alone ([`SCRIPT_FINDINGS`]): the scripts
+                    // and `Anchor.toml` commands it runs are read from Medium, as before.
+                    if depth >= MAX_NESTED || !reads_in_full(policy) {
                         continue;
                     }
                     // Line by line: the parser is not given a whole script, which can hold more
@@ -260,6 +365,287 @@ pub(crate) fn verdict(
     (crate::gates::shellcmd::strictest(found), shells)
 }
 
+/// The word that names the script file `cmd` runs ([`ran_script`], [`tongue_script`]).
+fn script_word(cmd: &SimpleCommand) -> Option<&Word> {
+    let perl_or_ruby = || tongue_script(cmd).map(|(_, word, _)| word);
+    ran_script(cmd)
+        .map(|(_, word, _)| word)
+        .or_else(perl_or_ruby)
+}
+
+/// The files that the script words of the line `parsed`, run in `dir`, stand for where the parser
+/// leaves a variable in them, by the place of their command: each value of a loop's
+/// (`for f in a.py b.py; do python3 $f; done`), a pattern's files (`for f in *.py`)
+/// ([`targets::Scope::paths`]). Past the reader's bounds ([`Reader`]) the rest are not read.
+fn named_by_line(parsed: &shell::Parsed, dir: &Path) -> HashMap<usize, Vec<PathBuf>> {
+    let mut found: HashMap<usize, Vec<PathBuf>> = HashMap::new();
+    let left = |cmd: &SimpleCommand| script_word(cmd).is_some_and(|word| word.dynamic);
+    if !parsed.commands.iter().any(left) {
+        return found;
+    }
+    let homes = targets::session_homes();
+    let env = |name: &str| std::env::var(name).ok();
+    let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, dir, false);
+    targets::walk(parsed, start, &mut |cmd, _, scope| {
+        let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
+        let Some((at, word)) = at.zip(script_word(cmd).filter(|word| word.dynamic)) else {
+            return;
+        };
+        let files = found.entry(at).or_default();
+        for path in scope.paths(word) {
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    });
+    found
+}
+
+/// Where a command runs with the script file it runs there, if any: in each folder of `dirs` the
+/// file its `word` names, or each of `looped` ([`named_by_line`]), the same from all of them.
+fn places<'d>(
+    word: Option<&Word>,
+    dirs: &'d [PathBuf],
+    looped: &[PathBuf],
+) -> Vec<(&'d PathBuf, Option<PathBuf>)> {
+    if let ([first, ..], false) = (dirs, looped.is_empty()) {
+        return looped
+            .iter()
+            .map(|path| (first, Some(path.clone())))
+            .collect();
+    }
+    dirs.iter()
+        .map(|dir| (dir, word.and_then(|word| named(word, dir))))
+        .collect()
+}
+
+/// The files a shell on `parsed`'s line reads its script from on its standard input, as the parser
+/// records what each shell runs ([`shell::Parsed::shell_runs`]): one a redirect gives it
+/// (`bash < p.sh`, `< p.sh bash`: one of the line's input files), and the line's input files for a
+/// pipe that only a redirect writes (`<p.sh | sh`, which zsh runs) or where a bare `exec` gives the
+/// shell its input (`exec <p.sh; sh`). Then, for each shell that reads its input, the files its own
+/// redirects give it (`sh /dev/stdin < p.sh`) and those the stage that writes its pipe prints
+/// ([`piped_files`]: `cat p.sh | sh`). What another command writes into the pipe is not known.
+fn fed_files(parsed: &shell::Parsed) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    let mut from_redirects = false;
+    let mut runs = 0;
+    for what in parsed.shell_runs() {
+        runs += 1;
+        let what = what.trim();
+        if what.is_empty() {
+            from_redirects = true;
+        } else if parsed.input_files.iter().any(|file| file == what) {
+            files.push(what.to_string());
+        }
+    }
+    let exec = runs == 0
+        && parsed
+            .source
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+            .any(|word| word == "exec");
+    if from_redirects || exec {
+        files.extend(parsed.input_files.iter().cloned());
+    }
+    let braced = parsed.shell_runs().any(|what| what.trim() == "}");
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let streams = parsed.streams_of(at);
+        let Some(streams) = streams.filter(|_| reads_script_on_input(cmd)) else {
+            continue;
+        };
+        files.extend(streams.read().map(|word| word.text.clone()));
+        if streams.pipes_in {
+            files.extend(piped_files(parsed, at, braced));
+        } else if streams.read().next().is_none() {
+            files.extend(piped_into_subshell(parsed, at, braced));
+        }
+    }
+    let mut seen = HashSet::new();
+    files.retain(|file| seen.insert(file.clone()));
+    files
+}
+
+/// The files a pipe gives the command at `at` of `parsed` as the first of a subshell that reads it
+/// (`cat p.sh | (sh)`): what the command just before the subshell prints into the pipe.
+fn piped_into_subshell(parsed: &shell::Parsed, at: usize, braced: bool) -> Vec<String> {
+    use shell::Step;
+    let own = parsed.steps.iter().position(|step| *step == Step::Run(at));
+    let before = parsed.steps[..own.unwrap_or_default()].iter().rev();
+    let mut outside = before.skip_while(|step| matches!(step, Step::Prefix(_)));
+    if !matches!(outside.next(), Some(Step::Enter { .. })) {
+        return Vec::new();
+    }
+    let writer = outside.find(|step| !matches!(step, Step::Enter { .. }));
+    let Some(Step::Run(writer)) = writer else {
+        return Vec::new();
+    };
+    match parsed.streams_of(*writer).is_some_and(|s| s.pipes_out) {
+        true => printed_files(parsed, *writer, braced).unwrap_or_default(),
+        false => Vec::new(),
+    }
+}
+
+/// Where the steps of what writes the pipe the command at `at` reads end in [`shell::Parsed::steps`]:
+/// before the command, its prefix assignments (`env A=1 sh`), the substitutions of its own words
+/// (`sh -c "$(cat)"`) and the text the parser hands its shell.
+fn writer_ends(parsed: &shell::Parsed, at: usize) -> Option<usize> {
+    use shell::Step;
+    let mut end = parsed.steps.iter().position(|s| *s == Step::Run(at))?;
+    let given = parsed.streams_of(at).map_or(&[][..], |s| &s.assignments);
+    let words = parsed.commands.get(at)?.words.iter().chain(given);
+    let count = |word: &Word| {
+        let opens = ["$(", "<(", ">("]
+            .iter()
+            .map(|o| word.text.matches(o).count());
+        opens.sum::<usize>() + word.text.matches('`').count() / 2
+    };
+    let mut substitutions: usize = words.map(count).sum();
+    while let Some(last) = end.checked_sub(1) {
+        match &parsed.steps[last] {
+            Step::Prefix(_) | Step::Script(_) => end = last,
+            Step::Leave if substitutions > 0 => {
+                substitutions -= 1;
+                let mut depth = 0usize;
+                end = parsed.steps[..=last].iter().rposition(|step| {
+                    match step {
+                        Step::Leave => depth += 1,
+                        Step::Enter { .. } => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })?;
+            }
+            _ => break,
+        }
+    }
+    Some(end)
+}
+
+/// The files that the stage writing the pipe the command at `at` of `parsed` reads prints
+/// ([`printed_files`]): the command that feeds that pipe, past the commands of the reader's own
+/// substitutions (`cat p.sh | sh`, `cat < p.sh | sh`, `head -n 50 p.sh | sh`,
+/// `cat p.sh | tee log | sh`, `cat p.sh | sh -c "$(cat)"`); else those of a subshell just before it
+/// (`(cat p.sh) | sh`), or, where the line pipes a brace group (`braced`), those just before it
+/// (`{ cat p.sh; } | sh`). What another program writes is not known (`sed … p.sh | sh`).
+fn piped_files(parsed: &shell::Parsed, at: usize, braced: bool) -> Vec<String> {
+    use shell::Step;
+    let piping = |index: usize| {
+        parsed
+            .streams_of(index)
+            .map_or((false, false), |s| (s.pipes_out, s.pipes_in))
+    };
+    let own = writer_ends(parsed, at);
+    // The command that feeds the pipe, with none between that reads one; not past a subshell just
+    // before it, which feeds it whatever that one reads (`echo x | (cat p.sh) | sh`).
+    let subshell = own.is_some_and(|own| parsed.steps[..own].last() == Some(&Step::Leave));
+    for index in (0..at).rev().take_while(|_| !subshell) {
+        match piping(index) {
+            (true, _) => return printed_files(parsed, index, braced).unwrap_or_default(),
+            (_, true) => break,
+            _ => {}
+        }
+    }
+    // A subshell or a brace group: the commands of the steps just before its own.
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    let before = parsed.steps[..own].iter().rev();
+    let mut ran: Vec<usize> = Vec::new();
+    match parsed.steps[..own].last() {
+        Some(Step::Leave) => {
+            let mut depth = 0usize;
+            for step in before {
+                match step {
+                    Step::Leave => depth += 1,
+                    Step::Enter { .. } if depth <= 1 => break,
+                    Step::Enter { .. } => depth -= 1,
+                    Step::Run(index) => ran.push(*index),
+                    _ => {}
+                }
+            }
+        }
+        Some(Step::Run(_)) if braced => {
+            for step in before {
+                match step {
+                    Step::Run(index) if piping(*index) == (false, false) => {
+                        match printed_files(parsed, *index, braced) {
+                            Some(_) => ran.push(*index),
+                            None => break,
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        _ => {}
+    }
+    ran.into_iter()
+        .rev()
+        .filter_map(|index| printed_files(parsed, index, braced))
+        .flatten()
+        .collect()
+}
+
+/// The files the command at `index` of `parsed` prints, all of each at worst: a `cat` its files,
+/// `head` and `tail` part of theirs; with none of them, or `-`, what it reads on its input, which
+/// `tee` passes on too: the files its own redirects give it and, from a pipe, what the stage
+/// writing that pipe prints ([`piped_files`]). None for another program, whose output is not known.
+fn printed_files(parsed: &shell::Parsed, index: usize, braced: bool) -> Option<Vec<String>> {
+    let cmd = parsed.commands.get(index)?;
+    let program = cmd.program();
+    // A function of the line prints what the commands of its body do (`f() { cat p.sh; }; f | sh`),
+    // but for another function it calls.
+    let function = |name: &str| parsed.functions.iter().find(|f| f.name() == name);
+    if let Some(of) = function(&program) {
+        let body = (0..parsed.commands.len()).filter(|at| of.shifted_before(*at).is_some());
+        let prints = body.filter(|at| {
+            let piped = parsed.streams_of(*at).is_some_and(|s| s.pipes_out);
+            !piped && function(&parsed.commands[*at].program()).is_none()
+        });
+        let files = prints.filter_map(|at| printed_files(parsed, at, braced));
+        return Some(files.flatten().collect());
+    }
+    let mut words = cmd.words.iter().skip(1).map(|word| word.text.as_str());
+    let mut operands: Vec<&str> = Vec::new();
+    match program.as_str() {
+        "cat" => operands.extend(words.filter(|word| *word == "-" || !word.starts_with('-'))),
+        "head" | "tail" => {
+            while let Some(word) = words.next() {
+                match word {
+                    // Options whose value is the next word.
+                    "-n" | "-c" | "-b" | "-s" | "--lines" | "--bytes" | "--pid"
+                    | "--sleep-interval" => {
+                        words.next();
+                    }
+                    "--" => {
+                        operands.extend(words.by_ref());
+                    }
+                    "-" => operands.push(word),
+                    _ if word.starts_with('-') => {}
+                    _ if program == "tail" && word.starts_with('+') => {}
+                    _ => operands.push(word),
+                }
+            }
+        }
+        // Its words are the files it writes.
+        "tee" => {}
+        _ => return None,
+    }
+    let mut files: Vec<String> = operands
+        .iter()
+        .filter(|word| **word != "-")
+        .map(|word| word.to_string())
+        .collect();
+    if files.is_empty() || operands.contains(&"-") {
+        let streams = parsed.streams_of(index)?;
+        files.extend(streams.read().map(|word| word.text.clone()));
+        if streams.pipes_in {
+            files.extend(piped_files(parsed, index, braced));
+        }
+    }
+    Some(files)
+}
+
 /// A new or changed shell script a line runs ([`verdict`]), for the Bash gates to judge its text as
 /// typed in the folder it runs in (`shellcmd::recovered_verdict`).
 pub(crate) struct ShellRun {
@@ -271,18 +657,30 @@ pub(crate) struct ShellRun {
     pub(crate) source: String,
 }
 
+/// What runs a script file ([`judge_script`]).
+struct Ran<'a> {
+    /// What to call the run (`python3 x.py`), for the reason.
+    what: &'a str,
+    /// The line that runs it, and the shell code of it that does; none where another script or an
+    /// `Anchor.toml` command runs it.
+    lines: Vec<&'a str>,
+    /// The word that names it there.
+    script: &'a str,
+}
+
 /// The verdict on a script `what` runs: the rules of its code given inline ([`inline_rules`]), the
 /// wallet judged across the `modules` of its own it imports, and for Python and Node the mainnet
 /// rule.
 fn judge_script(
     file: &File,
     modules: &[Module],
-    what: &str,
+    ran: &Ran<'_>,
     kind: Kind,
     run: Option<&AnchorCommand>,
     dir: &Path,
     policy: &Policy,
 ) -> Option<Verdict> {
+    let what = ran.what;
     let said = |reason: String| {
         let by = run.map_or(String::new(), |run| format!("{}. ", run.source));
         format!(
@@ -296,11 +694,17 @@ fn judge_script(
         shown: file.shown.clone(),
         text: format!("#!/usr/bin/env zx\n{}", file.text),
     };
-    let file = match what.starts_with("zx ") && !zx_shebang(&file.text) {
+    let prepended = what.starts_with("zx ") && !zx_shebang(&file.text);
+    let file = match prepended {
         true => &zx,
         false => file,
     };
-    let code = inline_rules(file, modules, kind, dir, policy).map(|v| reworded(v, said));
+    let code = inline_rules(file, modules, Some(ran), kind, dir, policy).map(|v| reworded(v, said));
+    // A line it or a module of its own starts that would be refused typed; the zx line put first is
+    // not one of its lines.
+    let tongue = Tongue::of_kind(kind);
+    let found = code_findings(file, modules, tongue, usize::from(prepended), dir, policy)
+        .map(|finding| finding_verdict(said(finding), policy));
     let mainnet = mainnet_signer(&file.text).and_then(|(endpoint, call)| {
         let reason = said(format!(
             "it signs or sends (`{call}`) on mainnet (`{endpoint}`) and can send real \
@@ -309,7 +713,7 @@ fn judge_script(
         ));
         fetchexec::mainnet_verdict(reason, policy, policy.tier())
     });
-    crate::gates::shellcmd::strictest([code, mainnet])
+    crate::gates::shellcmd::strictest([code, mainnet, found])
 }
 
 /// `verdict`, an ask or a deny, with its reason put in `say`'s words.
@@ -325,10 +729,12 @@ fn reworded(verdict: Verdict, say: impl Fn(String) -> String) -> Verdict {
 /// [`exfil::decide_bash`] (what it sends of the environment, the folders it uploads, wallet keys
 /// sent to a service), the key-path rule on a key file it names and can send ([`keys_sent`]),
 /// with the Solana wallet judged across the `modules` of its own it imports, and the default
-/// wallet's guard on every program it or a module starts ([`starts_guarded`]).
+/// wallet's guard on every program it or a module starts ([`starts_guarded`]). `ran` is what runs
+/// it, where that is known.
 fn inline_rules(
     file: &File,
     modules: &[Module],
+    ran: Option<&Ran<'_>>,
     kind: Kind,
     dir: &Path,
     policy: &Policy,
@@ -340,53 +746,62 @@ fn inline_rules(
     let parts = || modules.iter().map(|m| m.file.as_ref()).chain([file]);
     let cli =
         |part: &File| CliLines::new(dir, policy).reading(vec![(0..usize::MAX, part.real.clone())]);
-    let guarded =
-        parts().find_map(|part| starts_guarded(&read_starts(&part.text, kind), kind, &cli(part)));
+    let tongue = Tongue::of_kind(kind);
+    let guarded = parts().find_map(|part| starts_guarded(&started(&part.text, tongue), &cli(part)));
     let judged = crate::gates::shellcmd::strictest(
         parts()
-            .map(|part| starts_judged(&read_starts(&part.text, kind), kind, &cli(part)))
+            .map(|part| starts_judged(&started(&part.text, tongue), &cli(part)))
             .collect::<Vec<_>>(),
     );
     let keys =
-        keys_sent(text, &file.real, modules, &inline, dir, kind, policy).map(
-            |verdict| match modules {
-                [] => verdict,
-                _ => {
-                    let shown: Vec<String> = modules
-                        .iter()
-                        .map(|m| format!("`{}`", m.file.shown))
-                        .collect();
-                    let with = shown.join(", ");
-                    reworded(verdict, |reason| {
-                        format!("{reason} (Read with the modules of its own it imports: {with}.)")
-                    })
-                }
-            },
-        );
+        keys_sent(file, modules, &inline, ran, dir, kind, policy).map(|verdict| match modules {
+            [] => verdict,
+            _ => {
+                let shown: Vec<String> = modules
+                    .iter()
+                    .map(|m| format!("`{}`", m.file.shown))
+                    .collect();
+                let with = shown.join(", ");
+                reworded(verdict, |reason| {
+                    format!("{reason} (Read with the modules of its own it imports: {with}.)")
+                })
+            }
+        });
     crate::gates::shellcmd::strictest([exfil, keys, guarded, judged])
         .filter(|v| matches!(v, Verdict::Ask(_) | Verdict::Deny(_)))
 }
 
-/// What Python or Node code `text`, given `inline`, gets for the key files it names and can send:
-/// the deny for naming a credential path ([`creddump::code_path_deny`]), as the same code given
-/// inline gets it. A Solana keypair ([`is_keypair`]) counts only when the code may send
-/// ([`may_send`]), and a line that names it sends ([`sent_directly`]) or its key can reach a
-/// request or a program use by use ([`key_sent`]): code that loads the wallet to sign and calls a
-/// service is ordinary work. Nor does one the code only asks whether it is there
-/// ([`only_checked`]). Past the bound of the paths code is searched for, code that names a key file
-/// asks, as inline. The keypairs are judged across the `modules` of its own the code imports, read
-/// as code before it ([`module_calls`]): the paths they name too, and a path or a keypair handed to
-/// a function of theirs.
+/// What the Python or Node code of `file`, given `inline`, gets for the key files it names and can
+/// send: the deny for naming a credential path ([`creddump::code_path_deny`]), as the same code
+/// given inline gets it, a path in a text it only writes or shows counting as text where the line
+/// that runs it is known (`ran`, [`creddump::script_paths`]). A Solana keypair ([`is_keypair`])
+/// counts only when the code may send ([`may_send`]), and a line that names it sends
+/// ([`sent_directly`]) or its key can reach a request or a program use by use ([`key_sent`]): code
+/// that loads the wallet to sign and calls a service is ordinary work. Nor does one the code only
+/// asks whether it is there ([`only_checked`]). Past the bound of the paths code is searched for,
+/// code that names a key file asks, as inline. The keypairs are judged across the `modules` of its
+/// own the code imports, read as code before it ([`module_calls`]): the paths they name too, and a
+/// path or a keypair handed to a function of theirs.
 fn keys_sent(
-    text: &str,
-    script: &Path,
+    file: &File,
     modules: &[Module],
     inline: &str,
+    ran: Option<&Ran<'_>>,
     dir: &Path,
     kind: Kind,
     policy: &Policy,
 ) -> Option<Verdict> {
-    let mut paths = match creddump::code_paths(&shell::parse(inline), dir) {
+    let (text, script) = (file.text.as_str(), file.real.as_path());
+    let python = kind == Kind::Python;
+    let (lines, word) = ran.map_or((&[][..], ""), |ran| (ran.lines.as_slice(), ran.script));
+    let parsed = shell::parse(inline);
+    // Which of its paths are only text is read where one of them all is guarded.
+    let guarded = |path: &String| is_keypair(path) || creddump::code_path_deny(path, dir).is_some();
+    let named = match creddump::all_code_paths(&parsed, dir) {
+        Ok(paths) if !paths.iter().any(guarded) => Ok(paths),
+        _ => creddump::script_paths(text, python, &parsed, lines, word, dir),
+    };
+    let mut paths = match named {
         Ok(paths) => paths,
         // More paths than are searched: the line asks, as the same code given inline does, when
         // the text names a key file; past this bound other code is not judged.
@@ -643,9 +1058,10 @@ fn on_test_cluster(line: &str, folders: &[PathBuf], policy: &Policy) -> bool {
 /// Judge the known lines of the Solana commands and script files the code starts, with or
 /// without a wallet. On a test cluster keep the typed verdict, elsewhere refuse a typed ask.
 /// Past a bound the outermost start asks unless what was read is refused.
-fn starts_judged(code: &str, kind: Kind, cli: &CliLines) -> Option<Verdict> {
+fn starts_judged(started: &Started, cli: &CliLines) -> Option<Verdict> {
     let outermost = JUDGING_DEPTH.get() == 0;
-    let verdicts: Vec<Option<Verdict>> = started_lines(code, kind)
+    let verdicts: Vec<Option<Verdict>> = started
+        .lines
         .iter()
         .filter_map(|rebuilt| {
             let (line, folders) = cli.placed(rebuilt)?;
@@ -687,12 +1103,10 @@ fn starts_judged(code: &str, kind: Kind, cli: &CliLines) -> Option<Verdict> {
     crate::gates::shellcmd::strictest(verdicts)
 }
 
-/// [`starts_judged`] for Python (`python`) or Node code `code` typed on a line in the folder `dir`.
-fn typed_starts_judged(code: &str, python: bool, dir: &Path, policy: &Policy) -> Option<Verdict> {
-    let kind = if python { Kind::Python } else { Kind::Node };
-    let read = read_starts(code, kind);
-    let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
-    starts_judged(&read, kind, &cli).map(|verdict| {
+/// [`starts_judged`] for code `code` in `tongue` typed on a line in the folder `dir`.
+fn typed_starts_judged(code: &str, tongue: Tongue, dir: &Path, policy: &Policy) -> Option<Verdict> {
+    let cli = CliLines::new(dir, policy).reading(typed_file(tongue != Tongue::Node, dir));
+    starts_judged(&started(code, tongue), &cli).map(|verdict| {
         reworded(verdict, |reason| {
             format!("The code typed on the line: {reason}")
         })
@@ -794,48 +1208,55 @@ impl<'p> CliLines<'p> {
     }
 }
 
-/// The verdict of the programs that Python (`python`) or Node code typed on a line starts, when
-/// every one is known: each line rebuilt whatever it is given ([`program_starts`]) and judged by
-/// both Bash hooks typed in the folders it runs in ([`typed_line_verdict`]), the strictest; None
-/// inside for no opinion. None when a start's line is not known, when the code may make names or
-/// run code at run time ([`names_made_at_run_time`]), or when the rest of it runs a solana-family
-/// program the parser can tell of (typed without its starts, it is still such code).
+/// The verdict of the programs that code in `tongue` typed on a line starts, when every one is
+/// known: each line rebuilt whatever it is given ([`started`]) and judged by both Bash hooks typed
+/// in the folders it runs in ([`typed_line_verdict`]), the strictest; None inside for no opinion.
+/// None when a start's line is not known, when the code may make names or run code at run time
+/// ([`names_made_at_run_time`], and Perl's or Ruby's code that may start or run more), or when the
+/// rest of it runs a solana-family program the parser can tell of (typed without its starts, it is
+/// still such code).
 pub(crate) fn typed_starts_verdict(
     code: &str,
-    python: bool,
+    tongue: Tongue,
     dir: &Path,
     policy: &Policy,
 ) -> Option<Option<Verdict>> {
-    let kind = if python { Kind::Python } else { Kind::Node };
-    let read = read_starts(code, kind);
-    let (_, texts) = text_spans(&read, kind);
-    let statements = statements(&read);
-    let imported = imports(&read, &statements);
-    let signers = Signers::of(&read, &texts, kind, &imported, &statements);
-    // The start finder resolves these imports itself. Unknown imports still prevent
-    // replacing the parser's ask, and signer checks keep their own stricter rule.
-    if names_made_at_run_time(&read, &texts, kind, &signers, &["os", "subprocess"]) {
-        return None;
+    let started = started(code, tongue);
+    let read = started.read.as_str();
+    if let Some(kind) = tongue.kind() {
+        let (_, texts) = text_spans(read, kind);
+        let statements = statements(read);
+        let imported = imports(read, &statements);
+        let signers = Signers::of(read, &texts, kind, &imported, &statements);
+        // The start finder resolves these imports itself. Unknown imports still prevent
+        // replacing the parser's ask, and signer checks keep their own stricter rule.
+        if names_made_at_run_time(read, &texts, kind, &signers, &["os", "subprocess"]) {
+            return None;
+        }
     }
-    let mut starts = program_starts(&read, kind);
-    starts.sort_by_key(|(span, _)| span.start);
-    let mut rest = read.clone();
-    for (span, _) in &starts {
-        let span = span.start..span.end.min(rest.len());
+    // A file call the code makes in its own process is no program it starts: it stays in the
+    // rest, where it may change a file a start reads ([`changes_files`]).
+    let mut starts: Vec<_> = started.starts.iter().filter(|s| !s.file).cloned().collect();
+    starts.sort_by_key(|start| start.span.start);
+    let mut rest = read.to_string();
+    for start in &starts {
+        let span = start.span.start..start.span.end.min(rest.len());
         rest.replace_range(span.clone(), &" ".repeat(span.len()));
     }
-    let interpreter = if python { "python3 -c" } else { "node -e" };
-    let typed = format!("{interpreter} '{}'", rest.replace('\'', r"'\''"));
-    if shell::parse(&typed).opaque_mention || changes_files(&rest) || starts_elsewhere(&rest) {
+    let elsewhere = match tongue.kind() {
+        Some(_) => starts_elsewhere(&rest),
+        None => perl_ruby::starts_elsewhere(&rest, tongue),
+    };
+    if shell::parse(&tongue.inline(&rest)).opaque_mention || changes_files(&rest) || elsewhere {
         return None;
     }
-    let files = typed_file(python, dir);
+    let files = typed_file(tongue != Tongue::Node, dir);
     let mut verdicts = Vec::new();
     let (mut lines, mut all_folders): (Vec<String>, Vec<PathBuf>) = (Vec::new(), Vec::new());
     // A start below which a line was past a bound is not known all the way.
     PAST_BOUND.set(None);
-    for (_, rebuilt) in &starts {
-        let rebuilt = rebuilt.as_ref().filter(|rebuilt| rebuilt.known_env)?;
+    for start in &starts {
+        let rebuilt = start.known.as_ref().filter(|rebuilt| rebuilt.known_env)?;
         let (line, folders) = placed_in(rebuilt, dir, &files)?;
         for folder in &folders {
             verdicts.push(typed_line_verdict(&line, folder, policy));
@@ -861,11 +1282,12 @@ pub(crate) fn typed_starts_verdict(
     Some(crate::gates::shellcmd::strictest(verdicts))
 }
 
-/// The default wallet's guard ([`crate::gates::wallet::decide_bash`]) on every program `code`
-/// starts, whatever it is given (`execSync('solana-keygen new --force')` writes over the default
-/// wallet): that guard alone, on each line known, in the folders it runs in ([`CliLines::placed`]).
-fn starts_guarded(code: &str, kind: Kind, cli: &CliLines) -> Option<Verdict> {
-    started_lines(code, kind).iter().find_map(|rebuilt| {
+/// The default wallet's guard ([`crate::gates::wallet::decide_bash`]) on every program the code
+/// starts ([`Started`]), whatever it is given (`execSync('solana-keygen new --force')` writes over
+/// the default wallet): that guard alone, on each line known, in the folders it runs in
+/// ([`CliLines::placed`]).
+fn starts_guarded(started: &Started, cli: &CliLines) -> Option<Verdict> {
+    started.lines.iter().find_map(|rebuilt| {
         let (line, folders) = cli.placed(rebuilt)?;
         let guarded = folders.iter().find_map(|folder| {
             crate::gates::wallet::decide_bash(&line, folder, cli.policy, cli.policy.tier())
@@ -875,20 +1297,176 @@ fn starts_guarded(code: &str, kind: Kind, cli: &CliLines) -> Option<Verdict> {
 }
 
 /// The lines that the programs Python (`python`) or Node code typed on a line starts run, as far as
-/// they are known, with the folders each runs in ([`started_lines`], [`placed_in`]): `dir`, the
+/// they are known, with the folders each runs in ([`placed_in`]): `dir`, the
 /// line's, is `__dirname` there.
 pub(crate) fn typed_started_lines(
     code: &str,
     python: bool,
     dir: &Path,
 ) -> Vec<(String, Vec<PathBuf>)> {
-    let kind = if python { Kind::Python } else { Kind::Node };
-    let read = read_starts(code, kind);
     let files = typed_file(python, dir);
-    started_lines(&read, kind)
+    started(code, Tongue::of_python(python))
+        .lines
         .iter()
         .filter_map(|rebuilt| placed_in(rebuilt, dir, &files))
         .collect()
+}
+
+/// Most lines [`launched_lines`] reads from one line's code; the rest are left to the guards'
+/// caps.
+const MAX_LAUNCHED: usize = 64;
+
+/// The lines a shell would be given to run each program that the typed code of the line `parsed`
+/// starts, known or not: the code after an interpreter's `-c`, `-e` or `-p`, and the code it reads
+/// on standard input, read once for every gate of the call ([`started`]). Code whose language the
+/// line does not say is read in each one. A line with nothing in it the code spells is the code's
+/// own and is not read.
+pub(crate) fn launched_lines(parsed: &shell::Parsed) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (program, code) in typed_code(parsed) {
+        let tongues = match program_tongue(&program) {
+            Some(tongue) => vec![tongue],
+            None => vec![Tongue::Python, Tongue::Node, Tongue::Perl, Tongue::Ruby],
+        };
+        let read = read_as(&program, code);
+        let spelled = |line: &&String| line.split_whitespace().any(|word| word != CODE_PART);
+        for tongue in tongues {
+            for line in started(&read, tongue).launched.iter().filter(spelled) {
+                if !out.contains(line) {
+                    out.push(line.clone());
+                }
+            }
+        }
+    }
+    out.truncate(MAX_LAUNCHED);
+    out
+}
+
+/// A piece of code a line types, in its language: as the line spells it, and as the reader of
+/// what code starts reads it ([`read_as`]).
+pub(crate) struct TypedCode<'a> {
+    pub(crate) tongue: Tongue,
+    pub(crate) text: &'a str,
+    pub(crate) read: Cow<'a, str>,
+}
+
+/// The pieces of code the line `parsed` types whose starts the Solana rules judge, each with its
+/// language: Python's and Node's as [`creddump::typed_pieces`] has them, else Perl's and Ruby's,
+/// and Node's that `anchor shell` and zx read ([`typed_code`]).
+pub(crate) fn typed_code_pieces(parsed: &shell::Parsed) -> Vec<TypedCode<'_>> {
+    let pieces = creddump::typed_pieces(parsed);
+    if !pieces.is_empty() {
+        return pieces
+            .into_iter()
+            .map(|(python, code)| TypedCode {
+                tongue: Tongue::of_python(python),
+                text: code,
+                read: Cow::Borrowed(code),
+            })
+            .collect();
+    }
+    typed_code(parsed)
+        .into_iter()
+        .filter_map(|(program, code)| {
+            let tongue = match program_tongue(&program)? {
+                Tongue::Python | Tongue::Node if !matches!(program.as_str(), "anchor" | "zx") => {
+                    return None
+                }
+                tongue => tongue,
+            };
+            Some(TypedCode {
+                tongue,
+                text: code,
+                read: read_as(&program, code),
+            })
+        })
+        .collect()
+}
+
+/// `code` that `program` runs as the reader of what code starts reads it: zx's with zx's shebang,
+/// so that its `$` runs a command ([`zx_shebang`]), as zx's globals have it.
+fn read_as<'a>(program: &str, code: &'a str) -> Cow<'a, str> {
+    match program == "zx" && !zx_shebang(code) {
+        true => Cow::Owned(format!("#!/usr/bin/env zx\n{code}")),
+        false => Cow::Borrowed(code),
+    }
+}
+
+/// Whether `text` may hand an interpreter the code it types (`python3 -c`, `node -e`, `perl -e`,
+/// `ruby -e`, code on the input of one, of zx or of `anchor shell`): a cheap check before the
+/// parse.
+fn may_hold_code(text: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby", "zx", "anchor",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NAMES.iter().any(|name| lower.contains(name))
+}
+
+/// Whether `words` run `anchor shell`, Node's REPL for the workspace.
+fn anchor_shell(words: &[Word]) -> bool {
+    words
+        .first()
+        .is_some_and(|word| base_name(&word.text) == "anchor")
+        && words.get(1).is_some_and(|word| word.text == "shell")
+}
+
+/// The code the line `parsed` types for interpreters, each with the interpreter's name: the words
+/// after an interpreter's `-c`, `-e`, `-E`, `-p`, `--eval` or `--print`, and the code standard
+/// input feeds one, with the name of the line's only interpreter (else none).
+fn typed_code(parsed: &shell::Parsed) -> Vec<(String, &str)> {
+    let mut out = Vec::new();
+    let mut programs = Vec::new();
+    for cmd in &parsed.commands {
+        // `anchor shell` is Node's REPL: the code on its input is Node's.
+        if anchor_shell(&cmd.words) {
+            programs.push("anchor".to_string());
+            continue;
+        }
+        let Some(at) = shell::interpreter_at(&cmd.words) else {
+            continue;
+        };
+        let words = &cmd.words[at..];
+        let program = base_name(&words[0].text);
+        programs.push(program.clone());
+        let mut code_next = false;
+        for word in words.iter().skip(1) {
+            if code_next {
+                out.push((program.clone(), word.text.as_str()));
+            }
+            code_next = matches!(
+                word.text.as_str(),
+                "-c" | "-e" | "-E" | "-p" | "--eval" | "--print"
+            );
+        }
+    }
+    programs.dedup();
+    let program = match programs.as_slice() {
+        [one] => one.clone(),
+        _ => String::new(),
+    };
+    for code in &parsed.stdin_code {
+        out.push((program.clone(), code.as_str()));
+    }
+    out
+}
+
+/// The language of the code an interpreter named `program` reads: `anchor shell` and zx read Node's.
+fn program_tongue(program: &str) -> Option<Tongue> {
+    if program.starts_with("python") || program.starts_with("pypy") {
+        Some(Tongue::Python)
+    } else if matches!(
+        program,
+        "node" | "nodejs" | "bun" | "deno" | "tsx" | "ts-node" | "anchor" | "zx"
+    ) {
+        Some(Tongue::Node)
+    } else if program.starts_with("perl") {
+        Some(Tongue::Perl)
+    } else if program.starts_with("ruby") {
+        Some(Tongue::Ruby)
+    } else {
+        None
+    }
 }
 
 /// The key file code names, lowercase as it is spelled, when it names one ([`is_keypair`] or an
@@ -930,27 +1508,46 @@ fn is_keypair(path: &str) -> bool {
 }
 
 /// The verdict on shell code `text`, run in `dir` by what `source` says, when it holds a finding
-/// ([`shell_finding`]): an ask at Medium, a deny at High and in a headless run.
+/// ([`shell_finding`], [`finding_verdict`]).
 fn shell_verdict(text: &str, dir: &Path, source: &str, policy: &Policy) -> Option<Verdict> {
     let finding = shell_finding(text, dir, policy)?;
-    let reason = format!("{source}: {finding}");
-    Some(
-        match policy.tier() >= Tier::High || policy.runtime.headless {
-            true => Verdict::Deny(reason),
-            false => Verdict::Ask(reason),
-        },
-    )
+    Some(finding_verdict(format!("{source}: {finding}"), policy))
+}
+
+/// The verdict of a finding in a script: an ask at Relaxed and Medium, a deny at High and in a
+/// headless run.
+fn finding_verdict(reason: String, policy: &Policy) -> Verdict {
+    match policy.tier() >= Tier::High || policy.runtime.headless {
+        true => Verdict::Deny(reason),
+        false => Verdict::Ask(reason),
+    }
+}
+
+/// What shell code `text` is found to do, judged as a line typed at Relaxed would be: from Medium
+/// one of the two things of 1.3.11 ([`older_findings`]), and a line that would be refused for what
+/// cannot be had back ([`shell_ruinous`], [`SCRIPT_FINDINGS`]). Every other rule of the Bash gates
+/// is no finding here.
+fn shell_finding(text: &str, dir: &Path, policy: &Policy) -> Option<String> {
+    let older = (policy.tier() >= Tier::Medium).then(|| older_findings(text, dir, policy));
+    let ruinous = || SCRIPT_FINDINGS.then(|| shell_ruinous(text, dir, &typed_at_relaxed(policy)));
+    older.flatten().or_else(|| ruinous().flatten())
 }
 
 /// What shell code `text` is found to do, judged as a line typed at Relaxed would be, when it is
 /// one of two things ([`mainnet_action`], [`sent_secret`]): a mainnet on-chain action, or a send of a
-/// key file, its contents or another secret. Every other rule of the Bash gates is no finding here.
-fn shell_finding(text: &str, dir: &Path, policy: &Policy) -> Option<String> {
+/// key file, its contents or another secret.
+fn older_findings(text: &str, dir: &Path, policy: &Policy) -> Option<String> {
+    let typed = typed_at_relaxed(policy);
+    mainnet_action(text, dir, &typed).or_else(|| sent_secret(text, dir, &typed))
+}
+
+/// `policy` as a line typed at Relaxed is judged under: by a person, not headless or strict.
+fn typed_at_relaxed(policy: &Policy) -> Policy {
     let mut typed = policy.clone();
     typed.runtime.tier = Tier::Relaxed;
     typed.runtime.headless = false;
     typed.runtime.strict = false;
-    mainnet_action(text, dir, &typed).or_else(|| sent_secret(text, dir, &typed))
+    typed
 }
 
 /// The on-chain gate's reason when it asks about or refuses a transfer, a swap, a deploy or
@@ -1106,15 +1703,24 @@ const ON_CHAIN: &[&str] = &[
 /// Most bytes of shell code one gate is given for a shell script's findings; past it, not judged.
 const MAX_JUDGED_BYTES: usize = 32 * 1024;
 
-/// The logical lines of shell code: a line ending in `\\` goes on in the next, blank lines,
-/// comments and the bodies of here-documents (text, not commands) left out, each at most
-/// [`MAX_JUDGED_BYTES`].
+/// The logical lines of shell code ([`numbered_lines`]).
 fn logical_lines(text: &str) -> Vec<String> {
+    numbered_lines(text)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// The logical lines of shell code, each with the line it begins on from 1: a line ending in `\\`
+/// goes on in the next, blank lines, comments and the bodies of here-documents (text, not
+/// commands) left out, each at most [`MAX_JUDGED_BYTES`].
+fn numbered_lines(text: &str) -> Vec<(usize, String)> {
     let mut lines = Vec::new();
     let mut line = String::new();
+    let mut first = 1;
     // The ends of the here-documents still open, and whether each may be indented with tabs.
     let mut bodies: Vec<(String, bool)> = Vec::new();
-    for raw in text.lines() {
+    for (at, raw) in text.lines().enumerate() {
         if let Some((end, tabs)) = bodies.first() {
             let body = if *tabs {
                 raw.trim_start_matches('\t')
@@ -1126,6 +1732,9 @@ fn logical_lines(text: &str) -> Vec<String> {
             }
             continue;
         }
+        if line.is_empty() {
+            first = at + 1;
+        }
         match raw.strip_suffix('\\') {
             Some(start) => line.push_str(start),
             None => {
@@ -1135,7 +1744,7 @@ fn logical_lines(text: &str) -> Vec<String> {
                 let trimmed = done.trim();
                 let kept = !trimmed.is_empty() && !trimmed.starts_with('#');
                 if kept && done.len() <= MAX_JUDGED_BYTES {
-                    lines.push(trimmed.to_string());
+                    lines.push((first, trimmed.to_string()));
                 }
             }
         }
@@ -1204,8 +1813,11 @@ fn judge_test(
         _ => None,
     };
     let code = kind
-        .and_then(|kind| inline_rules(file, modules, kind, dir, policy))
+        .and_then(|kind| inline_rules(file, modules, None, kind, dir, policy))
         .map(|v| reworded(v, |reason| format!("{source}, which it runs: {reason}")));
+    let found = kind
+        .and_then(|kind| code_findings(file, modules, Tongue::of_kind(kind), 0, dir, policy))
+        .map(|finding| finding_verdict(format!("{source}, which it runs: {finding}"), policy));
     let mainnet = mainnet_signer(&file.text).and_then(|(endpoint, call)| {
         let reason = format!(
             "{source} signs or sends (`{call}`) on mainnet (`{endpoint}`) and can send real \
@@ -1213,7 +1825,7 @@ fn judge_test(
         );
         fetchexec::mainnet_verdict(reason, policy, policy.tier())
     });
-    crate::gates::shellcmd::strictest([code, mainnet])
+    crate::gates::shellcmd::strictest([code, mainnet, found])
 }
 
 // ---- the mainnet rule -------------------------------------------------------------------------
@@ -1326,3 +1938,566 @@ fn mainnet_url(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+// ---- what cannot be had back -------------------------------------------------------
+
+thread_local! {
+    /// The lines [`ruinous`] has judged in this hook call, at most [`MOST_LINES_JUDGED`].
+    static RUINOUS_JUDGED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Programs that delete, move, lock or overwrite files, or run safe-ai-skill: a line with one may be
+/// refused by [`ruinous`]'s guards ([`may_ruin`]).
+const RUINERS: &[&str] = &[
+    "chattr",
+    "chflags",
+    "chgrp",
+    "chmod",
+    "chown",
+    "cp",
+    "dd",
+    "ditto",
+    "find",
+    "install",
+    "ln",
+    "mv",
+    "perl",
+    "rm",
+    "rmdir",
+    "rsync",
+    "safe-ai-skill",
+    "sed",
+    "shred",
+    "solana-keygen",
+    "srm",
+    "tar",
+    "tee",
+    "trash",
+    "truncate",
+    "unlink",
+    "unzip",
+];
+
+/// The refusals of the credential-path rule that keep what [`ruinous`] guards: Claude Code's
+/// transcripts, safe-ai-skill's state key and a file that holds a Solana keypair
+/// ([`creddump::decide`]); a credential store's too where the line names a keypair
+/// ([`is_keypair`]).
+const GUARDED_PATHS: &[&str] = &[
+    "Claude Code transcripts blocked",
+    "safe-ai-skill state key blocked",
+    "Solana keypair blocked",
+];
+
+/// Whether a refusal of the secrets gate ([`secrets::decide`]), which decides a path a line names
+/// before the credential-path rule does and is then left to it, keeps what [`ruinous`] guards: the
+/// class it names at its end is Claude Code's transcripts, safe-ai-skill's state key or a Solana
+/// keypair (by its name, a name one may have, or its content), or a credential store or the Solana
+/// config folder where the line names a keypair file (`keypair`, [`names_keypair_file`]; the
+/// secrets gate calls the default keypair's path a credential store).
+fn guarded_secret(reason: &str, keypair: impl Fn() -> bool) -> bool {
+    let class = reason
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once('('))
+        .map_or("", |(_, class)| class);
+    class == "Claude Code transcripts"
+        || class == crate::gates::secretpath::STATE_KEY
+        || class.starts_with("Solana keypair")
+        || class.starts_with("possible Solana keypair")
+        || (matches!(class, "credential store" | "Solana config directory") && keypair())
+}
+
+/// Whether a word of a line names a Solana keypair file: `id.json` or `*keypair.json`, wherever it
+/// is, or a pattern that may match one (`*.json`). The Solana CLI's `config.yml` holds no key.
+fn names_keypair_file(word: &str) -> bool {
+    let word = word
+        .trim_matches(['"', '\'', ')', ';', '`'])
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let name = word.rsplit('/').next().unwrap_or_default();
+    ["id.json", "keypair.json", "deploy-keypair.json"]
+        .iter()
+        .any(|file| wildcard_matches(name, file))
+        || name.ends_with("keypair.json")
+}
+
+/// Whether the file name `pattern`, its `*` any run of characters and its `?` any one, matches
+/// `name`.
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), name.chars().collect());
+    let (mut p, mut n, mut star, mut mark) = (0, 0, None, 0);
+    while n < name.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// Whether `line` may be refused by [`ruinous`]'s guards, a cheap check before them: a word of it is
+/// one of [`RUINERS`], it writes to a file that is no device, it names a Claude Code folder, or it
+/// names Solana or a keypair file (a read or a copy of a keypair).
+fn may_ruin(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+    let names = lower
+        .split(|c: char| !part(c))
+        .any(|word| RUINERS.contains(&base_name(word).as_str()));
+    let writes = line.match_indices('>').any(|(at, _)| {
+        let target = line[at + 1..].trim_start_matches(['>', '|']).trim_start();
+        !(target.is_empty() || target.starts_with(['&', '(']) || target.starts_with("/dev/"))
+    });
+    let keypairs = lower.contains("solana") || lower.split_whitespace().any(names_keypair_file);
+    names || writes || keypairs || lower.contains(".claude") || lower.contains("claude_config")
+}
+
+/// Why `line`, typed in Bash in `dir` at Relaxed (`typed`), is refused for what cannot be had back:
+/// by the delete guard for the home folder, a folder of it or a Solana keypair
+/// ([`crate::gates::wipe::home_refusal`]), by safe-ai-skill's guard of its own files
+/// ([`crate::gates::tamper::own_files_bash`]), by the lock check for the folders that hold the
+/// plugin ([`crate::gates::locks::decide_bash`]), by the secrets gate or the credential-path rule
+/// for Claude Code's transcripts, safe-ai-skill's state key and keypairs ([`guarded_secret`],
+/// [`GUARDED_PATHS`]), or by the default wallet's guard ([`crate::gates::wallet::decide_bash`]).
+/// None for no such refusal, for a line none of them can refuse ([`may_ruin`]), and past
+/// [`MOST_LINES_JUDGED`] lines in one call.
+fn ruinous(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
+    use crate::gates::{locks, tamper, wallet, wipe};
+    if !may_ruin(line) {
+        return None;
+    }
+    let judged = RUINOUS_JUDGED.get();
+    if judged >= MOST_LINES_JUDGED {
+        return None;
+    }
+    RUINOUS_JUDGED.set(judged + 1);
+    let refused = |verdict: Option<Verdict>| match verdict {
+        Some(Verdict::Deny(reason)) => Some(reason),
+        _ => None,
+    };
+    let lower = line.to_ascii_lowercase();
+    let names = [
+        ".claude",
+        "claude_config",
+        "safe-ai-skill",
+        "keypair",
+        "id.json",
+        "solana",
+    ]
+    .iter()
+    .any(|name| lower.contains(name));
+    let keypair = || line.split_whitespace().any(names_keypair_file);
+    wipe::home_refusal(line, dir)
+        .or_else(|| match tamper::own_files_bash(line, dir) {
+            Decision::Deny { reason } => Some(reason),
+            _ => None,
+        })
+        .or_else(|| refused(locks::decide_bash(line, dir, Tier::Relaxed)))
+        .or_else(|| {
+            if !names {
+                return None;
+            }
+            if let Decision::Deny { reason } = secrets::decide(line, dir, typed) {
+                return guarded_secret(&reason, keypair).then_some(reason);
+            }
+            let reason = refused(creddump::decide(line, dir, typed, Tier::Relaxed))?;
+            let guarded = GUARDED_PATHS.iter().any(|label| reason.starts_with(label))
+                || (reason.starts_with("Credential store blocked") && keypair());
+            guarded.then_some(reason)
+        })
+        .or_else(|| refused(wallet::decide_bash(line, dir, typed, Tier::Relaxed)))
+}
+
+/// [`ruinous`] for `line` and, where it gives an interpreter code, for each line that code starts
+/// that is known ([`launched_lines`]): the line refused, and why.
+fn refused_typed(line: &str, dir: &Path, typed: &Policy) -> Option<(String, String)> {
+    if let Some(reason) = ruinous(line, dir, typed) {
+        return Some((line.to_string(), reason));
+    }
+    const INTERPRETERS: &[&str] = &["python", "node", "perl", "ruby", "bun", "deno", "tsx", "zx"];
+    let lower = line.to_ascii_lowercase();
+    if !INTERPRETERS.iter().any(|name| lower.contains(name)) {
+        return None;
+    }
+    launched_lines(&shell::parse(line))
+        .into_iter()
+        .filter(|launched| !launched.contains(CODE_PART))
+        .find_map(|launched| {
+            let reason = ruinous(&launched, dir, typed)?;
+            Some((launched, reason))
+        })
+}
+
+/// The finding of the code of a script file in `tongue`, the `modules` of its own it imports read
+/// too ([`SCRIPT_FINDINGS`]): the first line it starts or file call it makes whose line is known
+/// ([`Started::numbered`]) and that typed in Bash at Relaxed, in every folder it may run in, is
+/// refused for what cannot be had back ([`refused_typed`]), named by its line (the first `before`
+/// lines of the file's text are not its own). In Perl or Ruby code that changes folder, a line with
+/// a relative path is not judged.
+fn code_findings(
+    file: &File,
+    modules: &[Module],
+    tongue: Tongue,
+    before: usize,
+    dir: &Path,
+    policy: &Policy,
+) -> Option<String> {
+    if !SCRIPT_FINDINGS {
+        return None;
+    }
+    let typed = typed_at_relaxed(policy);
+    let parts = std::iter::once((file, before)).chain(modules.iter().map(|m| (m.file.as_ref(), 0)));
+    for (index, (part, before)) in parts.enumerate() {
+        let started = started(&part.text, tongue);
+        let cli = CliLines::new(dir, policy).reading(vec![(0..usize::MAX, part.real.clone())]);
+        let moves = tongue.kind().is_none() && part.text.contains("chdir");
+        for (at, rebuilt) in &started.numbered {
+            let Some((line, folders)) = cli.placed(rebuilt) else {
+                continue;
+            };
+            if folders.is_empty() || (moves && has_relative(&line)) {
+                continue;
+            }
+            let mut found = folders
+                .iter()
+                .map(|folder| refused_typed(&line, folder, &typed));
+            let Some(Some((refused, reason))) = found.next() else {
+                continue;
+            };
+            if !found.all(|other| other.is_some()) {
+                continue;
+            }
+            if rebuilt.read && reads_a_kept_keypair(&line, &part.text, tongue, dir, policy) {
+                continue;
+            }
+            let whose = match index {
+                0 => String::new(),
+                _ => format!(" of `{}`, which it imports,", part.shown),
+            };
+            return Some(format!(
+                "line {}{whose} runs `{}`, which is refused typed in Bash ({reason})",
+                at.saturating_sub(before),
+                shown(&refused)
+            ));
+        }
+    }
+    None
+}
+
+/// Whether the read `line` ([`Started::numbered`]) of Python or Node code `text` names a Solana
+/// keypair ([`is_keypair`]) that the code keeps, as the same code typed on a line is judged
+/// ([`typed_keypair_kept`]): each keypair the code names is only loaded to sign with, given to a
+/// Solana CLI or checked for. Code that names more paths than are searched, or none the search
+/// takes for a keypair, keeps none.
+fn reads_a_kept_keypair(
+    line: &str,
+    text: &str,
+    tongue: Tongue,
+    dir: &Path,
+    policy: &Policy,
+) -> bool {
+    let Some(kind) = tongue.kind().filter(|kind| *kind != Kind::Shell) else {
+        return false;
+    };
+    let parsed = shell::parse(line);
+    let mut words = parsed
+        .commands
+        .iter()
+        .flat_map(|cmd| cmd.words.iter().skip(1));
+    if !words.any(|word| is_keypair(&word.text)) {
+        return false;
+    }
+    let Ok(paths) = creddump::code_paths(&shell::parse(&kind.inline(text)), dir) else {
+        return false;
+    };
+    let python = kind == Kind::Python;
+    let keypairs: Vec<&String> = paths.iter().filter(|path| is_keypair(path)).collect();
+    !keypairs.is_empty()
+        && keypairs
+            .iter()
+            .all(|path| typed_keypair_kept(text, path, python, dir, policy))
+}
+
+/// The verdict on a Perl or Ruby script `what` runs: a line it starts that would be refused typed
+/// for what cannot be had back ([`code_findings`]), and from Medium a mainnet action or a secret
+/// sent by the known lines it starts ([`older_findings`]) ([`finding_verdict`]).
+fn tongue_verdict(
+    file: &File,
+    what: &str,
+    tongue: Tongue,
+    run: Option<&AnchorCommand>,
+    dir: &Path,
+    policy: &Policy,
+) -> Option<Verdict> {
+    let finding = code_findings(file, &[], tongue, 0, dir, policy).or_else(|| {
+        if policy.tier() < Tier::Medium {
+            return None;
+        }
+        let started = started(&file.text, tongue);
+        let lines: Vec<&str> = started
+            .lines
+            .iter()
+            .map(|known| known.line.as_str())
+            .collect();
+        older_findings(&lines.join("\n"), dir, policy)
+    })?;
+    let by = run.map_or(String::new(), |run| format!("{}. ", run.source));
+    Some(finding_verdict(
+        format!(
+            "{by}`{}` (new or changed since the last commit), which `{what}` runs: {finding}",
+            file.shown
+        ),
+        policy,
+    ))
+}
+
+/// The first logical line of shell code `text` ([`numbered_lines`]) that is spelled out
+/// ([`spelled_out`]) and would be refused typed for what cannot be had back ([`refused_typed`]),
+/// named by its line. After a line that changes folder, one with a relative path is not judged.
+///
+/// A variable set to a keypair's path is filled in where a later line uses it, and setting it alone
+/// reads nothing (`WALLET=~/.config/solana/id.json`, then `solana balance --keypair "$WALLET"`). One
+/// that is given what a keypair file holds is a finding where a later line shows, writes or sends it
+/// ([`KeyText`]).
+fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
+    let mut moved = false;
+    let mut paths: Vec<(String, String)> = Vec::new();
+    let mut keys: Vec<KeyText> = Vec::new();
+    // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
+    let lines = numbered_lines(text).into_iter().flat_map(|(at, line)| {
+        let (set, rest) = loop_over(&line).unwrap_or((None, line));
+        let set = set.into_iter().map(move |line| (at, line));
+        set.chain((!rest.is_empty()).then_some((at, rest)))
+    });
+    for (at, line) in lines {
+        let line = paths
+            .iter()
+            .fold(line, |line, (name, path)| with_value(&line, name, path));
+        let set = assignment_alone(&line);
+        if let Some((name, value)) = &set {
+            paths.retain(|(known, _)| known != name);
+            keys.retain(|key| key.name != *name);
+            let spelled = spelled_out(value) && !value.contains(char::is_whitespace);
+            let bare = value.trim_matches(['"', '\'']);
+            if spelled && names_keypair_file(bare) && !bare.contains(['"', '\'']) {
+                // A `~` that starts the value is the home; in quotes, where it is used, it is not.
+                let path = match value.strip_prefix("~/") {
+                    Some(rest) => format!("$HOME/{rest}"),
+                    None => bare.to_string(),
+                };
+                paths.push((name.clone(), path));
+                continue;
+            }
+        }
+        let key = keys.iter().find(|key| key.goes_out(&line));
+        if let Some(key) = key {
+            return Some(format!(
+                "line {at} runs `{}` with what line {} reads of a keypair file, `{}`, which is \
+                 refused typed in Bash ({})",
+                shown(&line),
+                key.at,
+                shown(&key.line),
+                key.reason
+            ));
+        }
+        let judged = spelled_out(&line) && !(moved && has_relative(&line));
+        let held = |value: &String| {
+            let inner = value.trim_matches('"');
+            let inner = inner.strip_prefix("$(").and_then(|v| v.strip_suffix(')'))?;
+            (spelled_out(inner) && !(moved && has_relative(inner))).then(|| inner.to_string())
+        };
+        if let Some((name, value)) = &set {
+            let read = held(value).and_then(|inner| refused_typed(&inner, dir, typed));
+            if let Some((_, reason)) = read {
+                keys.push(KeyText {
+                    name: name.clone(),
+                    at,
+                    line: line.clone(),
+                    reason,
+                });
+            }
+        }
+        moved |= has_word(&line, &["cd", "pushd", "popd"]);
+        if !judged {
+            continue;
+        }
+        if let Some((refused, reason)) = refused_typed(&line, dir, typed) {
+            return Some(format!(
+                "line {at} runs `{}`, which is refused typed in Bash ({reason})",
+                shown(&refused)
+            ));
+        }
+    }
+    None
+}
+
+/// What a shell script's variable was given of a keypair file: `K=$(cat ~/.config/solana/id.json)`.
+struct KeyText {
+    name: String,
+    /// The line that reads it, by its place from 1, and as it is written.
+    at: usize,
+    line: String,
+    /// Why that read is refused typed.
+    reason: String,
+}
+
+impl KeyText {
+    /// Whether shell `line` shows, writes or sends what the variable holds: a command that prints
+    /// what it is given (`echo "$K"`), one that reaches the network (`curl -d "$K" …`), or a
+    /// here-string. Its length (`${#K}`) and a test of it (`[ -z "$K" ]`) show nothing.
+    fn goes_out(&self, line: &str) -> bool {
+        let braced = format!("${{{}", self.name);
+        let holds = |text: &str| text.contains(&braced) || with_value(text, &self.name, "") != text;
+        if !holds(line) {
+            return false;
+        }
+        const PRINTS: &[&str] = &["echo", "logger", "print", "printf", "say", "tee", "wall"];
+        let parsed = shell::parse(line);
+        let given = |cmd: &SimpleCommand| {
+            let words: Vec<&str> = cmd.words.iter().map(|word| word.text.as_str()).collect();
+            let holds = words.iter().skip(1).any(|word| holds(word));
+            let prints = PRINTS.contains(&cmd.program().as_str());
+            holds && (prints || envread::is_network_sink(&words, true))
+        };
+        line.contains("<<<") || names_a_network_program(line) || parsed.commands.iter().any(given)
+    }
+}
+
+/// A shell `line` that starts a loop over files, `for f in ~/.config/solana/*.json; do cat "$f";
+/// done`, as the setting of its variable to the first word that may be a keypair file, if one may
+/// be, and what the loop runs on the same line. None for another line.
+fn loop_over(line: &str) -> Option<(Option<String>, String)> {
+    let (name, rest) = line.trim().strip_prefix("for ")?.split_once(" in ")?;
+    let name = name.trim();
+    // `do` may stand on a line of its own.
+    let (words, body) = rest.split_once(';').unwrap_or((rest, "do"));
+    let body = body.trim_start().strip_prefix("do")?;
+    let ends = body.is_empty() || body.starts_with(char::is_whitespace);
+    if !is_name(name) || !ends {
+        return None;
+    }
+    let body = body.trim();
+    let body = body.strip_suffix("done").map_or(body, str::trim_end);
+    let keypair = words
+        .split_whitespace()
+        .find(|word| names_keypair_file(word));
+    let set = keypair.map(|word| format!("{name}={word}"));
+    Some((set, body.trim_end_matches(';').trim_end().to_string()))
+}
+
+/// The variable a shell `line` sets and does nothing else (`WALLET=~/x`, `local wallet="$HOME/x"`,
+/// `export K=$(cat x)`), with its value as it is written.
+fn assignment_alone(line: &str) -> Option<(String, String)> {
+    const SETTERS: &[&str] = &["declare", "export", "local", "readonly", "typeset"];
+    let mut rest = line.trim().trim_end_matches(';').trim_end();
+    while let Some((word, after)) = rest.split_once(char::is_whitespace) {
+        if !(SETTERS.contains(&word) || (word.starts_with('-') && word.len() > 1)) {
+            break;
+        }
+        rest = after.trim_start();
+    }
+    let (name, value) = rest.split_once('=')?;
+    if !is_name(name) {
+        return None;
+    }
+    // One word: nothing of the line but the value and what it runs.
+    let parsed = shell::parse(&format!("x {value}"));
+    let own = parsed.commands.iter().filter(|cmd| cmd.program() == "x");
+    let words: Vec<usize> = own.map(|cmd| cmd.words.len()).collect();
+    let inside = value.contains("$(") || value.contains('`');
+    let alone = words == [2] && (inside || parsed.commands.len() == 1);
+    let ends = !inside || value.trim_matches('"').ends_with(')');
+    (alone && ends && parsed.output_files.is_empty()).then(|| (name.to_string(), value.to_string()))
+}
+
+/// Shell `line` with `$name` and `${name}` replaced by `value` outside single quotes.
+fn with_value(line: &str, name: &str, value: &str) -> String {
+    let braced = format!("${{{name}}}");
+    let plain = format!("${name}");
+    // A pattern stands for the files it matches, which quotes around it would keep it from.
+    let unquoted = value.contains(['*', '?']).then(|| {
+        [&braced, &plain]
+            .into_iter()
+            .fold(line.to_string(), |line, used| {
+                line.replace(&format!("\"{used}\""), used)
+            })
+    });
+    let line = unquoted.as_deref().unwrap_or(line);
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (mut out, mut single, mut double) = (String::with_capacity(line.len()), false, false);
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '\\' if !single => {
+                let len = rest.chars().take(2).map(char::len_utf8).sum();
+                out.push_str(&rest[..len]);
+                rest = &rest[len..];
+                continue;
+            }
+            '$' if !single => {
+                let used = rest.strip_prefix(&braced).or_else(|| {
+                    let after = rest.strip_prefix(&plain)?;
+                    (!after.starts_with(part)).then_some(after)
+                });
+                if let Some(after) = used {
+                    out.push_str(value);
+                    rest = after;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// Whether shell `line` takes no value at run time but the home folder's: no variable but `HOME`,
+/// no substitution and no backquote.
+fn spelled_out(line: &str) -> bool {
+    let home = |rest: &str| {
+        rest.starts_with("{HOME}")
+            || rest.strip_prefix("HOME").is_some_and(|after| {
+                !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+    };
+    !line.contains('`') && line.match_indices('$').all(|(at, _)| home(&line[at + 1..]))
+}
+
+/// Whether shell `line` names a path relative to the folder it runs in: a word after a program that
+/// is no option and does not start at the root or the home folder, or such a file it writes to.
+fn has_relative(line: &str) -> bool {
+    let placed = |text: &str| {
+        let text = text.trim_start_matches(['"', '\'']);
+        text.starts_with(['/', '~']) || text.starts_with("$HOME") || text.starts_with("${HOME}")
+    };
+    let parsed = shell::parse(line);
+    let words = parsed.commands.iter().any(|cmd| {
+        cmd.words
+            .iter()
+            .skip(1)
+            .any(|word| !word.text.starts_with('-') && !placed(&word.text))
+    });
+    words || parsed.output_files.iter().any(|file| !placed(file))
+}
+
+/// `line` as a finding shows it: at most 200 characters.
+fn shown(line: &str) -> String {
+    match line.char_indices().nth(200) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_string(),
+    }
+}

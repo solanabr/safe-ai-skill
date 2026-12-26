@@ -97,15 +97,66 @@ pub(super) fn on_line(parsed: &Parsed) -> bool {
     })
 }
 
-/// Whether the line lets a `*` stand for dotfiles too: `shopt -s dotglob`, `setopt globdots`.
+/// Whether a command of the line lets a leading `*`, `?` or `[…]` stand for dotfiles too
+/// ([`dotglob_change`]), for a reader that judges the line at once. A reader that follows the
+/// line's commands in order takes each change as it comes: the last one before a glob wins.
 pub(crate) fn dotglob(commands: &[SimpleCommand]) -> bool {
-    let sets = |cmd: &&SimpleCommand| matches!(cmd.program().as_str(), "set" | "setopt" | "shopt");
-    commands.iter().filter(sets).any(|cmd| {
-        cmd.words.iter().skip(1).any(|w| {
-            let name = w.text.to_ascii_lowercase().replace('_', "");
-            matches!(name.as_str(), "dotglob" | "globdots")
-        })
-    })
+    commands.iter().any(|cmd| dotglob_change(cmd) == Some(true))
+}
+
+/// What `cmd` does to the option that lets a leading `*`, `?` or `[…]` stand for dotfiles too:
+/// `Some(true)` where it sets it (bash's `shopt -s dotglob`, zsh's `setopt globdots` or
+/// `GLOB_DOTS`, `set -o globdots`, `unsetopt noglobdots`), `Some(false)` where it unsets it
+/// (`shopt -u`, `unsetopt`, `set +o`, `setopt noglobdots`), `None` where it does neither
+/// (`shopt dotglob` only shows it). zsh reads an option's name in any case and with any `_` in it.
+pub(crate) fn dotglob_change(cmd: &SimpleCommand) -> Option<bool> {
+    let program = cmd.program();
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let named = |word: &Word| -> Option<bool> {
+        match word.text.to_ascii_lowercase().replace('_', "").as_str() {
+            "dotglob" | "globdots" => Some(true),
+            "noglobdots" | "nodotglob" => Some(false),
+            _ => None,
+        }
+    };
+    let mut change = None;
+    match program.as_str() {
+        "shopt" => {
+            let unsets = args
+                .iter()
+                .any(|w| w.text.starts_with('-') && w.text.contains('u'));
+            let sets = args
+                .iter()
+                .any(|w| w.text.starts_with('-') && w.text.contains('s'));
+            if args.iter().any(|w| named(w) == Some(true)) && (sets || unsets) {
+                change = Some(!unsets);
+            }
+        }
+        "setopt" | "unsetopt" => {
+            for word in args {
+                if let Some(on) = named(word) {
+                    change = Some(on == (program == "setopt"));
+                }
+            }
+        }
+        "set" => {
+            let mut sign = None;
+            for word in args {
+                match word.text.as_str() {
+                    "-o" => sign = Some(true),
+                    "+o" => sign = Some(false),
+                    _ => {
+                        if let (Some(on), Some(by)) = (sign, named(word)) {
+                            change = Some(on == by);
+                        }
+                        sign = None;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    change
 }
 
 fn is_wild(text: &str) -> bool {
@@ -262,4 +313,42 @@ fn unzipped(words: &[&str]) -> Vec<(String, String)> {
     }
     let names = names.into_iter().skip(1);
     names.map(|name| (dir.clone(), name.to_string())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each command's change to dotglob, as bash and zsh read it.
+    #[test]
+    fn dotglob_is_set_and_unset_as_the_shells_read_it() {
+        let changes = |line: &str| -> Vec<Option<bool>> {
+            let parsed = crate::context::shell::parse(line);
+            parsed.commands.iter().map(dotglob_change).collect()
+        };
+        for (line, want) in [
+            ("shopt -s dotglob", Some(true)),
+            ("shopt -s nullglob dotglob", Some(true)),
+            ("shopt -u dotglob", Some(false)),
+            ("shopt dotglob", None),
+            ("shopt -q dotglob", None),
+            ("setopt globdots", Some(true)),
+            ("setopt GLOB_DOTS", Some(true)),
+            ("setopt Glob_Dots", Some(true)),
+            ("setopt noglobdots", Some(false)),
+            ("unsetopt globdots", Some(false)),
+            ("unsetopt NO_GLOB_DOTS", Some(true)),
+            ("set -o globdots", Some(true)),
+            ("set +o globdots", Some(false)),
+            ("set -o noglobdots", Some(false)),
+            ("set -e", None),
+            ("echo dotglob", None),
+        ] {
+            assert_eq!(changes(line), [want], "{line}");
+        }
+        let line = crate::context::shell::parse("shopt -s dotglob; shopt -u dotglob");
+        assert!(dotglob(&line.commands));
+        let line = crate::context::shell::parse("shopt -u dotglob; unsetopt globdots");
+        assert!(!dotglob(&line.commands));
+    }
 }

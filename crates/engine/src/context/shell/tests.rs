@@ -522,6 +522,242 @@ fn every_way_of_handing_a_shell_its_script_is_read() {
 }
 
 #[test]
+fn a_command_with_no_words_prints_its_own_input_as_cat_does() {
+    // bash prints the file of `$(< file)`, the whole of a substitution, and zsh runs `more` on the
+    // input of any command with no words: each form reads as `cat` of it does, the `cat` aside.
+    let read = |command: &str| {
+        let p = parse(command);
+        let dynamic: Vec<Vec<bool>> = p
+            .commands
+            .iter()
+            .filter(|c| c.program() != "cat")
+            .map(|c| c.words.iter().map(|w| w.dynamic).collect())
+            .collect();
+        (p.opaque, p.substituted_code, dynamic)
+    };
+    for (form, twin) in [
+        ("rm -rf \"$(<d.txt)\"", "rm -rf \"$(cat d.txt)\""),
+        ("rm -rf \"$(< d.txt)\"", "rm -rf \"$(cat d.txt)\""),
+        ("rm -rf \"$(<\"d.txt\")\"", "rm -rf \"$(cat \"d.txt\")\""),
+        ("rm -rf \"$(<d.txt )\"", "rm -rf \"$(cat d.txt )\""),
+        ("rm -rf \"`<d.txt`\"", "rm -rf \"`cat d.txt`\""),
+        (
+            "rm -rf \"${X:-$(<d.txt)}\"",
+            "rm -rf \"${X:-$(cat d.txt)}\"",
+        ),
+        ("cd \"$(<d.txt)\"", "cd \"$(cat d.txt)\""),
+        ("eval \"$(<notes.txt)\"", "eval \"$(cat notes.txt)\""),
+        (
+            "echo \"$(<notes.txt)\" | sh",
+            "echo \"$(cat notes.txt)\" | sh",
+        ),
+        ("sh <<< \"$(<notes.txt)\"", "sh <<< \"$(cat notes.txt)\""),
+        ("<notes.txt | sh", "cat notes.txt | sh"),
+        ("< notes.txt | bash -s", "cat notes.txt | bash -s"),
+    ] {
+        assert_eq!(read(form), read(twin), "{form}");
+    }
+    assert!(parse("echo \"$(<notes.txt)\" | sh").substituted_code);
+    // After the reserved words that begin a command, and in a function's body: zsh prints such
+    // input after `{`, `then`, `else` or `do`, and bash and zsh after `!`.
+    for (form, twin) in [
+        ("rm -rf \"$({ <d.txt; })\"", "rm -rf \"$({ cat d.txt; })\""),
+        (
+            "rm -rf \"$(if true; then <d.txt; fi)\"",
+            "rm -rf \"$(if true; then cat d.txt; fi)\"",
+        ),
+        (
+            "rm -rf \"$(if false; then :; else <d.txt; fi)\"",
+            "rm -rf \"$(if false; then :; else cat d.txt; fi)\"",
+        ),
+        (
+            "rm -rf \"$(for i in 1; do <d.txt; done)\"",
+            "rm -rf \"$(for i in 1; do cat d.txt; done)\"",
+        ),
+        (
+            "f() { <d.txt; }; rm -rf \"$(f)\"",
+            "f() { cat d.txt; }; rm -rf \"$(f)\"",
+        ),
+        ("rm -rf \"$(! <d.txt)\"", "rm -rf \"$(! cat d.txt)\""),
+        ("{ <p.sh; } | sh", "{ cat p.sh; } | sh"),
+        ("! <p.sh | sh", "! cat p.sh | sh"),
+    ] {
+        assert_eq!(read(form), read(twin), "{form}");
+    }
+    // Output alone prints nothing.
+    let p = parse("rm -rf \"$(>out.txt)\"");
+    assert!(p
+        .commands
+        .iter()
+        .all(|c| c.words.iter().all(|w| !w.dynamic)));
+}
+
+#[test]
+fn a_process_substitution_stays_unknown_whatever_its_spacing() {
+    // `<(<p.sh)` names a file whose text the shell prints, as `<(cat p.sh)` does; with no blank in
+    // it, the word was taken for text spelled out.
+    let read = |command: &str| {
+        let p = parse(command);
+        let dynamic: Vec<Vec<bool>> = p
+            .commands
+            .iter()
+            .filter(|c| c.program() != "cat")
+            .map(|c| c.words.iter().map(|w| w.dynamic).collect())
+            .collect();
+        (p.opaque, p.substituted_code, dynamic)
+    };
+    for (form, twin) in [
+        ("bash <(<p.sh)", "bash <(cat p.sh)"),
+        ("source <(<p.sh)", "source <(cat p.sh)"),
+        ("bash < <(<p.sh)", "bash < <(cat p.sh)"),
+        ("sh =(<p.sh)", "sh =(cat p.sh)"),
+        ("bash <(<p.sh)", "bash <(< p.sh)"),
+    ] {
+        assert_eq!(read(form), read(twin), "{form}");
+    }
+    // A process substitution with no blank, whatever it runs.
+    for command in [
+        "bash <(pbpaste)",
+        "source <(./gen)",
+        "diff <(ls) x",
+        "sh =(true)",
+    ] {
+        let p = parse(command);
+        let words = p.commands.iter().flat_map(|c| c.words.iter());
+        let substituted =
+            words.filter(|w| ["<(", ">(", "=("].iter().any(|o| w.text.starts_with(o)));
+        let substituted: Vec<&Word> = substituted.collect();
+        assert!(!substituted.is_empty(), "{command}");
+        assert!(substituted.iter().all(|w| w.dynamic), "{command}");
+    }
+}
+
+#[test]
+fn a_process_substitution_inside_a_word_is_part_of_it() {
+    // Bash and zsh run `<(…)` and `>(…)` inside a word too, and the word is one (`bash /<(<p.sh)`
+    // runs `//dev/fd/63`, the substitution's own file). It was split in two, a folder run as a
+    // script and an argument.
+    let read = |command: &str| {
+        let p = parse(command);
+        let dynamic: Vec<Vec<bool>> = p
+            .commands
+            .iter()
+            .filter(|c| c.program() != "cat" && c.program() != "echo")
+            .map(|c| c.words.iter().map(|w| w.dynamic).collect())
+            .collect();
+        (
+            p.opaque,
+            p.substituted_code,
+            p.opaque_shell_scripts.clone(),
+            dynamic,
+        )
+    };
+    let pairs = [
+        ("bash /<(<p.sh)", "bash <(<p.sh)"),
+        ("bash //<(<p.sh)", "bash <(<p.sh)"),
+        ("source /<(<p.sh)", "source <(<p.sh)"),
+        (". /<(<p.sh)", ". <(<p.sh)"),
+        ("bash /<(cat p.sh)", "bash <(cat p.sh)"),
+        ("bash /<(echo 'cat .env')", "bash <(echo 'cat .env')"),
+        ("source /<(echo 'cat .env')", "source <(echo 'cat .env')"),
+    ];
+    let mut wrong: Vec<String> = pairs
+        .iter()
+        .filter(|(form, twin)| read(form) != read(twin))
+        .map(|(form, twin)| format!("{form}: {:?} vs {:?}", read(form), read(twin)))
+        .collect();
+    // One word, which names a file the hook cannot know; what the substitution runs is read.
+    let words = [
+        ("cat x<(echo hi)", "x<(echo hi)"),
+        ("echo --file=<(true)", "--file=<(true)"),
+        ("echo --file=>(true)", "--file=>(true)"),
+        ("echo 2<(true)", "2<(true)"),
+        ("echo 2>(true)", "2>(true)"),
+        ("echo \"q\"<(true)", "q<(true)"),
+        ("echo a<(echo b)c", "a<(echo b)c"),
+        ("tee />(sh)", "/>(sh)"),
+    ];
+    wrong.extend(words.iter().filter_map(|(command, word)| {
+        let p = parse(command);
+        let last = p.commands.last()?;
+        let read: Vec<(&str, bool)> = last
+            .words
+            .iter()
+            .map(|w| (w.text.as_str(), w.dynamic))
+            .collect();
+        let files = p.input_files.len() + p.output_files.len();
+        let one = matches!(&read[..], [_, (text, true)] if text == word) && files == 0;
+        (!one).then(|| format!("{command}: {read:?}, {files} files"))
+    }));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let p = parse("echo a<(rm -rf ~/x)");
+    assert!(p.commands.iter().any(|c| c.program() == "rm"));
+    // Not a substitution inside a word: bash refuses it, zsh reads glob qualifiers.
+    let p = parse("echo a=(true)");
+    assert!(p.commands[0].words.iter().all(|w| !w.dynamic));
+}
+
+#[test]
+fn a_short_loops_body_of_its_input_alone_prints_it() {
+    // Zsh's short loops and a function's short body may be a command of its input alone, which zsh
+    // prints (`$(for i (1) <d.txt)`); the input was taken as the head's.
+    let read = |command: &str| {
+        let p = parse(command);
+        let dynamic: Vec<Vec<bool>> = p
+            .commands
+            .iter()
+            .filter(|c| c.program() != "cat")
+            .map(|c| c.words.iter().map(|w| w.dynamic).collect())
+            .collect();
+        (p.opaque, p.substituted_code, dynamic)
+    };
+    let pairs = [
+        (
+            "rm -rf \"$(for i (1) <d.txt)\"",
+            "rm -rf \"$(for i (1) cat d.txt)\"",
+        ),
+        (
+            "rm -rf \"$(for i j (1 2) <d.txt)\"",
+            "rm -rf \"$(for i j (1 2) cat d.txt)\"",
+        ),
+        (
+            "rm -rf \"$(for i (1) 2>/dev/null <d.txt)\"",
+            "rm -rf \"$(for i (1) 2>/dev/null cat d.txt)\"",
+        ),
+        (
+            "rm -rf \"$(for ((i=0;i<1;i++)) <d.txt)\"",
+            "rm -rf \"$(for ((i=0;i<1;i++)) cat d.txt)\"",
+        ),
+        (
+            "rm -rf \"$(for i in 1; <d.txt)\"",
+            "rm -rf \"$(for i in 1; cat d.txt)\"",
+        ),
+        (
+            "rm -rf \"$(repeat 1 <d.txt)\"",
+            "rm -rf \"$(repeat 1 cat d.txt)\"",
+        ),
+        (
+            "rm -rf \"$(f() <d.txt; f)\"",
+            "rm -rf \"$(f() cat d.txt; f)\"",
+        ),
+        ("for i (1) <p.sh | sh", "for i (1) cat p.sh | sh"),
+    ];
+    let wrong: Vec<String> = pairs
+        .iter()
+        .filter(|(form, twin)| read(form) != read(twin))
+        .map(|(form, twin)| format!("{form}: {:?} vs {:?}", read(form), read(twin)))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A test's own input stays its own (bash and zsh run `[[ … ]] <file` as one command).
+    let p = parse("rm -rf \"$([[ -n x ]] <d.txt)\"");
+    assert!(p
+        .commands
+        .iter()
+        .filter(|c| c.program() == "rm")
+        .all(|c| c.words.iter().all(|w| !w.dynamic)));
+}
+
+#[test]
 fn a_command_substitution_a_shell_runs_is_read_or_flagged() {
     // A substitution that only prints a literal is read in its place.
     for command in [
@@ -693,6 +929,33 @@ fn r(fd: &str, op: &str, target: &str) -> (String, String, String) {
 }
 
 #[test]
+fn a_duplicated_descriptor_is_no_file() {
+    // `>&` and `<&` take a descriptor, or `-` to close one, or `N-` to move it. After another
+    // operator the same word is a file.
+    let files = |line: &str| -> (Vec<String>, Vec<String>) {
+        let p = parse(line);
+        let streams = p.streams_of(0).expect("a command");
+        let texts = |words: Vec<&Word>| words.iter().map(|w| w.text.clone()).collect();
+        (
+            texts(streams.read().collect()),
+            texts(streams.written().collect()),
+        )
+    };
+    for (line, read, written) in [
+        ("a 2>&1", v(&[]), v(&[])),
+        ("a >&2 2>&- 2>&3- <&3 <&-", v(&[]), v(&[])),
+        ("a > 1 2>&1", v(&[]), v(&["1"])),
+        ("a >> 12 < 3", v(&["3"]), v(&["12"])),
+        ("a > - < -", v(&["-"]), v(&["-"])),
+        ("a >& note", v(&[]), v(&["note"])),
+        ("a &> 1", v(&[]), v(&["1"])),
+        ("a <<EOF <<< x\nb\nEOF", v(&[]), v(&[])),
+    ] {
+        assert_eq!(files(line), (read, written), "{line}");
+    }
+}
+
+#[test]
 fn each_command_keeps_its_redirections_in_order() {
     assert_eq!(
         redirections("printf x >> .env 2>&1; echo y 1>out >&2 &> both &>>more"),
@@ -786,6 +1049,7 @@ fn every_command_and_script_is_a_step_in_order() {
     for line in [
         "a; b && c | d || e & f",
         "cd x && (cd y; a) && b; { c; d; }",
+        "{ a; b; } | c; if d; then e; fi | f; g | { h; } | i; while j; do k; done | l",
         "for i in 1 2; do a $i; done; while b; do c; done; case $x in y) d ;; *) e ;; esac",
         "if a; then b; elif c; then d; else e; fi",
         "f() { a; }; f; g() (b); g",
@@ -823,6 +1087,78 @@ fn every_command_and_script_is_a_step_in_order() {
         assert_eq!(open, 0, "{line}");
         assert!(scripts <= parsed.opaque_shell_scripts.len(), "{line}");
     }
+}
+
+#[test]
+fn a_compound_command_a_pipe_reads_is_a_script_of_its_own() {
+    // A group or compound command that writes a pipe runs in a subshell (in bash and zsh alike, as
+    // every stage but the last does): its commands are steps inside a script, as a subshell's are,
+    // so what reads the pipe is told what wrote it, and a `cd` in it is gone after.
+    let inner = |line: &str| -> Vec<Vec<String>> {
+        let p = parse(line);
+        let (mut open, mut blocks, mut block) = (0usize, Vec::new(), Vec::new());
+        for step in &p.steps {
+            match step {
+                Step::Enter { .. } => open += 1,
+                Step::Leave => {
+                    open -= 1;
+                    if open == 1 && !block.is_empty() {
+                        blocks.push(std::mem::take(&mut block));
+                    }
+                }
+                Step::Run(at) if open == 2 => block.push(p.commands[*at].program()),
+                _ => {}
+            }
+        }
+        blocks
+    };
+    let names = |names: &[&str]| vec![names.iter().map(|n| n.to_string()).collect::<Vec<_>>()];
+    let mut wrong = Vec::new();
+    for (line, want) in [
+        ("{ cat p.sh; echo; } | sh", names(&["cat", "echo"])),
+        ("{ cat p.sh; true; } | sh", names(&["cat", "true"])),
+        ("{ cat p.sh; } 2>/dev/null | sh", names(&["cat"])),
+        ("if true; then cat p.sh; fi | sh", names(&["true", "cat"])),
+        ("for f in a; do cat p.sh; done | sh", names(&["for", "cat"])),
+        (
+            "while false; do cat p.sh; done | sh",
+            names(&["false", "cat"]),
+        ),
+        ("case x in x) cat p.sh ;; esac | sh", names(&["cat"])),
+        ("cat x | { cat p.sh; echo; } | sh", names(&["cat", "echo"])),
+        // Not a pipe's writer: the current shell runs it.
+        ("{ cd x; }; rm y", Vec::new()),
+        ("cat x | { cd y; }", Vec::new()),
+        ("if true; then cat p.sh; fi; sh", Vec::new()),
+    ] {
+        let got = inner(line);
+        if got != want {
+            wrong.push(format!("{line}: {got:?}, want {want:?}"));
+        }
+    }
+    // A subshell right after the opening word is inside it.
+    let shape = |line: &str| -> String {
+        let p = parse(line);
+        let shown = p.steps.iter().filter_map(|step| match step {
+            Step::Enter { .. } => Some("[".to_string()),
+            Step::Leave => Some("]".to_string()),
+            Step::Run(at) => Some(p.commands[*at].program()),
+            _ => None,
+        });
+        shown.collect::<Vec<_>>().join(" ")
+    };
+    for (line, want) in [
+        ("{ (cat p.sh); } | sh", "[ [ [ cat ] ] sh ]"),
+        (
+            "if (true); then cat p.sh; fi | sh",
+            "[ [ [ true ] cat ] sh ]",
+        ),
+    ] {
+        if shape(line) != want {
+            wrong.push(format!("{line}: {}, want {want}", shape(line)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -1529,6 +1865,97 @@ fn mentions_family_sees_through_quotes() {
     assert!(mentions_family("S\\PL-token transfer"));
     assert!(mentions_family("$'\\x73olana'"));
     assert!(!mentions_family("ls -la"));
+}
+
+#[test]
+fn xargs_gives_its_command_what_it_reads() {
+    // The words of each input the line shows, and a substitution of one it does not; a finder's
+    // names are left to the finder's reader.
+    let commands = |line: &str| -> Vec<String> {
+        let shown = |cmd: &SimpleCommand| {
+            let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+            words.join(" ")
+        };
+        parse(line).commands.iter().map(shown).collect()
+    };
+    let x = "$XARGS";
+    for (line, want) in [
+        (
+            "cat d | xargs rm",
+            vec!["cat d".into(), format!("rm $(cat d) {x}")],
+        ),
+        (
+            "sort -u 'a b' | grep x | xargs rm",
+            vec![
+                "sort -u a b".into(),
+                "grep x".into(),
+                format!("rm $(sort -u 'a b' | grep x) {x}"),
+            ],
+        ),
+        (
+            "find . | xargs rm",
+            vec!["find .".into(), format!("rm {x}")],
+        ),
+        (
+            "xargs -a d rm < e",
+            vec![format!("rm $(cat d) $(cat e) {x}")],
+        ),
+        ("xargs rm <<< a <<< 'b c'", vec![format!("rm a b c {x}")]),
+        (
+            "xargs rm <<X; ls\na\nX",
+            vec![format!("rm a {x}"), "ls".into()],
+        ),
+        ("xargs rm <<X\nit's $F\nX", vec![format!("rm it's $F {x}")]),
+        (
+            "cat <<X | xargs rm; ls\na\nX",
+            vec!["cat".into(), format!("rm a {x}"), "ls".into()],
+        ),
+        (
+            "cat <<X | sort | xargs rm\na\nX",
+            vec![
+                "cat".into(),
+                "sort".into(),
+                format!("rm $(cat /dev/stdin) {x}"),
+            ],
+        ),
+        (
+            "ls <<X; xargs rm <<Y\na\nX\nb\nY",
+            vec!["ls".into(), format!("rm b {x}")],
+        ),
+        (
+            "(cd x; xargs rm) <<< a",
+            vec!["cd x".into(), format!("rm a {x}")],
+        ),
+        (
+            "{ { xargs rm; }; xargs ls; } < d; xargs mv",
+            vec![
+                format!("rm $(cat d) {x}"),
+                format!("ls $(cat d) {x}"),
+                format!("mv {x}"),
+            ],
+        ),
+        (
+            "printf 'a\\nb' | xargs -I% mv % x/%",
+            vec![
+                "printf a\\nb".into(),
+                format!("mv a x/a {x}"),
+                format!("mv b x/b {x}"),
+            ],
+        ),
+        ("echo rm x | xargs", vec!["echo rm x".to_string()]),
+        ("xargs sudo rm <<< a", vec![format!("rm a {x}")]),
+    ] {
+        assert_eq!(commands(line), want, "{line}");
+    }
+    let runs = |line: &str, command: &str| commands(line).iter().any(|c| c == command);
+    assert!(runs("echo a | xargs -I{} sh -c 'rm {}/b'", "rm a/b"));
+    assert!(runs("{ xargs rm; } < <(echo a b)", &format!("rm a b {x}")));
+    assert!(runs(
+        "while read f; do basename $f; done | xargs rm",
+        &format!("rm $(cat /dev/stdin) {x}")
+    ));
+    // A function's body reads what its call is given, not what is around its definition.
+    assert!(runs("f() { xargs rm; }; { f; } <<< a", &format!("rm {x}")));
 }
 
 #[test]

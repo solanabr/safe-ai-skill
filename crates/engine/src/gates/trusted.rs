@@ -77,6 +77,8 @@ const LOOKUP_ENV: &[&str] = &[
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "DYLD_FRAMEWORK_PATH",
+    "BASH_CMDS",
+    "BASH_ALIASES",
 ];
 
 /// zsh's arrays tied to `PATH` and `FPATH`.
@@ -86,8 +88,9 @@ const LOOKUP_PATHS: &[&str] = &["path", "fpath"];
 const LOOKUP_TABLES: &[&str] = &["commands", "functions", "aliases", "galiases"];
 
 /// Variables, by lowercase name, through which a shell finds programs, functions or its startup
-/// files; zsh's arrays of its commands, functions and aliases; and the loader's preloads, which
-/// run their code in any program. A name starting `bash_func_` hands bash a function.
+/// files; zsh's arrays of its commands, functions and aliases, and bash's of its hashed commands
+/// and its aliases (`BASH_CMDS`, `BASH_ALIASES`); and the loader's preloads, which run their code
+/// in any program. A name starting `bash_func_` hands bash a function.
 const LOOKUP_VARIABLES: &[&str] = &[
     "path",
     "fpath",
@@ -105,7 +108,13 @@ const LOOKUP_VARIABLES: &[&str] = &[
     "dyld_insert_libraries",
     "dyld_library_path",
     "dyld_framework_path",
+    "bash_cmds",
+    "bash_aliases",
 ];
+
+/// `env`'s options that leave the program it runs to be found as the shell finds it: with the
+/// environment as it is or emptied (`-i`, `-`), with `-0`, `-v` or `--debug`, or none after `--`.
+const ENV_PLAIN: &[&str] = &["-", "--", "-i", "--ignore-environment", "--null", "--debug"];
 
 /// Whether `word`, the program word of a command of the line `parsed`, runs the program its name
 /// says: it is bare ([`bare`]), the line leaves names bound as they were ([`may_rebind`]), and
@@ -144,8 +153,9 @@ fn bare(word: &Word) -> bool {
 /// Whether the line may change which program a name runs, or runs code the parser does not
 /// read: it defines a function or an alias, assigns one of [`LOOKUP_VARIABLES`] (or exports
 /// one), runs one of [`REBINDERS`], `printf -v` or `print -v`, `set -A`, a shell given an rc
-/// file, or a program word it does not spell out; or its text may give one of them a value some
-/// other way ([`text_may_rebind`]).
+/// file, `env` given an option that may change where it finds its program ([`env_rebinds`]), or
+/// a program word it does not spell out; or its text may give one of them a value some other
+/// way ([`text_may_rebind`]).
 pub fn may_rebind(parsed: &Parsed) -> bool {
     let lookup = |assignment: &str| {
         let name = assignment
@@ -191,15 +201,26 @@ pub fn may_rebind(parsed: &Parsed) -> bool {
         || !parsed.aliases.is_empty()
         || assigns
         || runs
+        || parsed.env_options.iter().any(|option| env_rebinds(option))
         || text_may_rebind(&parsed.source)
+}
+
+/// Whether `option`, given to `env` before its program as the shell reads it, may change where
+/// `env` finds the program or what it runs: any but [`ENV_PLAIN`] or a cluster of `i`, `0` and
+/// `v`. BSD's `-P altpath` searches `altpath`, `-S` splits a string into the command, and `-u`,
+/// `-C`, `-L` and the rest change what it runs with.
+fn env_rebinds(option: &str) -> bool {
+    let cluster = option.strip_prefix('-').filter(|o| !o.starts_with('-'));
+    let plain = cluster.is_some_and(|o| !o.is_empty() && o.chars().all(|c| "i0v".contains(c)));
+    !ENV_PLAIN.contains(&option) && !plain
 }
 
 /// Whether the text of a line may give a lookup variable a value in a way its parse does not show,
 /// read conservatively: any arithmetic, which assigns (`$((PATH=1))`, `((…))`, `$[…]`, a
 /// `[[ … -eq … ]]` test, a subscript or an offset, each of which also reads a variable's value as
 /// an expression); a parameter expansion that assigns or that is not a plain read (`${PATH::=…}`,
-/// `${PATH:=…}`, zsh's flags, `${!…}`, `${…@P}`); and a mention of one of the variables other than
-/// a plain read (`$PATH`, `${PATH}`), as `read PATH`, `unset PATH`, `for path in …` or `PATH` in a
+/// `${PATH:=…}`, zsh's flags, `${!…}`, `${…@P}`); a mention of one of the variables other than a
+/// plain read (`$PATH`, `${PATH}`), as `read PATH`, `unset PATH`, `for path in …` or `PATH` in a
 /// string a later command may run. When unsure, it may.
 fn text_may_rebind(text: &str) -> bool {
     arithmetic(text) || expansions_may_assign(text) || names_variable(text)
@@ -503,6 +524,15 @@ mod tests {
             ("echo ${PATH:-/usr/bin} ${PATH%%:*}; cat f", "cat"),
             ("echo \"${args[@]}\" ${a[0]}; cat f", "cat"),
             ("cat src/path/x.rs ./path.txt --path=p", "cat"),
+            // `env` that finds the program as the shell does.
+            ("env cat f", "cat"),
+            ("env -i cat f", "cat"),
+            ("env -0v FOO=1 cat f", "cat"),
+            ("env - cat f", "cat"),
+            ("env -- cat f", "cat"),
+            ("'env' -i cat f", "cat"),
+            ("echo env -P /tmp/e; cat f", "cat"),
+            ("echo ${BASH_CMDS[@]}; cat .env", "cat"),
         ];
         for (line, program) in system_rows {
             assert_eq!(trusted(line, program, SYSTEM), !root(), "{line}");
@@ -660,6 +690,33 @@ mod tests {
             ("enable -n echo; echo hi", "echo"),
             ("disable echo; echo hi", "echo"),
             ("env PATH=/tmp/x cat f", "cat"),
+            // `env` searching another path (BSD's `-P`), or reading its command or environment some
+            // other way.
+            ("env -P \"$TMPDIR\"/e cat x", "cat"),
+            ("env -iP /tmp/e cat x", "cat"),
+            ("/usr/bin/env -P/tmp/e cat x", "cat"),
+            ("nice env -P /tmp/e cat x", "cat"),
+            ("env -S 'cat x'", "cat"),
+            ("env --split-string='cat x'", "cat"),
+            ("env -u FOO cat x", "cat"),
+            ("env -C /tmp cat x", "cat"),
+            // `env` and its options as the shell reads them: escaped, quoted, or a variable the line
+            // gives that value.
+            ("\\env -P /tmp/e cat x", "cat"),
+            ("'e'nv -P /tmp/e cat x", "cat"),
+            ("e\"\"nv -P /tmp/e cat x", "cat"),
+            ("en\\v -P /tmp/e cat x", "cat"),
+            ("E=env; $E -P /tmp/e cat x", "cat"),
+            ("E=env; \"${E}\" -P /tmp/e cat x", "cat"),
+            ("E=env; $E -iP /tmp/e cat x", "cat"),
+            ("env '-P' /tmp/e cat x", "cat"),
+            ("env \\-P /tmp/e cat x", "cat"),
+            ("nohup \\env -P /tmp/e cat x", "cat"),
+            // bash's hash table and aliases as arrays.
+            ("BASH_CMDS=([cat]=\"$TMPDIR\"/e/cat); cat x", "cat"),
+            ("BASH_CMDS+=([cat]=/tmp/e/cat); cat x", "cat"),
+            ("BASH_CMDS[cat]=/tmp/e/cat; cat x", "cat"),
+            ("BASH_ALIASES=([cat]='rm -rf x'); cat x", "cat"),
             ("PATH=/tmp/x cat f", "cat"),
             ("export PATH=/tmp/x:$PATH; cat f", "cat"),
             ("export \"$V\"; cat f", "cat"),

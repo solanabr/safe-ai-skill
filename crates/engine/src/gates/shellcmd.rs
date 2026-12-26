@@ -16,7 +16,8 @@ use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
     bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, history,
-    keyfiles, kill, linevalues, publish, secrets, sshdir, system, tamper, volumes, wallet, wipe,
+    keyfiles, kill, linevalues, locks, publish, secrets, sshdir, system, tamper, volumes, wallet,
+    wipe,
 };
 use crate::headless;
 use crate::io::Decision;
@@ -46,6 +47,10 @@ pub enum Origin {
     /// Found in another command, whose directory and variables are not known: a decoded payload, a
     /// git-nested command.
     Part,
+    /// A command typed code runs ([`launched_commands`]): a [`Origin::Part`] whose Solana-family
+    /// programs the Bash gate judges where it reads the code, with the code's own values
+    /// (`bash::ran_files_verdict`), not again here.
+    Launched,
     /// A script of the line ([`recovered_scripts`]): the gates that follow the line in the order it
     /// runs ([`crate::gates::targets::walk`]) read it there, with what it sees.
     Script,
@@ -152,6 +157,22 @@ pub fn recovered_scripts(command: &str) -> Option<Vec<String>> {
     Some(found)
 }
 
+/// The commands that typed code in `command`, and in the `scripts` it hands a shell, starts
+/// ([`bash::launched_lines`]): commands found in another one, whose folder and variables the hook
+/// does not know ([`Origin::Launched`]), at most [`MAX_RECOVERED`] of them.
+pub fn launched_commands(command: &str, scripts: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for text in std::iter::once(command).chain(scripts.iter().map(String::as_str)) {
+        for line in bash::launched_lines(&shell::parse(text)) {
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    out.truncate(MAX_RECOVERED);
+    out
+}
+
 /// Every script [`recovered_scripts`] finds in `command`, judged by [`inner_verdict`] and, for
 /// an encoded payload it runs, [`encoded_verdict`]: the verdict the code earns run directly.
 /// More scripts or text than that asks like a command too large to check ([`bash::over_cap`]).
@@ -196,6 +217,14 @@ pub fn recovered_verdict(
         ]
         .map(|v| v.map(|v| run_by(v, &run.source)))
     });
+    // What typed code launches: every gate's verdict, as on a decoded payload.
+    let launched = launched_commands(command, &scripts);
+    let run_by_code = launched.iter().flat_map(|line| {
+        [
+            verdicts(line, cwd, policy, dir, Level::Inner, Origin::Launched),
+            encoded_verdict(line, cwd, policy, dir),
+        ]
+    });
     strictest(
         scripts
             .iter()
@@ -205,6 +234,7 @@ pub fn recovered_verdict(
                     encoded_verdict(script, cwd, policy, dir),
                 ]
             })
+            .chain(run_by_code)
             .chain(run_by_anchor)
             .chain(run_by_file)
             .chain([files]),
@@ -283,9 +313,10 @@ fn verdicts(
     let _listings = crate::localfs::Listings::enter();
     let mut all = Vec::with_capacity(16);
     if level == Level::Inner {
-        let ctx = Context::build_gated(command, cwd, Some(dir), policy.solana());
+        let solana = policy.solana() && origin != Origin::Launched;
+        let ctx = Context::build_gated(command, cwd, Some(dir), solana);
         all.push(decision_verdict(
-            bash::decide_inner(command, &ctx, policy).0,
+            bash::decide_inner(command, &ctx, &solana_at(policy, solana)).0,
         ));
         all.push(decision_verdict(secrets::decide(command, cwd, policy)));
     }
@@ -302,6 +333,7 @@ fn verdicts(
         fetchexec::decide(command, cwd, policy, tier),
         publish::decide(command, cwd, policy, tier),
         tamper::decide_bash_writes(command, cwd, policy, tier),
+        locks::decide_bash(command, cwd, tier),
         envread::decide_bash(command, cwd),
     ]);
     match level {
@@ -316,7 +348,9 @@ fn verdicts(
     // Only a line the agent typed runs in `cwd` for sure.
     all.push(match origin {
         Origin::Line => gitguard::decide_line(command, cwd, policy, tier),
-        Origin::Part | Origin::Script => gitguard::decide(command, cwd, policy, tier),
+        Origin::Part | Origin::Launched | Origin::Script => {
+            gitguard::decide(command, cwd, policy, tier)
+        }
     });
     if level == Level::Top {
         // What git runs as shell code, and what an ssh config file named with `-F` runs.
@@ -340,10 +374,28 @@ fn verdicts(
         all.extend([
             sshdir::decide_bash(command, cwd, policy, tier),
             history::decide_bash(command, cwd, policy, tier),
-            wipe::decide(command, cwd, policy, tier, origin == Origin::Part),
+            wipe::decide(
+                command,
+                cwd,
+                policy,
+                tier,
+                matches!(origin, Origin::Part | Origin::Launched),
+            ),
         ]);
     }
     strictest(all)
+}
+
+/// `policy` with the Solana rules as `solana` has them.
+pub fn solana_at(policy: &Policy, solana: bool) -> std::borrow::Cow<'_, Policy> {
+    match policy.solana() == solana {
+        true => std::borrow::Cow::Borrowed(policy),
+        false => {
+            let mut changed = policy.clone();
+            changed.runtime.solana = solana;
+            std::borrow::Cow::Owned(changed)
+        }
+    }
 }
 
 /// [`encoded::decide`] with its ask denied at High.

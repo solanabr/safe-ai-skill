@@ -14,6 +14,12 @@ pub struct Order {
     /// The pipes, as numbers of commands: where the pipeline begins, the pipe, where the pipeline ends.
     /// What stands before a pipe runs at the same time as what stands after it.
     pipes: Vec<[usize; 3]>,
+    /// The compound commands, as numbers of commands: where one begins, and where the pipeline that
+    /// holds it ends. A loop runs its parts again, and what the line spells after one (`done < <(x)`)
+    /// may run beside it.
+    compounds: Vec<[usize; 2]>,
+    /// The lists that run in the background, as numbers of commands: nothing after one waits for it.
+    background: Vec<[usize; 2]>,
     /// The one that what is read now stands under.
     here: usize,
     /// The conditions taken to hold: `&&` after a command that surely succeeds ([`succeeds`]).
@@ -34,6 +40,52 @@ impl Parsed {
     /// `printf '%d' y && cd b; c` the `cd` may not have run when `c` does.
     pub fn ran_before_strictly(&self, earlier: usize, later: usize) -> bool {
         self.ran_before_if(earlier, later, false)
+    }
+
+    /// For each of the line's commands, the number of the first command that starts only once it has
+    /// ended, as far as the line's own reading goes: the one after its pipeline and after the compound
+    /// commands around it. `usize::MAX` for one in the background, which nothing waits for. It
+    /// says nothing of code that runs elsewhere than it is spelled (a function's body, a trap's).
+    pub fn ends(&self) -> Vec<usize> {
+        let count = self.order.commands.len();
+        // The farthest end of a range that begins at each command.
+        let farthest = |ranges: &mut dyn Iterator<Item = [usize; 2]>| {
+            let mut ends = vec![0; count];
+            for [from, to] in ranges {
+                if let Some(end) = ends.get_mut(from) {
+                    *end = to.max(*end);
+                }
+            }
+            ends
+        };
+        let pipes = self.order.pipes.iter().map(|&[from, _, to]| [from, to]);
+        let beside = farthest(&mut pipes.chain(self.order.compounds.iter().copied()));
+        let behind = farthest(&mut self.order.background.iter().copied());
+        let (mut end, mut unwaited) = (0, 0);
+        (0..count)
+            .map(|at| {
+                end = end.max(beside[at]).max(at + 1);
+                unwaited = unwaited.max(behind[at]);
+                if at < unwaited {
+                    usize::MAX
+                } else {
+                    end
+                }
+            })
+            .collect()
+    }
+
+    /// The number of the first command after the compound command that holds `commands[at]` most
+    /// closely, past the pipeline that one is in; that of the next command where none holds it.
+    pub fn compound_end(&self, at: usize) -> usize {
+        let holds = |[from, to]: &&[usize; 2]| (*from..*to).contains(&at);
+        let innermost = self
+            .order
+            .compounds
+            .iter()
+            .filter(holds)
+            .max_by_key(|c| c[0]);
+        innermost.map_or(at + 1, |[_, to]| *to)
     }
 
     fn ran_before_if(&self, earlier: usize, later: usize, assuming: bool) -> bool {
@@ -129,8 +181,8 @@ struct Block {
     otherwise: bool,
     /// How many commands were read before the list.
     list: usize,
-    /// How many commands and pipes were read before the pipeline.
-    pipeline: (usize, usize),
+    /// How many commands, pipes and compound commands were read before the pipeline.
+    pipeline: (usize, usize, usize),
 }
 
 impl Block {
@@ -140,8 +192,19 @@ impl Block {
             condition: order.here,
             otherwise: false,
             list: order.commands.len(),
-            pipeline: (order.commands.len(), order.pipes.len()),
+            pipeline: Block::pipeline(order),
         }
+    }
+
+    /// [`Block::pipeline`] of one that begins here.
+    fn pipeline(order: &Order) -> (usize, usize, usize) {
+        let Order {
+            commands,
+            pipes,
+            compounds,
+            ..
+        } = order;
+        (commands.len(), pipes.len(), compounds.len())
     }
 
     /// A pipeline ends, and another may begin.
@@ -150,7 +213,10 @@ impl Block {
         for [_, _, to] in order.pipes.iter_mut().skip(self.pipeline.1) {
             *to = here.min(*to);
         }
-        self.pipeline = (here, order.pipes.len());
+        for [_, to] in order.compounds.iter_mut().skip(self.pipeline.2) {
+            *to = here.min(*to);
+        }
+        self.pipeline = Block::pipeline(order);
     }
 }
 
@@ -206,6 +272,8 @@ impl Place {
     pub(super) fn next(&mut self, order: &mut Order, background: bool) {
         self.block.pipeline_ends(order);
         if background {
+            let here = order.commands.len();
+            order.background.push([self.block.list, here]);
             for command in order.commands.iter_mut().skip(self.block.list) {
                 order.around.push(*command);
                 *command = order.around.len();
@@ -217,6 +285,14 @@ impl Place {
 
     /// A reserved word begins a command, or `for`.
     pub(super) fn word(&mut self, order: &mut Order, word: &str) {
+        let inside = matches!(
+            word,
+            "then" | "else" | "elif" | "do" | "}" | "fi" | "done" | "esac"
+        );
+        if inside && self.open.is_empty() {
+            // Its beginning was not seen (`time for …`): it may be anywhere before.
+            order.compounds.push([0, usize::MAX]);
+        }
         match word {
             "{" | "if" | "while" | "until" | "for" | "foreach" | "select" => {
                 self.open(order);
@@ -250,6 +326,7 @@ impl Place {
     /// A compound command begins.
     pub(super) fn open(&mut self, order: &mut Order) {
         self.open.push((self.block, order.here));
+        order.compounds.push([order.commands.len(), usize::MAX]);
         self.ifs.push(None);
         self.command(order);
         self.block = Block::new(order);
@@ -439,6 +516,91 @@ mod tests {
             "bash <<'E'\na\nE\nb",
         ] {
             assert!(!ran(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_command_ends_before_what_starts_after_its_pipeline_and_the_compounds_around_it() {
+        // Whether `b` starts only once `a` has ended.
+        let ended = |line: &str| {
+            let parsed = parse(line);
+            let at = |name: &str| {
+                let mut commands = parsed.commands.iter();
+                let found = commands.position(|c| c.words.first().is_some_and(|w| w.text == name));
+                found.unwrap_or_else(|| panic!("no `{name}` in {line}"))
+            };
+            parsed.ends()[at("a")] <= at("b")
+        };
+        for line in [
+            "a; b",
+            "a\nb",
+            "a && b",
+            "a || b",
+            "x && a; b",
+            "a | x; b",
+            "x | a && b",
+            "a; b &",
+            "x & a; b",
+            "a; for i in 1 2; do b; done",
+            "for i in 1 2; do a; done; b",
+            "for i in 1 2; do a; done | x; b",
+            "while x; do a; done\nb",
+            "if x; then a; fi; b",
+            "{ a; }; b",
+            "for i (1 2) a; b",
+            "for i (1 2) { a; }; b",
+            "case $x in y) a;; esac; b",
+        ] {
+            assert!(ended(line), "{line}");
+        }
+        for line in [
+            "b; a",
+            "a | b",
+            "a | x | b",
+            "{ x; a; } | b",
+            "a & b",
+            "{ a; } & b",
+            "{ a & }; b",
+            "x && a & b",
+            "for i in 1 2; do a & done; b",
+            "for i in 1 2; do a; b; done",
+            "for i in 1 2; do if a; then x; fi; b; done",
+            "while a; do b; done",
+            "until x; do a; b; done",
+            "while x; do a; done | b",
+            "while x; do a; done < <(b)",
+            "{ a; } < <(b)",
+            "time for i in 1 2; do a; b; done",
+            "for i (1 2) { a; b; }",
+            "case $x in y) a; b;; esac",
+        ] {
+            assert!(!ended(line), "{line}");
+        }
+        assert!(parse("").ends().is_empty());
+    }
+
+    #[test]
+    fn the_compound_command_that_holds_a_command_most_closely() {
+        for (line, name, end) in [
+            ("a; b", "a", 1),
+            ("for i in 1 2; do a; done; b", "a", 2),
+            ("for i in 1 2; do a; done; b", "for", 2),
+            (
+                "for i in 1 2; do for j in 3 4; do a; done; b; done; c",
+                "a",
+                3,
+            ),
+            (
+                "for i in 1 2; do for j in 3 4; do a; done; b; done; c",
+                "b",
+                4,
+            ),
+            ("for i in 1 2; do a; done | b; c", "a", 3),
+        ] {
+            let parsed = parse(line);
+            let mut commands = parsed.commands.iter();
+            let at = commands.position(|c| c.words.first().is_some_and(|w| w.text == name));
+            assert_eq!(parsed.compound_end(at.unwrap()), end, "{name} in {line}");
         }
     }
 

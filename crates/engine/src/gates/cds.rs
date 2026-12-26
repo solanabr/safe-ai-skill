@@ -1,0 +1,274 @@
+//! What the `cd`s of a line say of the folder its commands run in where the hook cannot place it,
+//! for the guards that judge a path there by its name.
+//!
+//! [`Scope`] follows the folder as far as the hook can. Past that, the words of the `cd` still say
+//! something: a loop spells out each folder it goes into (`for d in app site; do cd "$d"`), and a
+//! variable nothing sets, or a script's own folder, names none by itself ([`LineNames`]).
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use crate::context::shell::SimpleCommand;
+use crate::gates::secretpath;
+use crate::gates::targets::{self, Scope};
+use crate::gates::unknowns::{LineNames, UNSET};
+
+/// Most folders a `cd` may go into, each judged by itself; past it the names in them are not read.
+const MAX_FOLDERS: usize = 32;
+
+/// Where a command runs, beside what its [`Scope`] says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Folder {
+    /// Where its scope has it, or anywhere when that does not know.
+    #[default]
+    Placed,
+    /// In one of these, which the line spells out or a pattern of it matches.
+    Among(Vec<PathBuf>),
+    /// Below a part that names nothing by itself: what the line spells after it, `src` for
+    /// `cd "$PKG_DIR"/src`.
+    Unset(PathBuf),
+    /// Anywhere: a substitution may print any folder, and a `..` after a part that is not there
+    /// may lead to one.
+    Anywhere,
+}
+
+/// What a guard keeps for each folder of a line, as its `cd`s go: a subshell leaves the one the
+/// line had before it (`(cd "$D" && make); cat x`).
+#[derive(Debug, Default)]
+pub(crate) struct ByCd<T> {
+    after: HashMap<usize, T>,
+    /// For the `cd` seen last, which its scope has not taken yet.
+    next: T,
+}
+
+impl<T: Clone + Default> ByCd<T> {
+    /// What holds for a command that sees `scope`.
+    pub(crate) fn at(&mut self, scope: &Scope) -> T {
+        let next = &self.next;
+        let after = self.after.entry(scope.moved());
+        after.or_insert_with(|| next.clone()).clone()
+    }
+
+    /// What holds after the `cd`, `pushd` or `popd` the guard is at.
+    pub(crate) fn then(&mut self, state: T) {
+        self.next = state;
+    }
+}
+
+/// Where the `cd` or `pushd` `cmd`, which sees `scope` and runs in `from`, goes. `holds` says of a
+/// folder the line spells whether a name in it the hook does not know may be a guarded one
+/// (`~/.claude/plugins/data/"$D"`): there it is any.
+pub(crate) fn folder_after(
+    cmd: &SimpleCommand,
+    scope: &Scope,
+    names: &LineNames,
+    from: &Folder,
+    holds: &dyn Fn(&Path) -> bool,
+) -> Folder {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let target = args
+        .iter()
+        .find(|w| !w.text.starts_with('-') || w.text == "-");
+    let Some(target) = target.filter(|w| w.text != "-") else {
+        return Folder::Placed;
+    };
+    let known = |spelled: &str| secretpath::known_in(scope, spelled);
+    if let Some(read) = names.unset_parts(&target.text, &known) {
+        let guarded = read.iter().any(|text| {
+            let (spelled, _) = text.split_once(UNSET).unwrap_or((text, ""));
+            let folder = spelled.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let folder = crate::context::shell::Word::spelled(folder);
+            !folder.text.is_empty()
+                && scope.texts(&folder).iter().any(|text| {
+                    let path = targets::absolute(&text.text, scope.dir.as_deref());
+                    path.is_some_and(|path| holds(&path))
+                })
+        });
+        return match guarded {
+            true => Folder::Anywhere,
+            false => Folder::Unset(
+                read.first()
+                    .map_or_else(PathBuf::new, |text| after_unset(text)),
+            ),
+        };
+    }
+    let texts = scope.texts(target);
+    let filled = |text: &targets::Text| text.empty.is_empty() && text.any.is_empty();
+    if texts.is_empty() || !texts.iter().all(filled) {
+        return Folder::Anywhere;
+    }
+    let rooted = |text: &targets::Text| Path::new(&text.text).has_root();
+    let relative = !texts.iter().all(rooted);
+    let steps_back = || scope.landings(target).iter().any(|l| l.is_unknown());
+    let from: Vec<PathBuf> = match from {
+        Folder::Unset(tail) if relative => {
+            let tail = tail.join(&texts[0].text);
+            let one = texts.len() == 1 && !texts[0].pattern;
+            return Folder::Unset(match one {
+                true => folded(&tail),
+                false => PathBuf::new(),
+            });
+        }
+        Folder::Anywhere if relative => return Folder::Anywhere,
+        Folder::Among(folders) => folders.clone(),
+        Folder::Placed if relative && scope.unplaced_dir() => return Folder::Anywhere,
+        _ if steps_back() => return Folder::Anywhere,
+        _ if texts.len() == 1 && !texts[0].pattern => return Folder::Placed,
+        _ => scope.dir.iter().cloned().collect(),
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in &from {
+        for text in &texts {
+            let paths = match text.pattern {
+                true => targets::matches(&text.text, Some(dir)),
+                false => targets::absolute(&text.text, Some(dir))
+                    .into_iter()
+                    .collect(),
+            };
+            for path in paths {
+                let folder = !text.pattern || crate::localfs::is_dir(&path);
+                if folder && !found.contains(&path) {
+                    found.push(path);
+                }
+            }
+            if found.len() > MAX_FOLDERS {
+                return Folder::Unset(PathBuf::new());
+            }
+        }
+    }
+    if !found.is_empty() {
+        return Folder::Among(found);
+    }
+    // A pattern that matches nothing: in a folder that is there no folder of ours, in one the line
+    // is yet to make (`ln -s ~/x m && for d in m/*`) any.
+    let there = |text: &targets::Text| {
+        let spelled = text.text.split(['*', '?', '[']).next().unwrap_or_default();
+        let folder = spelled.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let mut paths = from.iter().map(|dir| match folder {
+            "" if !Path::new(&text.text).has_root() => dir.clone(),
+            folder => dir.join(folder),
+        });
+        paths.all(crate::localfs::is_dir)
+    };
+    match texts.iter().all(there) {
+        true => Folder::Unset(PathBuf::new()),
+        false => Folder::Anywhere,
+    }
+}
+
+/// What `text` spells after its last part that holds an [`UNSET`] one, `..` folded as text.
+fn after_unset(text: &str) -> PathBuf {
+    let after = match text.rfind(UNSET) {
+        Some(at) => text[at..].split_once('/').map_or("", |(_, rest)| rest),
+        None => text,
+    };
+    folded(Path::new(after))
+}
+
+/// `path` with its `..` folded as text; one above where it starts leads to a folder that is named by
+/// nothing either.
+fn folded(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `scope` with its command in `dir`, a folder [`Folder::Among`] names.
+pub(crate) fn scope_in<'a>(scope: &Scope<'a>, dir: &Path) -> Scope<'a> {
+    let mut placed = scope.clone();
+    placed.place_in(dir);
+    placed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::shell;
+
+    /// Where the line's last command runs, `{t}` its folder, `sub` and `lib` the ones in it.
+    fn last(t: &Path, line: &str) -> Folder {
+        let env = |_: &str| None;
+        let parsed = shell::parse(line);
+        let names = LineNames::of(&parsed);
+        let start = Scope::new(&env, Some(Path::new("/home/u")), Some(t), t, false);
+        let mut cds: ByCd<Folder> = ByCd::default();
+        let mut found = Folder::default();
+        targets::walk(&parsed, start, &mut |cmd, _, scope| {
+            found = cds.at(scope);
+            match cmd.program().as_str() {
+                "cd" | "pushd" => {
+                    let guarded = |path: &Path| path.ends_with("data");
+                    cds.then(folder_after(cmd, scope, &names, &found, &guarded));
+                }
+                "popd" => cds.then(Folder::default()),
+                _ => {}
+            }
+        });
+        found
+    }
+
+    #[test]
+    fn a_cd_says_what_it_can_of_a_folder_the_hook_cannot_place() {
+        let t = std::env::temp_dir().join(format!("sas-cds-{}", std::process::id()));
+        for name in ["sub/x", "lib/x"] {
+            std::fs::create_dir_all(t.join(name)).unwrap();
+        }
+        let t = std::fs::canonicalize(&t).unwrap();
+        let unset = |tail: &str| Folder::Unset(PathBuf::from(tail));
+        let among = |names: &[&str]| Folder::Among(names.iter().map(|n| t.join(n)).collect());
+        let mut wrong = Vec::new();
+        for (line, want) in [
+            ("cd sub && x", Folder::Placed),
+            ("cd \"$SG_U\" && x", unset("")),
+            ("cd \"$SG_U/a/b\" && x", unset("a/b")),
+            ("cd \"$SG_U/a\" && cd b && x", unset("a/b")),
+            ("cd \"$SG_U/a\" && cd .. && x", unset("")),
+            ("cd \"$SG_U\" && cd sub/../../c && x", unset("c")),
+            ("cd \"$(dirname \"$0\")/..\" && x", unset("")),
+            (
+                "cd \"$(git rev-parse --show-toplevel)\" && x",
+                Folder::Placed,
+            ),
+            ("cd /srv/data/\"$SG_U\" && x", Folder::Anywhere),
+            ("cd \"$(cat d.txt)\" && x", Folder::Anywhere),
+            ("cd \"$(cat d.txt)\" && cd sub && x", Folder::Anywhere),
+            ("cd \"$(cat d.txt)\" && cd /srv && x", Folder::Placed),
+            ("(cd \"$(cat d.txt)\" && ls); x", Folder::Placed),
+            ("cd \"$(cat d.txt)\"; (cd \"$SG_U\"); x", Folder::Anywhere),
+            ("pushd \"$SG_U\"; popd; x", Folder::Placed),
+            (
+                "for d in sub lib; do cd \"$d\" && x; done",
+                among(&["sub", "lib"]),
+            ),
+            (
+                "for d in */; do cd \"$d\" && x; done",
+                among(&["lib", "sub"]),
+            ),
+            ("for d in no*/; do cd \"$d\" && x; done", unset("")),
+            ("for d in new/*; do cd \"$d\" && x; done", Folder::Anywhere),
+        ] {
+            let got = last(&t, line);
+            let sorted = |folder: &Folder| match folder {
+                Folder::Among(dirs) => {
+                    let mut dirs: Vec<PathBuf> = dirs.iter().map(|d| folded(d)).collect();
+                    dirs.sort();
+                    Folder::Among(dirs)
+                }
+                other => other.clone(),
+            };
+            if sorted(&got) != sorted(&want) {
+                wrong.push(format!("{line}: {got:?}, not {want:?}"));
+            }
+        }
+        std::fs::remove_dir_all(&t).unwrap();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+}

@@ -941,11 +941,17 @@ thread_local! {
     static LOOKUPS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// [`resolved_prefix`] was asked for more than [`MAX_RESOLVED`] paths.
     static LOOKUPS_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What [`resolved_prefix`] found for each path while a [`Lookups`] lives: a path read again,
+    /// by another word or another reading of the temporary folder, costs no lookup.
+    static FOUND: std::cell::RefCell<Found> = std::cell::RefCell::new(Found::new());
 }
 
-/// While it lives, [`resolved_prefix`] reads at most [`MAX_RESOLVED`] paths; past them it reads
-/// each as spelled and [`lookups_spent`] says so, for the guard to find the line too complex.
-/// Entered while another lives, it shares that one's count.
+/// Each path [`resolved_prefix`] looked up, with what it found.
+type Found = std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>>;
+
+/// While it lives, [`resolved_prefix`] reads at most [`MAX_RESOLVED`] paths, each once; past them
+/// it reads each as spelled and [`lookups_spent`] says so, for the guard to find the line too
+/// complex. Entered while another lives, it shares that one's count.
 pub(crate) struct Lookups(Option<(Option<usize>, bool)>);
 
 impl Lookups {
@@ -955,6 +961,7 @@ impl Lookups {
         }
         let before = (None, LOOKUPS_SPENT.with(|spent| spent.replace(false)));
         LOOKUPS_LEFT.with(|left| left.set(Some(MAX_RESOLVED)));
+        FOUND.with(|found| found.borrow_mut().clear());
         Lookups(Some(before))
     }
 }
@@ -964,6 +971,7 @@ impl Drop for Lookups {
         if let Some((left, spent)) = self.0 {
             LOOKUPS_LEFT.with(|cell| cell.set(left));
             LOOKUPS_SPENT.with(|cell| cell.set(spent));
+            FOUND.with(|found| found.borrow_mut().clear());
         }
     }
 }
@@ -986,11 +994,16 @@ pub(crate) fn leave_unread() {
 /// counts. The longest part is found by halving, so a long path costs a few lookups. `None` for a
 /// relative path, and when it reads the same as `path`.
 pub(crate) fn resolved_prefix(path: &Path) -> Option<std::path::PathBuf> {
-    use std::path::{Component, PathBuf};
     #[cfg(test)]
     RESOLVED.with(|n| n.set(n.get() + 1));
     if !path.has_root() {
         return None;
+    }
+    let counted = LOOKUPS_LEFT.with(std::cell::Cell::get).is_some();
+    if counted {
+        if let Some(found) = FOUND.with(|found| found.borrow().get(path).cloned()) {
+            return found;
+        }
     }
     match LOOKUPS_LEFT.with(std::cell::Cell::get) {
         Some(0) => {
@@ -1000,6 +1013,16 @@ pub(crate) fn resolved_prefix(path: &Path) -> Option<std::path::PathBuf> {
         Some(left) => LOOKUPS_LEFT.with(|cell| cell.set(Some(left - 1))),
         None => {}
     }
+    let found = looked_up(path);
+    if counted {
+        FOUND.with(|cell| cell.borrow_mut().insert(path.to_path_buf(), found.clone()));
+    }
+    found
+}
+
+/// [`resolved_prefix`] of the absolute `path`, looked up.
+fn looked_up(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
     let parts: Vec<Component> = path.components().collect();
     let root = parts
         .iter()
@@ -1372,6 +1395,9 @@ pub(crate) fn expansion_at(text: &str) -> Option<&str> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Made {
     links: crate::gates::targets::LineLinks,
+    /// The line runs `ln` or names symlink in code: a link it makes where it does not say is its
+    /// own, not one an archive or a clone may hold.
+    own: bool,
 }
 
 impl Made {
@@ -1382,8 +1408,24 @@ impl Made {
         let homes = targets::session_homes();
         let home = homes.first().map(std::path::PathBuf::as_path);
         let start = targets::Scope::new(&env, home, None, cwd, false);
+        let words = parsed.commands.iter().flat_map(|cmd| &cmd.words);
+        let mut texts = words.map(|word| &word.text).chain(&parsed.stdin_code);
+        let own = |text: &String| {
+            let name = crate::context::shell::base_name(text);
+            matches!(name.as_str(), "ln" | "gln") || text.contains("symlink")
+        };
         Made {
             links: targets::line_links(parsed, &start),
+            own: texts.any(own),
+        }
+    }
+
+    /// What a command finds of it that `links` has reached: what one that starts only once this one
+    /// has ended makes leads it nowhere.
+    pub(crate) fn by_then(&self, links: &crate::gates::targets::LinksByThen) -> Made {
+        Made {
+            links: links.now().clone(),
+            own: self.own,
         }
     }
 
@@ -1392,6 +1434,11 @@ impl Made {
     /// line may make a link, a link the line makes or re-points, or in a pattern a part that may
     /// match one. `None` when there is none, or nothing follows it.
     pub(crate) fn rest(&self, path: &Path) -> Option<std::path::PathBuf> {
+        self.rest_of(path).map(|made| made.rest)
+    }
+
+    /// [`Made::rest`], with the part it follows.
+    pub(crate) fn rest_of(&self, path: &Path) -> Option<MadeRest> {
         use crate::gates::targets;
         if !self.links.makes {
             return None;
@@ -1400,12 +1447,31 @@ impl Made {
         let text = targets::Text {
             pattern: targets::is_pattern(&spelled),
             text: spelled,
-            empty: Vec::new(),
+            ..targets::Text::default()
         };
         let part = text.made_part(None, &self.links)?;
-        let rest = path.strip_prefix(&part).ok()?;
-        (!rest.as_os_str().is_empty()).then(|| rest.to_path_buf())
+        let rest = path.strip_prefix(&part).ok()?.to_path_buf();
+        let link = || crate::localfs::symlink_metadata(&part).is_ok_and(|m| m.is_symlink());
+        let named = self.links.made.contains(&part) || link();
+        (!rest.as_os_str().is_empty()).then_some(MadeRest {
+            rest,
+            part,
+            named,
+            own: named || self.own,
+        })
     }
+}
+
+/// The rest of a path after a part the line may make ([`Made::rest_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MadeRest {
+    pub(crate) rest: std::path::PathBuf,
+    /// That part, with the folders before it.
+    pub(crate) part: std::path::PathBuf,
+    /// It is a link the line names (what `ln` makes, a copy or move of one), or one that is there.
+    pub(crate) named: bool,
+    /// It may be a link the line itself makes, not one only an archive or a clone may hold.
+    pub(crate) own: bool,
 }
 
 /// Whether `name`, the last part of a word (lowercase), could name a file the secret-read guard
@@ -1626,19 +1692,21 @@ mod tests {
         }
         assert_eq!(resolved_prefix(Path::new("link/x")), None);
         let lookups = Lookups::enter();
-        let path = base.join("link/key");
-        for _ in 0..MAX_RESOLVED {
-            assert!(resolved_prefix(&path).is_some());
+        let path = |n: usize| base.join(format!("link/key{n}"));
+        for n in 0..MAX_RESOLVED {
+            assert!(resolved_prefix(&path(n)).is_some());
         }
+        // A path read again costs no lookup.
+        assert!(resolved_prefix(&path(0)).is_some());
         assert!(!lookups_spent());
         {
             let _nested = Lookups::enter();
-            assert_eq!(resolved_prefix(&path), None);
+            assert_eq!(resolved_prefix(&path(MAX_RESOLVED)), None);
         }
         assert!(lookups_spent());
         drop(lookups);
         assert!(!lookups_spent());
-        assert!(resolved_prefix(&path).is_some());
+        assert!(resolved_prefix(&path(MAX_RESOLVED)).is_some());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

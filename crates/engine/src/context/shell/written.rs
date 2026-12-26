@@ -598,6 +598,16 @@ impl Parsed {
 }
 
 impl Parsed {
+    /// What each shell on the line runs, as [`executed`] records it: the name of the file it is
+    /// given (`sh x.sh`, `bash < x.sh`), or the text of the commands that write the pipe it reads
+    /// (`cat x.sh | sh`), blank for a pipe that only a redirect writes (`<x.sh | sh`).
+    pub fn shell_runs(&self) -> impl Iterator<Item = &str> + '_ {
+        self.runs
+            .iter()
+            .filter(|run| run.by == By::Shell)
+            .filter_map(|run| run.what.as_deref())
+    }
+
     /// Whether no shell runs a file on the line, and each that runs by itself is one of `files`.
     pub fn runs_only_code(&self, files: &[&str]) -> bool {
         let written = |name: String| files.iter().any(|file| base_name(file) == name);

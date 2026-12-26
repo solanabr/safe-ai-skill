@@ -35,7 +35,9 @@ use serde_yaml::Value;
 use crate::context::shell::{self, base_name, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::sshdir::{self, WordFor};
 use crate::gates::targets::LineLinks;
+use crate::gates::unknowns::{self, LineNames};
 use crate::gates::{credpaths, secretpath, targets};
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
@@ -207,12 +209,22 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     let parsed = shell::parse(command);
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
-    let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, true);
+    let home = homes.first().map(PathBuf::as_path);
+    let root = crate::gates::envread::session_root(cwd);
+    let start = targets::Scope::new(&env, home, root.as_deref(), cwd, true);
     let links_may = targets::may_make_links(&parsed);
-    let links = match links_may {
-        true => targets::line_links(&parsed, &start),
-        false => LineLinks::default(),
+    // Below Medium, what an archive or a clone makes is taken for the folders and files it most
+    // often is.
+    let own = match links_may && tier < Tier::Medium {
+        true => sshdir::own_links(&parsed, &start),
+        false => None,
     };
+    let links = match (own, links_may) {
+        (Some(own), _) => own,
+        (None, true) => targets::line_links(&parsed, &start),
+        (None, false) => LineLinks::default(),
+    };
+    let names = LineNames::of(&parsed);
     // Where a relative host path may be after a `cd` the hook cannot place.
     let worst: Vec<PathBuf> = homes
         .iter()
@@ -224,7 +236,10 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         links: &links,
         links_may,
         worst: &worst,
+        root: root.as_deref(),
+        names: &names,
         unplaced: false,
+        below: None,
     }];
     let mut found = Findings::default();
     let mut what = "container run";
@@ -778,7 +793,8 @@ fn expand_home(raw: &str) -> String {
 /// and as the system resolves it, whatever the options say: `-P` anywhere in an option cluster is
 /// physical in bash, zsh, dash and ksh, zsh takes it over a later `-L`, and bash and zsh fall back
 /// to the physical place where the text names none. An option word is never the directory. A folder
-/// the hook cannot place is marked so.
+/// the hook cannot place is marked so, unless its unknown parts name nothing by themselves
+/// ([`Here::below`]).
 fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> {
     let mut options = true;
     let mut named = Vec::new();
@@ -805,19 +821,21 @@ fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> 
     for here in dirs {
         let dir = &here.dir;
         // Its variables as the line has them there (`cd "$TMPDIR"/link/..`).
-        let texts = targets::Scope::new(&env, home, None, dir, false).texts(to);
-        // A substitution the hook cannot run, or a variable nothing it knows sets: the folder
-        // cannot be placed.
+        let scope = targets::Scope::new(&env, home, here.root, dir, false);
+        let texts = scope.texts(to);
         if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
-            match out.iter_mut().find(|h| h.dir == *dir) {
-                Some(known) => known.unplaced = true,
-                None => out.push(Here {
-                    dir: dir.clone(),
-                    links: here.links,
-                    links_may: here.links_may,
-                    worst: here.worst,
-                    unplaced: true,
-                }),
+            let known = |spelled: &str| secretpath::known_in(&scope, spelled);
+            match here.names.unset_parts(&to.text, &known) {
+                // A variable nothing sets, a script's own folder: what is spelled out below it
+                // counts.
+                Some(read) if !here.unplaced => {
+                    for text in read {
+                        enter(&mut out, here, dir, false, Some(past_unset(&text)));
+                    }
+                }
+                // A substitution the hook cannot run, or a variable set from one: the folder cannot
+                // be placed.
+                _ => enter(&mut out, here, dir, true, None),
             }
             continue;
         }
@@ -838,21 +856,58 @@ fn cd_dirs<'a>(cmd: &SimpleCommand, dirs: &[Here<'a>]) -> Option<Vec<Here<'a>>> 
                 || (here.links_may && unknown)
                 || over_cap
                 || (here.unplaced && !Path::new(&spelled).has_root());
+            // From below a folder that names nothing, a relative one is still below it.
+            let rooted = Path::new(&spelled).has_root();
+            let under = here.below.as_ref().filter(|_| !rooted);
+            let under = under.map(|under| below(&under.join(&spelled)));
             for place in std::iter::once(lexical(&path)).chain(physical) {
-                match out.iter_mut().find(|h| h.dir == place) {
-                    Some(known) => known.unplaced |= unplaced,
-                    None => out.push(Here {
-                        dir: place,
-                        links: here.links,
-                        links_may: here.links_may,
-                        worst: here.worst,
-                        unplaced,
-                    }),
-                }
+                enter(&mut out, here, &place, unplaced, under.clone());
             }
         }
     }
     Some(out)
+}
+
+/// Take `dir` into `out`, the folders a command may run in, as entered from `here`.
+fn enter<'a>(
+    out: &mut Vec<Here<'a>>,
+    here: &Here<'a>,
+    dir: &Path,
+    unplaced: bool,
+    below: Option<PathBuf>,
+) {
+    match out.iter_mut().find(|h| h.dir == *dir && h.below == below) {
+        Some(known) => known.unplaced |= unplaced,
+        None => out.push(Here {
+            unplaced,
+            below,
+            ..here.at(dir)
+        }),
+    }
+}
+
+/// What `text` ([`LineNames::unset_parts`]) spells out after its last part that names nothing.
+fn past_unset(text: &str) -> PathBuf {
+    let after = text.rsplit(unknowns::UNSET).next().unwrap_or_default();
+    below(Path::new(
+        after.split_once('/').map_or("", |(_, rest)| rest),
+    ))
+}
+
+/// `rest`, a path below a folder that names nothing, with its `.` and `..` folded: one that steps
+/// out of that folder names nothing either.
+fn below(rest: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in rest.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Where a command of the line runs, and what the line does to the links its host paths may go
@@ -867,9 +922,17 @@ struct Here<'a> {
     /// The folders a command may be in when a `cd` cannot be placed: the homes, the project and
     /// `/`.
     worst: &'a [PathBuf],
+    /// The project root, which `$(git rev-parse --show-toplevel)` prints.
+    root: Option<&'a Path>,
+    /// What the variables of the line may name.
+    names: &'a LineNames,
     /// The folder cannot be placed ([`cd_dirs`]): a relative host path counts by name in each of
     /// [`Here::worst`].
     unplaced: bool,
+    /// Where it is below a folder that names nothing by itself (`cd "$APP"`,
+    /// `cd "$(dirname "$0")"`): a host path in it counts by what is spelled out below that folder.
+    /// `dir` is then where the line was before, where a compose file is looked for.
+    below: Option<PathBuf>,
 }
 
 impl<'a> Here<'a> {
@@ -880,7 +943,10 @@ impl<'a> Here<'a> {
             links: self.links,
             links_may: self.links_may,
             worst: self.worst,
+            root: self.root,
+            names: self.names,
             unplaced: false,
+            below: None,
         }
     }
 }
@@ -925,13 +991,31 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
         true => raw.to_string(),
         false => lexical(&dir.join(raw)).to_string_lossy().into_owned(),
     };
-    let mut risk = place_risk(raw, &full);
     // As the line's commands see it: `~`, `$HOME`, `$PWD` (where the line is by then) and the
     // temporary folder's variables filled in.
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
-    let scope = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, dir, false);
-    for text in scope.texts(&Word::spelled(raw)) {
+    let home = homes.first().map(PathBuf::as_path);
+    let scope = targets::Scope::new(&env, home, here.root, dir, false);
+    let word = Word::spelled(raw);
+    if let Some(under) = &here.below {
+        let rests = in_folder(raw, rooted, &scope, dir);
+        if !rests.is_empty() {
+            let places = rests.iter().map(|rest| below(&under.join(rest)));
+            let spelled = places.filter(|place| !place.as_os_str().is_empty());
+            let in_homes = spelled.flat_map(|place| homes.iter().map(move |h| h.join(&place)));
+            return in_homes.fold(None, |risk, place| {
+                stricter(risk, place_risk(raw, &place.to_string_lossy()))
+            });
+        }
+    }
+    let mut risk = place_risk(raw, &full);
+    let mut texts = scope.texts(&word);
+    // An unset variable reads as empty, which says something only beside text.
+    if sshdir::says_nothing(&word, &scope, here.names) {
+        texts.retain(|text| text.empty.is_empty());
+    }
+    for text in texts {
         let path = match Path::new(&text.text).has_root() {
             true => PathBuf::from(&text.text),
             false => dir.join(&text.text),
@@ -990,15 +1074,54 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
         }
     }
     // A part the hook cannot fill in may be any name: `~/$d` may be `~/.ssh`, and `"$UNSET"/.ssh`
-    // any home's.
-    let word = Word::spelled(raw);
-    for place in crate::gates::sshdir::unknown_places(&word, true, &scope, &homes, here.worst) {
+    // any home's. `"$ROOT/$DIR"` and `~/$DIR` name neither.
+    let folder = WordFor::Folder { named: false };
+    let unknown = sshdir::unknown_places(&word, folder, &scope, &homes, here.worst, here.names);
+    for place in unknown {
         risk = stricter(risk, place_risk(raw, &place.to_string_lossy()));
-        if let Ok(real) = crate::localfs::canonicalize(&place) {
+        // Through a link that is there: `"$TMPDIR"/sshl/$d`.
+        if let Some(real) = sshdir::resolved(&place) {
             risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
         }
     }
+    // A store spelled out after parts that name nothing is that store: `"$A/$B"/.aws`.
+    let known = |spelled: &str| secretpath::known_in(&scope, spelled);
+    for text in here.names.unset_parts(raw, &known).into_iter().flatten() {
+        let rest = past_unset(&text);
+        let stores = homes.iter().map(|home| home.join(&rest));
+        let spelled =
+            |store: &PathBuf| !rest.as_os_str().is_empty() && credpaths::is_credential(store);
+        for store in stores.filter(spelled) {
+            risk = stricter(risk, place_risk(raw, &store.to_string_lossy()));
+        }
+    }
     risk
+}
+
+/// What the host path `raw` names in `dir`, the folder the command runs in, when it is relative or
+/// spelled from that folder, however it is: `-v "$PWD":/app`, `"$(pwd -P)"`, `` `pwd` ``,
+/// `"${PWD%/}"/x`. An empty one is the folder itself. A path spelled out (`~`, `/x`) is where it says,
+/// wherever the command runs.
+fn in_folder(raw: &str, rooted: bool, scope: &targets::Scope, dir: &Path) -> Vec<String> {
+    if !rooted {
+        return vec![raw.to_string()];
+    }
+    const HERE: &[&str] = &["PWD", "pwd", "realpath .", "readlink -f ."];
+    if !HERE.iter().any(|here| raw.contains(here)) {
+        return Vec::new();
+    }
+    let real = crate::localfs::canonicalize(dir).ok();
+    let folders: Vec<PathBuf> = [Some(dir.to_path_buf()), real]
+        .into_iter()
+        .flatten()
+        .collect();
+    let texts = scope.texts(&Word::spelled(raw));
+    let rest = |text: &targets::Text| {
+        let path = Path::new(&text.text);
+        let mut rests = folders.iter().filter_map(|dir| path.strip_prefix(dir).ok());
+        rests.next().map(|rest| rest.to_string_lossy().into_owned())
+    };
+    texts.iter().filter_map(rest).collect()
 }
 
 /// What follows the first part of `text`, for a command running in `dir`, that the line makes or
@@ -1329,6 +1452,46 @@ mod tests {
 
     fn d(cmd: &str, tier: Tier) -> Option<Verdict> {
         decide(cmd, Path::new("/tmp/proj"), &Policy::default(), tier)
+    }
+
+    /// A folder a `cd` names by nothing the hook knows is no home, and what is spelled out below it
+    /// counts; one that may be any folder still counts at its worst.
+    #[test]
+    fn a_cd_that_names_nothing_leaves_a_mount_by_what_is_spelled_out() {
+        for tier in [Tier::Relaxed, Tier::High] {
+            for line in [
+                "cd \"$SAS_APP\" && docker run -v \"$PWD\":/w img",
+                "cd \"$SAS_APP\" && docker run -v \"$(pwd)\"/data:/w img",
+                "cd \"$SAS_APP\" && cd .. && docker run -v \"$PWD\":/w img",
+                "cd \"$(dirname \"$0\")/..\" && docker run -v \"$PWD\":/w img",
+                "cd \"$(git rev-parse --show-toplevel)\" && docker run -v \"$PWD\":/w img",
+                "for d in app site; do (cd \"$d\" && docker run -v \"$PWD\":/w img); done",
+                "D=$(cd \"$(dirname \"$0\")\" && pwd); docker run -v \"$D\":/w img",
+            ] {
+                assert!(d(line, tier).is_none(), "{tier:?}: {line}");
+            }
+            for line in [
+                "cd \"$SAS_APP\" && docker run -v \"$PWD\"/.ssh:/k img",
+                "cd \"$SAS_APP/.ssh\" && docker run -v \"$PWD\":/k img",
+                "cd \"$SAS_APP\" && cd .ssh && docker run -v .:/k img",
+                "cd \"$(cat dir.txt)\" && docker run -v .:/w img",
+                "cd \"$SAS_APP\" && docker run -v ~/.ssh:/k img",
+                "cd \"$SAS_APP\" && docker run -v /:/w img",
+            ] {
+                assert!(d(line, tier).is_some(), "{tier:?}: {line}");
+            }
+            // The home spelled out is the home, also for a session that started in it.
+            let homes = targets::session_homes();
+            for home in &homes {
+                for line in [
+                    "cd \"$SAS_APP\" && docker run -v ~:/w img",
+                    "cd \"$SAS_APP\" && docker run -v \"$HOME\":/w img",
+                ] {
+                    let verdict = decide(line, home, &Policy::default(), tier);
+                    assert!(verdict.is_some(), "{tier:?}: {line} in the home");
+                }
+            }
+        }
     }
 
     #[test]

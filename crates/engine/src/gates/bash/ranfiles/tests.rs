@@ -109,11 +109,11 @@ fn escapes_that_end_a_string_are_kept_until_its_value_is_read() {
 fn a_string_over_lines_is_put_on_one() {
     assert_eq!(
         flattened("x = '''a\n\"b\"\n'''\ny = 1", Kind::Python),
-        "x = '''a\u{E004}\u{E001}b\u{E001}\u{E004}'''\ny = 1"
+        "x = '''a\u{E006}\u{E001}b\u{E001}\u{E006}'''\ny = 1"
     );
     assert_eq!(
         flattened("t = `a\n${b\n}c\n`;\nd", Kind::Node),
-        "t = `a\u{E004}${b\n}c\u{E004}`;\nd"
+        "t = `a\u{E006}${b\n}c\u{E006}`;\nd"
     );
     assert_eq!(flattened("# '''\nx = 1", Kind::Python), "# '''\nx = 1");
 }
@@ -1400,6 +1400,75 @@ fn a_wallet_read_through_another_spelling_is_followed() {
     );
 }
 
+/// The path of the wallet is none of its key: told in a message or a record, or kept in a variable,
+/// it shows nothing. What reads the file on the way does, also by a name the code gives a reader,
+/// and so does a check the code replaces.
+#[test]
+fn the_path_of_the_wallet_told_shows_none_of_its_key() {
+    let path = "~/.config/solana/id.json";
+    let js = "const fs=require(\"fs\"),os=require(\"os\");\n\
+              const { Keypair } = require('@solana/web3.js');\n\
+              const p = os.homedir() + '/.config/solana/id.json';\n";
+    let py = "import os, sys, json, logging\nfrom pathlib import Path\n\
+              p = os.path.expanduser('~/.config/solana/id.json')\n";
+    let load = "Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(p, 'utf8'))))";
+    let kept = |python: bool, then: &str| {
+        let code = format!("{}{then}\n", if python { py } else { js });
+        typed_keypair_kept(&code, path, python, Path::new("."), &Policy::default())
+    };
+    for then in [
+        "console.log('Using wallet:', p);",
+        "console.log(fs.existsSync(p), p);",
+        "if (!fs.existsSync(p)) throw new Error(`Wallet not found: ${p}`);",
+        "const note = `wallet ${p}`;\nconsole.error(note);",
+        "fs.writeFileSync('d.json', JSON.stringify({ wallet: p }));",
+        "process.stderr.write('reading ' + p + '\\n');",
+    ] {
+        assert!(kept(false, then), "{then}");
+        let signs = format!("let payer;\ntry {{ payer = {load}; }} catch (e) {{ console.error('cannot read ' + p); }}\n{then}");
+        assert!(kept(false, &signs), "{signs}");
+    }
+    for then in [
+        "print(f'using {p}')",
+        "sys.exit(f'no wallet at {p}')",
+        "raise FileNotFoundError(p)",
+        "assert os.path.exists(p), f'no wallet at {p}'",
+        "logging.info('wallet %s', p)",
+        "json.dump({'wallet': p}, open('d.json', 'w'))",
+        "print((Path.home() / '.config/solana/id.json').is_file())",
+    ] {
+        assert!(kept(true, then), "{then}");
+    }
+    for then in [
+        "console.log(fs.readFileSync(p, 'utf8'));",
+        "console.log('Using', p, fs.readFileSync(p, 'utf8'));",
+        "const log = fs.readFileSync;\nconsole.log(log(p));",
+        "console.log = (f) => process.stdout.write(fs.readFileSync(f));\nconsole.log(p);",
+        "function show(x) { console.log(x); }\nshow(fs.readFileSync(p, 'utf8'));",
+        "function read(f) { return fs.readFileSync(f, 'utf8'); }\nconst t = read(p);\nconsole.log(t);",
+        "fs.readFile(p, 'utf8', (e, d) => console.log(d));",
+        "upload(p);",
+        "const note = fs.readFileSync(p, 'utf8') + p;\nconsole.log(note);",
+        "fs.existsSync = fs.readFileSync;\nconsole.log(fs.existsSync(p).toString());",
+    ] {
+        assert!(!kept(false, then), "{then}");
+    }
+    for then in [
+        "print(p, open(p).read())",
+        "print(Path(p).read_text())",
+        "q = Path(p)\nprint(q.read_text())",
+        "print(Path('~/.config/solana/id.json').expanduser().read_text())",
+        "print(p, Path(p).expanduser().resolve().open().read())",
+        "print(Path.home().joinpath('.config', 'solana', 'id.json').read_text())",
+        "with open(p) as f:\n    print(f.read())",
+        "for line in open(p):\n    print(line)",
+        "print = lambda f: sys.stdout.write(open(f).read())\nprint(p)",
+        "Path.is_file = Path.read_text\nprint((Path.home() / '.config/solana/id.json').is_file())",
+    ] {
+        assert!(!kept(true, then), "{then}");
+    }
+}
+
 /// Code that may make at run time the names a loader or a signing call is called by gets no
 /// loader or signing exemption: a string run as code, a field set by a computed name, a module
 /// swapped. Its own data set by a computed key, a regular expression compiled or a program run
@@ -1731,5 +1800,558 @@ fn code_on_a_test_cluster_or_that_only_reads_is_not() {
         "const c = new Connection(clusterApiUrl(\"mainnet-beta\"));\nload(\"valid.json\");",
     ] {
         assert_eq!(mainnet_signer(text), None, "{text}");
+    }
+}
+
+/// What Python and Node code typed on a line starts, as the lines a shell would be given to run the
+/// same: a part the code computes is a name nothing sets.
+#[test]
+fn what_typed_code_starts_is_the_line_that_runs_the_same() {
+    let part = crate::gates::codeuse::CODE_PART;
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        (
+            r#"python3 -c "import os; os.system('rm -rf ~')""#,
+            vec!["rm -rf ~".into()],
+        ),
+        (
+            r#"python3 -c "import subprocess; subprocess.run(['git', 'status'])""#,
+            vec!["git status".into()],
+        ),
+        (
+            r#"python3 -c "import subprocess; subprocess.run('rm -rf ~', shell=True)""#,
+            vec!["rm -rf ~".into()],
+        ),
+        (
+            r#"python3 -c "import os, subprocess; subprocess.run(['rm', '-rf', os.path.expanduser('~')])""#,
+            vec!["rm -rf ~".into()],
+        ),
+        (
+            r#"python3 -c "import os, sys; os.system('rm -rf ' + sys.argv[1] + '/*')""#,
+            vec![format!("rm -rf {part}/*")],
+        ),
+        (
+            r#"python3 -c "import os; d = input(); os.system(f'rm -rf {d}/*')""#,
+            vec![format!("rm -rf {part}/*")],
+        ),
+        (
+            r#"python3 -c "import os; os.system('rm -rf %s' % d)""#,
+            vec![format!("rm -rf {part}")],
+        ),
+        (
+            r#"python3 -c "import os; os.system('rm -rf {}'.format(d))""#,
+            vec![format!("rm -rf {part}")],
+        ),
+        // A value given by its name.
+        (
+            r#"python3 -c "import os; os.system('rm -rf {at}/{of}'.format(of='x', at='/h'))""#,
+            vec!["rm -rf /h/x".into()],
+        ),
+        (
+            r#"python3 -c "import os; os.system('rm -rf %(at)s/x' % {'at': '/h'})""#,
+            vec!["rm -rf /h/x".into()],
+        ),
+        (
+            r#"python3 -c "import os; os.system('rm -rf {at}/x'.format(**d))""#,
+            vec![format!("rm -rf {part}/x")],
+        ),
+        (
+            r#"python3 -c "import os, subprocess; H = os.path.expanduser('~'); subprocess.run(['rm', '-rf', H])""#,
+            vec!["rm -rf ~".into()],
+        ),
+        (
+            r#"python3 -c "import os, subprocess; subprocess.run(['rm', '-rf', os.environ['HOME'] + '/.claude'])""#,
+            vec!["rm -rf ~/.claude".into()],
+        ),
+        (
+            r#"node -e "require('child_process').execSync('rm -rf ~')""#,
+            vec!["rm -rf ~".into()],
+        ),
+        (
+            r#"node -e "const H = require('os').homedir(); require('child_process').execSync('rm -rf ' + H)""#,
+            vec!["rm -rf ~".into()],
+        ),
+        (
+            r#"node -e "require('child_process').spawnSync('rm', ['-rf', require('os').homedir()])""#,
+            vec!["rm -rf ~".into()],
+        ),
+        (
+            "node -e 'require(\"child_process\").execSync(`rm -rf ${d}`)'",
+            vec![format!("rm -rf {part}")],
+        ),
+        (
+            "python3 - <<'PY'\nimport os\nos.system('rm -rf ~')\nPY",
+            vec!["rm -rf ~".into()],
+        ),
+        (r#"python3 -c "print('rm -rf ~')""#, vec![]),
+        (r#"python3 -c "import os; os.system(cmd)""#, vec![]),
+        (r#"node -e "console.log('rm -rf ~')""#, vec![]),
+    ];
+    for (line, want) in cases {
+        assert_eq!(super::launched_lines(&shell::parse(line)), want, "{line}");
+    }
+}
+
+/// What each start asks of all of a script is read once for the script: reading the starts of a
+/// 2,000-step build script (`many.py`, 185 KB) takes about ten times what its 200-step head takes,
+/// as its length does, where a scan of all of it for each start took a hundred times as long. Under
+/// `SAFE_AI_SKILL_PERF` the long one must also be read within a bound, a debug build's ten times a
+/// release build's.
+#[test]
+fn a_long_scripts_starts_are_read_in_time_that_grows_as_its_length() {
+    use std::time::{Duration, Instant};
+    let script = |steps: usize| {
+        let mut body = String::from("import os, subprocess\n\n");
+        for i in 0..steps {
+            body.push_str(&format!(
+                "def step_{i}():\n    \"\"\"Step {i} of the build.\"\"\"\n    subprocess.run(['echo', 'step {i}'])\n\n"
+            ));
+        }
+        body
+    };
+    // The best of three: a run the machine holds up says nothing of the reading.
+    let read = |code: &str| {
+        (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let starts = super::programs::program_starts(code, Kind::Python);
+                assert!(!starts.is_empty());
+                started.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let (short, long) = (read(&script(200)), read(&script(2000)));
+    eprintln!("200 steps {short:?}, 2,000 steps {long:?}");
+    assert!(
+        long < short * 40 + Duration::from_millis(20),
+        "{short:?} {long:?}"
+    );
+    if std::env::var_os("SAFE_AI_SKILL_PERF").is_some() {
+        let bound = Duration::from_millis(if cfg!(debug_assertions) { 3_000 } else { 300 });
+        assert!(long < bound, "{long:?}");
+    }
+}
+
+/// A call of a function of the code's own that starts a program starts what its body starts given
+/// the call's arguments, and lists joined with `+` are one list. A function that starts nothing,
+/// one that only echoes its argument, and one that calls itself start nothing more.
+#[test]
+fn a_call_of_the_codes_own_function_starts_what_its_body_starts() {
+    let launched = |code: &str, tongue: super::Tongue| -> Vec<String> {
+        super::programs::started(code, tongue).launched.clone()
+    };
+    use super::Tongue::{Node, Python};
+    for (tongue, code, want) in [
+        (Python, "import os,subprocess\ndef run(*a): subprocess.run(a)\nrun('rm','-rf',os.environ['HOME'])\n", "rm -rf ~"),
+        (Python, "import subprocess\nfrom pathlib import Path\nRM=['rm','-rf']\nsubprocess.run(RM+[str(Path.home())])\n", "rm -rf ~"),
+        (Python, "import subprocess\ndef run(cmd):\n    subprocess.run(cmd, shell=True)\n\nrun('rm -rf ~/x')\n", "rm -rf ~/x"),
+        (Python, "import os\ndef b(c): os.system(c)\ndef a(c): b(c)\na('rm -rf ~/y')\n", "rm -rf ~/y"),
+        (Python, "import os\ndef run(c):\n    if c:\n        run(c[1:])\n    os.system(c)\nrun('rm -rf ~/z')\n", "rm -rf ~/z"),
+        (Python, "import os\ndef main():\n    run('rm -rf ~/m')\ndef run(c, check=True):\n    if check:\n        os.system(c)\nmain()\n", "rm -rf ~/m"),
+        (Node, "const cp=require('child_process'); const run=(...a)=>cp.spawnSync(a[0],a.slice(1)); run('rm','-rf',process.env.HOME)", "rm -rf ~"),
+        (Node, "const cp=require('child_process'); const H=process.env.HOME; function run(c){cp.execSync(c)}; run('rm -rf '+H)", "rm -rf ~"),
+        (Node, "const cp=require('child_process'); const b=(c)=>cp.execSync(c); const a=(c)=>b(c); a('rm -rf ~/n')", "rm -rf ~/n"),
+        (Node, "const cp=require('child_process'); function run(c){ if (c) { run(c.slice(1)); } cp.execSync(c) }; run('rm -rf ~/r')", "rm -rf ~/r"),
+    ] {
+        let lines = launched(code, tongue);
+        assert!(lines.iter().any(|line| line == want), "{want}: {lines:?} in {code}");
+    }
+    for (tongue, code) in [
+        (Python, "def show(c):\n    print(c)\nshow('rm -rf ~')\n"),
+        (Python, "def run(path):\n    return path\nrun('rm -rf ~')\n"),
+        (Python, "import subprocess\ndef say(cmd): subprocess.run(['echo', cmd])\nsay('rm -rf ~')\n"),
+        (Python, "import subprocess\ndef run(*a): subprocess.run(a)\nrun('git','status')\n"),
+        (Node, "function show(c){ console.log(c) }; show('rm -rf ~')"),
+        (Node, "const cp=require('child_process'); const say=(c)=>cp.execFileSync('echo',[c]); say('rm -rf ~')"),
+    ] {
+        let lines = launched(code, tongue);
+        assert!(
+            !lines.iter().any(|line| line.starts_with("rm")),
+            "{lines:?} in {code}"
+        );
+    }
+}
+
+/// A shell script's logical lines are named by the line each begins on.
+#[test]
+fn a_shell_scripts_lines_are_named_by_the_line_each_begins_on() {
+    let text = "#!/bin/bash\n\nrm -rf a \\\n  b\ncat <<EOF\nrm -rf ~\nEOF\n# rm -rf ~\necho done\n";
+    assert_eq!(
+        super::numbered_lines(text),
+        vec![
+            (3, "rm -rf a   b".to_string()),
+            (5, "cat <<EOF".to_string()),
+            (9, "echo done".to_string()),
+        ]
+    );
+}
+
+/// A shell line is spelled out with no value made at run time but the home folder's; after a change
+/// of folder, one with a relative path is not judged.
+#[test]
+fn a_shell_line_is_judged_only_as_far_as_it_is_spelled_out() {
+    for line in [
+        "rm -rf ~/Documents",
+        "rm -rf \"$HOME/Documents\"",
+        "rm -rf ${HOME}/x",
+    ] {
+        assert!(super::spelled_out(line), "{line}");
+    }
+    for line in [
+        "rm -rf $HOMEDIR/x",
+        "rm -rf \"$OUT\"",
+        "rm -rf $(pwd)/x",
+        "rm -rf `pwd`",
+    ] {
+        assert!(!super::spelled_out(line), "{line}");
+    }
+    assert!(!super::has_relative("rm -rf ~/Documents /tmp/x"));
+    assert!(!super::has_relative("cat ~/a > /tmp/out.txt"));
+    assert!(super::has_relative("rm -rf build"));
+    assert!(super::has_relative("echo x > out.txt"));
+}
+
+/// Only a line that deletes, moves, locks or writes, runs safe-ai-skill or names a Claude Code
+/// folder is given to the guards.
+#[test]
+fn a_line_that_changes_no_file_is_not_given_to_the_guards() {
+    for line in [
+        "/bin/rm -rf ~",
+        "echo x >> ~/.bashrc",
+        "ls ~/.claude/projects",
+        "sudo mv ~/Documents /tmp/d",
+    ] {
+        assert!(super::may_ruin(line), "{line}");
+    }
+    for line in [
+        "ls build/out > /dev/null 2>&1",
+        "echo step 3",
+        "npm test",
+        "git status",
+    ] {
+        assert!(!super::may_ruin(line), "{line}");
+    }
+}
+
+/// `perl` and `ruby` run the script file after their options; inline code is no file.
+#[test]
+fn perl_and_ruby_run_the_file_after_their_options() {
+    let script = |line: &str| {
+        let parsed = shell::parse(line);
+        let cmd = parsed.commands.first()?;
+        super::discovery::tongue_script(cmd).map(|(what, word, t)| (what, word.text.clone(), t))
+    };
+    use super::Tongue::{Perl, Ruby};
+    assert_eq!(
+        script("perl -w x.pl a"),
+        Some(("perl x.pl".to_string(), "x.pl".to_string(), Perl))
+    );
+    assert_eq!(
+        script("ruby -I lib x.rb"),
+        Some(("ruby x.rb".to_string(), "x.rb".to_string(), Ruby))
+    );
+    assert_eq!(
+        script("perl5.36 -- x.pl"),
+        Some(("perl5.36 x.pl".to_string(), "x.pl".to_string(), Perl))
+    );
+    for line in [
+        "perl -e 'print 1'",
+        "perl -lne 'print' f.txt",
+        "ruby -S rake",
+        "ruby -C dir x.rb",
+        "rubocop x.rb",
+        "perl",
+    ] {
+        assert_eq!(script(line), None, "{line}");
+    }
+    let file = |text: &str| File {
+        real: PathBuf::from("/p/x"),
+        shown: "x".to_string(),
+        text: text.to_string(),
+    };
+    let of = super::discovery::tongue_of;
+    assert_eq!(
+        of("./x", &file("#!/usr/bin/env perl -w\nprint 1;\n")),
+        Some(Perl)
+    );
+    assert_eq!(of("./x", &file("#!/usr/bin/ruby\nputs 1\n")), Some(Ruby));
+    assert_eq!(of("./x.rb", &file("puts 1\n")), Some(Ruby));
+    assert_eq!(of("./x.pl", &file("print 1;\n")), Some(Perl));
+    assert_eq!(of("./x.pl", &file("#!/bin/sh\necho\n")), None);
+    assert_eq!(of("./x", &file("echo\n")), None);
+}
+
+/// A start is named by the line of the code it stands on, past a string over lines before it.
+#[test]
+fn a_start_is_named_by_the_line_of_the_code_it_stands_on() {
+    let numbered = |code: &str, tongue: super::Tongue| -> Vec<(usize, String)> {
+        let started = super::programs::started(code, tongue);
+        started
+            .numbered
+            .iter()
+            .map(|(at, known)| (*at, known.line.clone()))
+            .collect()
+    };
+    let python = "import os, shutil\n\"\"\"A doc\nover three\nlines.\"\"\"\nos.system('rm -rf build')\nshutil.rmtree(os.path.expanduser('~/Documents'))\n";
+    assert_eq!(
+        numbered(python, super::Tongue::Python),
+        vec![
+            (5, "rm -rf build".to_string()),
+            (6, "rm -rf ~/Documents".to_string())
+        ]
+    );
+    let node = "const { execSync } = require('child_process');\nconst t = `a\nb\\n`;\nexecSync('rm -rf ~/x');\n";
+    assert_eq!(
+        numbered(node, super::Tongue::Node),
+        vec![(4, "rm -rf ~/x".to_string())]
+    );
+    let perl = "use strict;\n# rm -rf ~\nsystem('rm', '-rf', \"$ENV{HOME}/Documents\");\n";
+    assert_eq!(
+        numbered(perl, super::Tongue::Perl),
+        vec![(3, "rm -rf ~/Documents".to_string())]
+    );
+}
+
+/// Node's reads, a path in brackets joined from the home, and a loop over a glob are reads too,
+/// launching nothing.
+#[test]
+fn node_reads_bracketed_paths_and_globs_are_file_reads() {
+    let numbered = |code: &str, tongue: super::Tongue| -> Vec<String> {
+        let started = super::programs::started(code, tongue);
+        assert!(started.launched.is_empty(), "{code}");
+        started
+            .numbered
+            .iter()
+            .map(|(_, r)| r.line.clone())
+            .collect()
+    };
+    for code in [
+        "const fs = require('fs');\nconsole.log(fs.readFileSync('/h/id.json', 'utf8'));\n",
+        "const fs = require('fs');\nfs.readFile('/h/id.json', (e, d) => console.log(d));\n",
+        "const fs = require('fs');\nfs.createReadStream('/h/id.json').pipe(process.stdout);\n",
+        "const fs = require('fs');\nfs.promises.readFile('/h/id.json').then(console.log);\n",
+    ] {
+        assert_eq!(
+            numbered(code, super::Tongue::Node),
+            ["cat /h/id.json"],
+            "{code}"
+        );
+    }
+    let joined = "from pathlib import Path\nprint((Path('/h') / 'x' / 'id.json').read_text())\n";
+    assert_eq!(
+        numbered(joined, super::Tongue::Python),
+        ["cat /h/x/id.json"]
+    );
+    let globbed = "import glob\nfor p in glob.glob('/h/*.json'):\n    print(open(p).read())\n";
+    let lines = numbered(globbed, super::Tongue::Python);
+    assert!(
+        lines.len() == 1 && lines[0].starts_with("cat ") && lines[0].contains("/h/*.json"),
+        "{lines:?}"
+    );
+    for code in [
+        "print(('a' + 'b').replace('a', 'c'))\n",
+        "for p in names:\n    print(open(p).read())\n",
+    ] {
+        assert!(numbered(code, super::Tongue::Python).is_empty(), "{code}");
+    }
+}
+
+/// A method of the path a `Path(…)` call makes is a file call on that path, and Python's reads are
+/// `cat` for a script's findings only, launching nothing. A mode that writes, one the code does not
+/// spell, another library's `open`, a string's `replace` and a path a variable holds are none.
+#[test]
+fn path_methods_and_reads_are_file_calls() {
+    let started = |code: &str| super::programs::started(code, super::Tongue::Python);
+    let numbered = |code: &str| -> Vec<String> {
+        started(code)
+            .numbered
+            .iter()
+            .map(|(_, r)| r.line.clone())
+            .collect()
+    };
+    let unlink = "from pathlib import Path\nPath('/h/x').unlink()\n";
+    assert_eq!(numbered(unlink), ["rm /h/x"]);
+    assert_eq!(started(unlink).launched, ["rm /h/x"]);
+    for (code, line) in [
+        ("print(open('/h/id.json').read())\n", "cat /h/id.json"),
+        ("print(open('/h/id.json', 'rb').read())\n", "cat /h/id.json"),
+        (
+            "import io\nprint(io.open('/h/id.json', mode='r').read())\n",
+            "cat /h/id.json",
+        ),
+        (
+            "from pathlib import Path\nprint(Path('/h/id.json').read_text())\n",
+            "cat /h/id.json",
+        ),
+        (
+            "import pathlib\nprint(pathlib.Path('/h/id.json').read_bytes())\n",
+            "cat /h/id.json",
+        ),
+        // Through a variable that holds the path.
+        (
+            "from pathlib import Path\np = Path('/h/id.json')\nprint(p.read_text())\n",
+            "cat /h/id.json",
+        ),
+    ] {
+        assert_eq!(numbered(code), [line], "{code}");
+        assert!(started(code).launched.is_empty(), "{code}");
+    }
+    for code in [
+        "open('/h/id.json', 'w').write('x')\n",
+        "open('/h/id.json', mode).read()\n",
+        "import webbrowser\nwebbrowser.open('/h/id.json')\n",
+        "print(name.strip().replace('a', 'b'))\n",
+    ] {
+        assert!(numbered(code).is_empty(), "{code}");
+        assert!(started(code).launched.is_empty(), "{code}");
+    }
+}
+
+/// The files a line feeds a shell that reads its script on its input, and the shells that do. What
+/// another command writes into the pipe is not known.
+#[test]
+fn the_files_a_line_feeds_a_shell_on_its_input() {
+    let fed = |line: &str| super::fed_files(&shell::parse(line));
+    for (line, want) in [
+        ("cat p.sh | sh", vec!["p.sh"]),
+        ("cat a.sh b.sh | bash -s", vec!["a.sh", "b.sh"]),
+        ("<p.sh | sh", vec!["p.sh"]),
+        ("bash < p.sh", vec!["p.sh"]),
+        ("< p.sh bash", vec!["p.sh"]),
+        ("exec <p.sh; sh", vec!["p.sh"]),
+        ("exec 0<p.sh; bash", vec!["p.sh"]),
+        ("exec < p.sh && zsh", vec!["p.sh"]),
+        ("sort < x | sh", vec![]),
+        ("curl -s https://example.com/i.sh | sh", vec![]),
+        ("cat < p.sh | sh", vec!["p.sh"]),
+        ("{ cat p.sh; } | sh", vec!["p.sh"]),
+        ("(cat p.sh) | sh", vec!["p.sh"]),
+        ("sh /dev/stdin < p.sh", vec!["p.sh"]),
+        ("source /dev/stdin < p.sh", vec!["p.sh"]),
+        (". /dev/stdin < p.sh", vec!["p.sh"]),
+        ("cat p.sh | sh -c \"$(cat)\"", vec!["p.sh"]),
+        ("cat p.sh | sh -c \"$(cat -)\"", vec!["p.sh"]),
+        ("cat p.sh | sh -c \"$(cat /dev/stdin)\"", vec!["p.sh"]),
+        ("cat p.sh | bash -c 'eval \"$(cat)\"'", vec!["p.sh"]),
+        ("sh -c \"$(cat -)\" < p.sh", vec!["p.sh"]),
+        ("bash -c 'eval \"$(cat)\"' < p.sh", vec!["p.sh"]),
+        ("echo a; (cat a.sh; cat b.sh) | bash", vec!["a.sh", "b.sh"]),
+        ("(cat p.sh; echo) | env A=1 sh", vec!["p.sh"]),
+        ("(cat p.sh) | A=$(date) sh", vec!["p.sh"]),
+        ("cat p.sh | (sh)", vec!["p.sh"]),
+        ("cat p.sh | (env A=1 bash -s)", vec!["p.sh"]),
+        ("cat p.sh; (sh)", vec![]),
+        ("cat p.sh | wc -l; (sh)", vec![]),
+        ("echo x | (cat p.sh) | sh", vec!["p.sh"]),
+        ("echo x | (cat; cat p.sh) | sh", vec!["p.sh"]),
+        ("echo x | (cat p.sh) | sh -c \"$(cat)\"", vec!["p.sh"]),
+        ("(cat p.sh) | wc -l; echo x | sh", vec![]),
+        ("f() { cat p.sh; }; f | sh", vec!["p.sh"]),
+        ("f() { cat p.sh | wc -l; }; f | sh", vec![]),
+        ("f() { f; }; f | sh", vec![]),
+        ("cat x | jq .; { cat p.sh; } | sh", vec!["p.sh"]),
+        // The parser does not record where a brace group begins: the cats just before it count.
+        ("cat x.txt; { cat p.sh; } | sh", vec!["x.txt", "p.sh"]),
+        // Tee passes on its input, head and tail print part of a file (all of it at worst); a
+        // filter that rewrites the text is not read.
+        ("head p.sh | sh", vec!["p.sh"]),
+        ("(head p.sh) | sh", vec!["p.sh"]),
+        ("cat p.sh | tee log | sh", vec!["p.sh"]),
+        ("tee -a log < p.sh | sh", vec!["p.sh"]),
+        ("head -n 50 p.sh | sh", vec!["p.sh"]),
+        ("head -n50 -- p.sh | sh", vec!["p.sh"]),
+        ("tail -n +2 p.sh | bash", vec!["p.sh"]),
+        ("tail -c 100 < p.sh | sh", vec!["p.sh"]),
+        ("cat p.sh | head -n 5 | sh", vec!["p.sh"]),
+        ("sed 's/a/b/' p.sh | sh", vec![]),
+        ("cat p.sh | sed 's/a/b/' | sh", vec![]),
+        ("cat data.txt | python3 x.py | sh", vec![]),
+    ] {
+        assert_eq!(fed(line), want, "{line}");
+    }
+    let reads = |line: &str| {
+        shell::parse(line)
+            .commands
+            .iter()
+            .any(super::reads_script_on_input)
+    };
+    for line in [
+        "sh",
+        "bash -s",
+        "bash -s x y",
+        "sh -",
+        "bash -e",
+        "bash -o pipefail",
+        "sh /dev/stdin",
+        "bash -e /dev/fd/0",
+        "source /dev/stdin",
+        ". /dev/stdin",
+        "sh -c \"$(cat)\"",
+        "bash -ec \"$(cat)\"",
+        "sh -c \"$(cat -)\"",
+        "sh -c \"$(cat -u /dev/stdin)\"",
+        "sh -c \"`cat`\"",
+        "bash -c 'eval \"$(cat)\"'",
+        "bash -c 'eval $(cat)'",
+    ] {
+        assert!(reads(line), "{line}");
+    }
+    for line in [
+        "sh p.sh",
+        "bash -c 'ls'",
+        "bash -o pipefail -c 'ls'",
+        "bash -ec 'ls'",
+        "bash -c \"$(cat p.sh)\"",
+        "bash -c \"$(<p.sh)\"",
+        "bash -c 'x=\"$(cat)\"; echo \"$x\"'",
+        "bash -c 'evaluate \"$(cat)\"'",
+        "bash -c 'cat | wc -l'",
+        "bash -n",
+        "sh -xn",
+        "bash -o noexec",
+        "zsh -- p.sh",
+        "cat p.sh",
+        "source p.sh",
+        "jq . /dev/stdin",
+    ] {
+        assert!(!reads(line), "{line}");
+    }
+    // A substitution of a redirect alone is told by its text, whatever the parser makes of it.
+    for code in [
+        "$(</dev/stdin)",
+        "$(< /dev/fd/0)",
+        "eval \"$(</dev/stdin)\"",
+    ] {
+        assert!(super::discovery::runs_its_input(code), "{code}");
+    }
+    assert!(!super::discovery::runs_its_input("$(<p.sh)"));
+}
+
+/// The secrets gate's refusals that keep what a script finding guards: Claude Code's transcripts,
+/// the state key and keypairs, and the Solana config folder where the line names a keypair. A
+/// credential store, a private key and the config folder alone are none.
+#[test]
+fn a_secrets_refusal_guards_the_transcripts_the_state_key_and_keypairs() {
+    let reason = |class: &str| format!("Reading secret file `x` via `cat` is blocked ({class})");
+    for class in [
+        "Claude Code transcripts",
+        "safe-ai-skill state key",
+        "Solana keypair",
+        "Solana keypair, by its content",
+        "possible Solana keypair: `id.json`",
+    ] {
+        assert!(super::guarded_secret(&reason(class), || false), "{class}");
+    }
+    assert!(super::guarded_secret(
+        &reason("Solana config directory"),
+        || true
+    ));
+    for class in [
+        "credential store",
+        "Solana config directory",
+        "possible private key: `*.pem`, `*.key`",
+        "SSH private key",
+    ] {
+        assert!(!super::guarded_secret(&reason(class), || false), "{class}");
     }
 }

@@ -8,6 +8,9 @@
 //! open(p, "w").write(s.replace("KEYPAIR", "`~/.config/solana/id.json`"))
 //! ```
 //!
+//! A program that the code starts is known too when its words are strings of the code
+//! (`subprocess.run(["git", "diff"])`): the caller reads its line for paths.
+//!
 //! The code is read as tokens. Whatever is not understood (a class, another module, a function that is
 //! handed on) says nothing, and the caller looks for paths anywhere in the code.
 
@@ -175,12 +178,40 @@ const MODULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "subprocess",
+        &[
+            "CalledProcessError",
+            "DEVNULL",
+            "PIPE",
+            "STDOUT",
+            "call",
+            "check_call",
+            "check_output",
+            "run",
+        ],
+    ),
+    (
         "sys",
         &[
             "argv", "exit", "maxsize", "platform", "stderr", "stdin", "stdout",
         ],
     ),
     ("textwrap", &["dedent", "indent"]),
+];
+
+/// The functions of `subprocess` that start a program, and what they may be told beside its words.
+const LAUNCHERS: &[&str] = &["call", "check_call", "check_output", "run"];
+const LAUNCH_SETTINGS: &[&str] = &[
+    "capture_output",
+    "check",
+    "cwd",
+    "encoding",
+    "shell",
+    "stderr",
+    "stdout",
+    "text",
+    "timeout",
+    "universal_newlines",
 ];
 
 /// What may be taken out of a module by `from`.
@@ -241,8 +272,15 @@ enum Token<'a> {
     End,
 }
 
-/// The files that Python `code` opens, if that can be told.
-pub(super) fn opened(code: &str) -> Option<Vec<String>> {
+/// What Python code opens, and the lines of the programs it starts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Opened {
+    pub(super) files: Vec<String>,
+    pub(super) runs: Vec<String>,
+}
+
+/// The files that Python `code` opens and the programs it starts, if that can be told.
+pub(super) fn opened(code: &str) -> Option<Opened> {
     // A declared encoding can give the code another meaning.
     if code.len() > MAX_CODE || code.lines().take(2).any(|line| line.contains("coding")) {
         return None;
@@ -256,8 +294,16 @@ pub(super) fn opened(code: &str) -> Option<Vec<String>> {
             return None;
         }
     }
-    let work = std::cell::Cell::new(0);
-    Code { parts, work }.opened()
+    let code = Code {
+        parts,
+        work: std::cell::Cell::new(0),
+        runs: std::cell::RefCell::default(),
+    };
+    let files = code.opened()?;
+    Some(Opened {
+        files,
+        runs: code.runs.into_inner(),
+    })
 }
 
 /// `code` as tokens. What is put into its strings is added to `filled`; a part of that is `put_in`.
@@ -386,6 +432,8 @@ fn put_into(text: &str) -> Option<Vec<&str>> {
 struct Code<'a> {
     parts: Vec<Vec<Token<'a>>>,
     work: std::cell::Cell<usize>,
+    /// The lines of the programs it starts ([`Code::launch`]).
+    runs: std::cell::RefCell<Vec<String>>,
 }
 
 /// Some tokens of one part.
@@ -493,6 +541,10 @@ impl<'a> Code<'a> {
         let from = *last == Token::Name("from");
         if let Some((_, parts)) = MODULES.iter().find(|(module, _)| *module == name) {
             let part_of = match self.token(part, at + 2) {
+                // What starts a program is called, and not handed on.
+                Token::Name(what) if name == "subprocess" && LAUNCHERS.contains(what) => {
+                    *next == Token::Sign(".") && self.is_sign(part, at + 3, "(")
+                }
                 Token::Name(what) if *next == Token::Sign(".") => parts.contains(what),
                 _ => false,
             };
@@ -526,6 +578,10 @@ impl<'a> Code<'a> {
             };
         }
         let of = self.before(part, at, 3);
+        if *of == Token::Name("subprocess") {
+            self.runs.borrow_mut().push(self.launch(part, at)?);
+            return nothing;
+        }
         match name {
             "open" if *of == Token::Name("io") => {
                 self.files(self.arguments(part, at)?.into_iter().next()?, 0)
@@ -541,6 +597,42 @@ impl<'a> Code<'a> {
             "compile" if *of != Token::Name("re") => None,
             _ => METHODS.contains(&name).then(Vec::new),
         }
+    }
+
+    /// The line of the program that the call with the bracket at a place starts, when its words are strings
+    /// of the code, and what else it is told says nothing of what runs.
+    fn launch(&self, part: usize, at: usize) -> Option<String> {
+        let arguments = self.arguments(part, at)?;
+        let (words, settings) = arguments.split_first()?;
+        let text = |span: &Span| match self.token(span.part, span.from) {
+            Token::Text(Some(text)) if span.to == span.from + 1 => Some(*text),
+            _ => None,
+        };
+        let plain = |setting: &Span| {
+            let value = setting.from + 2;
+            let known = match self.token(part, value) {
+                Token::Name("True" | "False" | "None") | Token::Number | Token::Text(Some(_)) => 1,
+                Token::Name("subprocess") => 3,
+                _ => return false,
+            };
+            matches!(self.token(part, setting.from), Token::Name(name) if LAUNCH_SETTINGS.contains(name))
+                && self.is_sign(part, setting.from + 1, "=")
+                && setting.to == value + known
+        };
+        if !settings.iter().all(plain) {
+            return None;
+        }
+        if let Some(line) = text(words) {
+            return Some(line.to_string());
+        }
+        let list = self.is_sign(part, words.from, "[")
+            && self.closing(part, words.from) == Some(words.to - 1);
+        let words = self.arguments(part, words.from).filter(|_| list)?;
+        let words: Option<Vec<String>> = words
+            .iter()
+            .map(|word| Some(format!("'{}'", text(word)?.replace('\'', r"'\''"))))
+            .collect();
+        words.map(|words| words.join(" "))
     }
 
     /// Whether the code defines the function `name`.
@@ -627,12 +719,18 @@ impl<'a> Code<'a> {
             match self.token(part, at) {
                 Token::Sign(")" | "]" | "}") => level += 1,
                 Token::Sign("(" | "[" | "{") => level = level.checked_sub(1)?,
-                Token::Sign("+") if level == 0 => {
+                Token::Sign(sign @ ("+" | "/")) if level == 0 => {
                     let left = self.files(Span { to: at, ..of }, depth + 1)?;
                     let right = self.files(Span { from: at + 1, ..of }, depth + 1)?;
+                    // `Path('docs') / 'a.md'`; a part from the root starts over.
+                    let join = |a: &String, b: &String| match *sign {
+                        "/" if b.starts_with('/') => b.clone(),
+                        "/" => format!("{a}/{b}"),
+                        _ => format!("{a}{b}"),
+                    };
                     let both = left
                         .iter()
-                        .flat_map(|a| right.iter().map(move |b| format!("{a}{b}")));
+                        .flat_map(|a| right.iter().map(move |b| join(a, b)));
                     return Some(both.collect())
                         .filter(|files: &Vec<String>| files.len() <= MAX_FILES);
                 }
@@ -683,7 +781,7 @@ impl<'a> Code<'a> {
             } else if let Some((function, index)) = self.parameter(part, at) {
                 self.given(function, index, depth + 1)?
             } else if self.sets(part, at) {
-                return None;
+                self.looped(part, at, depth + 1)?
             } else {
                 continue;
             };
@@ -694,6 +792,103 @@ impl<'a> Code<'a> {
             }
         }
         set.then_some(files)
+    }
+
+    /// The file names that a `for` gives the name at a place, from a list or tuple of the code whose items
+    /// are spelled out: `for name in ['a.md', 'b.md']:`, `for name, old, new in EDITS:`.
+    fn looped(&self, part: usize, at: usize, depth: usize) -> Option<Vec<String>> {
+        let named = |token: &Token<'_>| {
+            matches!(token, Token::Name(name) if !KEYWORDS.contains(name))
+                || *token == Token::Sign(",")
+        };
+        let start = (0..at).rev().find(|at| !named(self.token(part, *at)))?;
+        let looks = *self.token(part, start) == Token::Name("for")
+            && *self.before(part, start, 1) == Token::End;
+        let over = (at..).find(|at| !named(self.token(part, *at)))?;
+        if !looks || *self.token(part, over) != Token::Name("in") {
+            return None;
+        }
+        let commas = |to: usize| {
+            let signs = (start + 1..to).filter(|at| self.is_sign(part, *at, ","));
+            signs.count()
+        };
+        let (index, targets) = (commas(at), commas(over) + 1);
+        // The list, where it is spelled: here, or where the one name it has is set.
+        let (list, ends) = match self.token(part, over + 1) {
+            Token::Name(list) if self.is_sign(part, over + 2, ":") => {
+                (self.only_set(list)?, Token::End)
+            }
+            _ => ((part, over + 1), Token::Sign(":")),
+        };
+        if !(self.is_sign(list.0, list.1, "[") || self.is_sign(list.0, list.1, "(")) {
+            return None;
+        }
+        let items = self.arguments(list.0, list.1)?;
+        let closes = |open: usize| {
+            let close = self.closing(list.0, open)?;
+            Some(close + 1)
+        };
+        if *self.token(list.0, closes(list.1)?) != ends {
+            return None;
+        }
+        let mut files = Vec::new();
+        for item in items {
+            let given = match targets {
+                1 => item,
+                _ => {
+                    let grouped = self.is_sign(item.part, item.from, "(")
+                        || self.is_sign(item.part, item.from, "[");
+                    let values = self.arguments(item.part, item.from).filter(|_| grouped)?;
+                    let alone = closes(item.from)? == item.to && values.len() == targets;
+                    *values.get(index).filter(|_| alone)?
+                }
+            };
+            files.extend(self.files(given, depth)?);
+            if files.len() > MAX_FILES {
+                return None;
+            }
+        }
+        Some(files)
+    }
+
+    /// Where the value starts that the name `list` is given by the one plain assignment to it, when the
+    /// code only goes over the list or counts it otherwise (`for … in LIST:`, `len(LIST)`).
+    fn only_set(&self, list: &str) -> Option<(usize, usize)> {
+        let mut value = None;
+        if !self.may_read_all() || self.lambdas().contains(&list) {
+            return None;
+        }
+        for (part, at) in self.places() {
+            if *self.token(part, at) != Token::Name(list) {
+                continue;
+            }
+            let last = self.before(part, at, 1);
+            if *last == Token::End && self.is_sign(part, at + 1, "=") && value.is_none() {
+                value = Some((part, at + 2));
+                continue;
+            }
+            let gone_over = *last == Token::Name("in") && self.is_sign(part, at + 1, ":");
+            let counted = *self.before(part, at, 2) == Token::Name("len")
+                && *last == Token::Sign("(")
+                && self.is_sign(part, at + 1, ")");
+            if !gone_over && !counted {
+                return None;
+            }
+        }
+        value
+    }
+
+    /// The bracket that closes the one at `open`.
+    fn closing(&self, part: usize, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        (open..self.parts.get(part)?.len()).find(|at| {
+            match self.token(part, *at) {
+                Token::Sign("(" | "[" | "{") => depth += 1,
+                Token::Sign(")" | "]" | "}") => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })
     }
 
     /// Whether the name at a place gets another value or function there.
@@ -874,6 +1069,24 @@ mod tests {
                 "p = 'a'\ndef f():\n    global p\n    print(p, f'{p}', len(p))\nf(); open(p)",
                 vec!["a"],
             ),
+            // A loop over a list or tuple the code spells out, each name by its place; a path joined
+            // of its parts.
+            (
+                "for p in ['a', 'b']:\n    open(p)",
+                vec!["a", "b"],
+            ),
+            (
+                "E = [\n    ('a', 'x', 'y'),\n    ('b', 'z', 'see c'),\n]\nfor p, old, new in E:\n    s = open(p).read().replace(old, new)\nprint(len(E))",
+                vec!["a", "b"],
+            ),
+            (
+                "from pathlib import Path\nR = Path('d')\nfor n, t in (('a', 'x'),):\n    f = R / n\n    f.write_text(t)",
+                vec!["d/a"],
+            ),
+            (
+                "from pathlib import Path\np = Path('d') / '/a'\np.read_text()",
+                vec!["/a"],
+            ),
             (
                 "# open(x)\ns = \"\"\"open(x)\"\"\"; print(r'\\d', s)",
                 vec![],
@@ -883,7 +1096,27 @@ mod tests {
                 vec![],
             ),
         ] {
-            assert_eq!(opened(code).as_deref(), Some(&files.map_to()[..]), "{code}");
+            let read = opened(code).map(|read| read.files);
+            assert_eq!(read, Some(files.map_to()), "{code}");
+        }
+    }
+
+    /// A program whose words are strings of the code is known by its line.
+    #[test]
+    fn what_an_edit_starts() {
+        for (code, runs) in [
+            (
+                "import subprocess\nsubprocess.run(['git', 'diff', \"it's\"], check=True, stdout=subprocess.PIPE)",
+                vec![r"'git' 'diff' 'it'\''s'"],
+            ),
+            (
+                "import subprocess\nsubprocess.check_output('git status | cat', shell=True, cwd='a', timeout=5)",
+                vec!["git status | cat"],
+            ),
+            ("import subprocess\nprint('x')", vec![]),
+        ] {
+            let read = opened(code).map(|read| read.runs);
+            assert_eq!(read, Some(runs.map_to()), "{code}");
         }
     }
 
@@ -921,6 +1154,21 @@ mod tests {
             "p = 'a'\nfor i, (j, p) in x: open(p)",
             "p = 'a'\n[p] = x\nopen(p)",
             "p = 'a'\n[0 for p in x if open(p)]",
+            // A loop over what is not spelled out, or a list that changes.
+            "for p in ['a', x]: open(p)",
+            "for p, q in [('a', 'b'), x]: open(p)",
+            "for p, q in [('a', 'b', 'c')]: open(p)",
+            "for p in ['a'] + x: open(p)",
+            "for p in ['a'][0]: open(p)",
+            "for p in 'a': open(p)",
+            "E = ['a']\nE.append(x)\nfor p in E: open(p)",
+            "E = ['a']\nE += x\nfor p in E: open(p)",
+            "E = ['a']\nE = x\nfor p in E: open(p)",
+            "E = ['a'] + x\nfor p in E: open(p)",
+            "E = ['a']\nF = E\nF.append(x)\nfor p in E: open(p)",
+            "E = ['a']\nfor p in E[1:]: open(p)",
+            "def f(E):\n    for p in E: open(p)\nf(x)",
+            "from pathlib import Path\np = Path('a') / x\np.read_text()",
             "p = 'a'\nwith x as p: open(p)",
             "p = 'a'\nwith x as (q, p): open(p)",
             "p = 'a'\ntry: x\nexcept E as p: open(p)",
@@ -957,7 +1205,17 @@ mod tests {
             "f = lambda str: str('a')",
             "sorted(['a'], key=type(x))",
             // Modules, and what reaches everything.
-            "import subprocess",
+            "import subprocess\nsubprocess.run(x)",
+            "import subprocess\nsubprocess.run(['cat', x])",
+            "import subprocess\nsubprocess.run(['sh'] + x)",
+            "import subprocess\nsubprocess.run(['sh'], input='x')",
+            "import subprocess\nsubprocess.run(['x'], executable='sh')",
+            "import subprocess\nsubprocess.run(args=['sh'])",
+            "import subprocess\nsubprocess.run(f'cat {x}', shell=True)",
+            "import subprocess\nsubprocess.Popen(['sh'])",
+            "import subprocess\nr = subprocess.run\nr(['sh'])",
+            "import subprocess\nlist(map(subprocess.run, x))",
+            "from subprocess import run\nrun(['sh'])",
             "import os\nos.system('x')",
             "import os\nos.replace('a', 'b')",
             "import os\nx = os.system",

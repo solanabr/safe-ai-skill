@@ -1,6 +1,7 @@
 use crate::gates::encoded;
 
 use super::family::TRANSPARENT;
+use super::lexer::after_reserved;
 use super::{
     assignment_name, base_name, could_spell_family, functions, is_reserved, variables, Output,
     Parsed, Pending, SimpleCommand, Word, FAMILY,
@@ -54,7 +55,43 @@ fn emitted_text(program: &str, args: &[Word], herestrings: &[Word]) -> Option<St
         let words: Vec<&str> = herestrings.iter().map(|w| w.text.as_str()).collect();
         return Some(words.join(" ").replace("\\n", "\n"));
     }
+    if program == "ls" {
+        return listed_names(args);
+    }
     None
+}
+
+/// The names `ls -d` writes, one to a line: its operands as the shell finds them, or `.` with none
+/// (`ls -d ~/D* | xargs chmod 000`). `None` for another `ls`: without `-d` it writes what a folder
+/// holds, and `-l` and the like write more than names.
+fn listed_names(args: &[Word]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    let (mut names_only, mut ended) = (false, false);
+    for word in args {
+        let text = word.text.as_str();
+        if !ended && text == "--" {
+            ended = true;
+            continue;
+        }
+        if !ended && text.starts_with("--") {
+            return None;
+        }
+        if !ended && text.len() > 1 && text.starts_with('-') {
+            if !text[1..].chars().all(|c| "d1aAFpGHL".contains(c)) {
+                return None;
+            }
+            names_only |= text.contains('d');
+            continue;
+        }
+        names.push(text);
+    }
+    if !names_only {
+        return None;
+    }
+    Some(match names.is_empty() {
+        true => ".".to_string(),
+        false => names.join("\n"),
+    })
 }
 
 /// What `printf FORMAT ARGS…` writes, best effort: each conversion (`%s`, `%b`, `%5d`, …)
@@ -363,8 +400,13 @@ pub(super) fn decoded_script(out: &mut Parsed, code: &Word, subs: &[(String, Out
 /// What a pipeline stage hands the next one: an emitter's words or here-string (command
 /// substitutions resolved where the parser can, [`resolve`]), what a function of the line writes, what
 /// a pass-through `tee`/`cat` received from its own upstream, or what a decoder makes of that.
+/// Output it cannot read where a stage with no words but reserved ones has its own input
+/// (`< file | sh`, `! < file | sh`), which zsh prints through `more` (its READNULLCMD);
 /// [`Output::Nothing`] for anything else.
 pub(super) fn pipe_output(pending: &Pending, out: &Parsed) -> Output {
+    if after_reserved(&pending.words).is_empty() && pending.has_input() {
+        return Output::Unknown;
+    }
     // `time -p command echo …`
     let before = |w: &&Word| {
         let text = w.text.as_str();

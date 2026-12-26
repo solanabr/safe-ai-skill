@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::programs::Tongue;
 use super::reader::File;
 use crate::context;
 use crate::context::shell::{base_name, SimpleCommand, Word};
@@ -65,6 +66,7 @@ pub(super) fn may_run_a_script(text: &str) -> bool {
     ];
     let lower = text.to_ascii_lowercase();
     NAMES.iter().any(|name| lower.contains(name))
+        || (super::SCRIPT_FINDINGS && (lower.contains("perl") || lower.contains("ruby")))
 }
 
 /// The script file `cmd` runs: what to call the run, the word that names the file, and how its
@@ -73,6 +75,13 @@ pub(super) fn may_run_a_script(text: &str) -> bool {
 /// first line or extension tells ([`kind_of`]).
 pub(super) fn ran_script(cmd: &SimpleCommand) -> Option<(String, &Word, Option<Kind>)> {
     if let Some((what, word, python)) = fetchexec::script_file(cmd) {
+        // `node --check x.js` runs none of it.
+        let options = cmd.words.iter().skip(1).map(|word| word.text.as_str());
+        let mut options = options.take_while(|text| text.starts_with('-'));
+        let node = matches!(cmd.program().as_str(), "node" | "nodejs");
+        if node && options.any(|text| matches!(text, "--check" | "-c")) {
+            return None;
+        }
         let kind = if python { Kind::Python } else { Kind::Node };
         return Some((what, word, Some(kind)));
     }
@@ -91,6 +100,75 @@ pub(super) fn ran_script(cmd: &SimpleCommand) -> Option<(String, &Word, Option<K
     };
     let word = cmd.words.get(at)?;
     Some((format!("{program} {}", word.text), word, Some(Kind::Shell)))
+}
+
+/// The Perl or Ruby script file `cmd` runs (`perl -w x.pl`, `ruby -I lib x.rb`): what to call the
+/// run, the word that names the file, and its language. None for code given inline (`-e`) or on its
+/// input, a file the interpreter looks for itself (`-S`), or one in a folder it changes to
+/// (`ruby -C dir`). An option word with an `e` in it is taken for inline code.
+pub(super) fn tongue_script(cmd: &SimpleCommand) -> Option<(String, &Word, Tongue)> {
+    let program = cmd.program();
+    let tongue = tongue_named(&program)?;
+    // Options whose value is the next word when it is not joined to them.
+    let valued: &[&str] = match tongue {
+        Tongue::Ruby => &["-I", "-r", "-E"],
+        _ => &["-I"],
+    };
+    let mut at = 1;
+    loop {
+        let word = cmd.words.get(at)?;
+        let text = word.text.as_str();
+        match text {
+            "--" => {
+                let word = cmd.words.get(at + 1)?;
+                return Some((format!("{program} {}", word.text), word, tongue));
+            }
+            "-" => return None,
+            _ if valued.contains(&text) => at += 2,
+            _ if text.starts_with("--") => at += 1,
+            _ if text.len() > 1 && text.starts_with('-') => {
+                let letters = &text[1..];
+                let other = match tongue {
+                    Tongue::Ruby => 'C',
+                    _ => 'E',
+                };
+                if letters.contains(['e', 'S', other]) {
+                    return None;
+                }
+                at += 1;
+            }
+            _ => return Some((format!("{program} {text}"), word, tongue)),
+        }
+    }
+}
+
+/// The language of an interpreter by its name: `perl`, `perl5.36`, `ruby`, `ruby3.3`.
+fn tongue_named(name: &str) -> Option<Tongue> {
+    let versioned = |rest: &str| rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if name.strip_prefix("perl").is_some_and(versioned) {
+        return Some(Tongue::Perl);
+    }
+    name.strip_prefix("ruby")
+        .is_some_and(versioned)
+        .then_some(Tongue::Ruby)
+}
+
+/// The language of a Perl or Ruby file run as a program (`./x.pl`): its first line's interpreter
+/// (`#!/usr/bin/env perl -w`), else its extension (`.pl`, `.rb`).
+pub(super) fn tongue_of(named: &str, file: &File) -> Option<Tongue> {
+    if let Some(line) = file.text.lines().next().and_then(|l| l.strip_prefix("#!")) {
+        let program = line
+            .split_whitespace()
+            .map(base_name)
+            .find(|word| word != "env" && !word.starts_with('-'))?;
+        return tongue_named(&program);
+    }
+    let ext = Path::new(named).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "pl" => Some(Tongue::Perl),
+        "rb" => Some(Tongue::Ruby),
+        _ => None,
+    }
 }
 
 /// The script file zx runs as Node code with its `$` (`zx z.mjs`), also through a package runner
@@ -132,8 +210,11 @@ pub(super) fn zx_script(cmd: &SimpleCommand) -> Option<(String, &Word)> {
 
 /// Where the script file stands among the words of a shell (`bash -eu -o pipefail x.sh`): the
 /// first word after its options. `None` when the shell runs code from a word (`-c`) or reads it
-/// from its input (`-s`, `-`, no file).
+/// from its input (`-s`, `-`, no file), or only checks it ([`only_checks`]).
 fn shell_script_at(words: &[Word]) -> Option<usize> {
+    if only_checks(words) {
+        return None;
+    }
     let mut at = 1;
     while let Some(word) = words.get(at) {
         let text = word.text.as_str();
@@ -154,6 +235,87 @@ fn shell_script_at(words: &[Word]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether the options of a shell have it check its script's syntax and run none of it (`bash -n`,
+/// `sh -xn`, `bash -o noexec`).
+fn only_checks(words: &[Word]) -> bool {
+    let options = words.iter().skip(1).map(|word| word.text.as_str());
+    let mut options = options.take_while(|text| text.starts_with(['-', '+']) || *text == "noexec");
+    let mut named = false;
+    options.any(|text| {
+        let short = text.starts_with('-') && !text.starts_with("--");
+        let checks = (short && text.contains('n')) || (named && text == "noexec");
+        named = short && text.ends_with('o');
+        checks
+    })
+}
+
+/// Whether `cmd` is a shell that reads its script on its standard input: no script file among its
+/// words, and no code in a word (`-c`); `-s` and `-` read the input too. The options are read as
+/// [`shell_script_at`] reads them. So do a shell and `source` given the input as their script
+/// (`sh /dev/stdin`, `. /dev/stdin`), and code that is what `cat` reads there (`sh -c "$(cat)"`).
+pub(super) fn reads_script_on_input(cmd: &SimpleCommand) -> bool {
+    let program = cmd.program();
+    if matches!(program.as_str(), "source" | ".") {
+        return cmd
+            .words
+            .get(1)
+            .is_some_and(|word| fetchexec::is_stdin_path(&word.text));
+    }
+    if !SHELLS.contains(&program.as_str()) || only_checks(&cmd.words) {
+        return false;
+    }
+    let words = &cmd.words;
+    let mut at = 1;
+    while let Some(word) = words.get(at) {
+        let text = word.text.as_str();
+        match text {
+            "-" => return true,
+            "--" => return words.get(at + 1).is_none(),
+            "--rcfile" | "--init-file" => at += 2,
+            _ if text.starts_with("--") => at += 1,
+            _ if text.len() > 1 && text.starts_with(['-', '+']) => {
+                let letters = &text[1..];
+                if letters.contains('c') {
+                    let mut rest = words.iter().skip(at + 1);
+                    let code = rest.find(|word| !word.text.starts_with(['-', '+']));
+                    return code.is_some_and(|word| runs_its_input(&word.text));
+                }
+                if letters.contains('s') {
+                    return true;
+                }
+                at += if letters.ends_with(['o', 'O']) { 2 } else { 1 };
+            }
+            _ => return fetchexec::is_stdin_path(text),
+        }
+    }
+    true
+}
+
+/// Whether the `code` a `-c` is given is what a substitution copies from the standard input:
+/// `$(cat)`, `$(cat -)`, `$(cat /dev/stdin)`, `$(</dev/stdin)`, the same in backquotes, or an
+/// `eval` of one (`eval "$(cat)"`).
+pub(super) fn runs_its_input(code: &str) -> bool {
+    let code = code.trim();
+    let code = code
+        .strip_prefix("eval")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(code, str::trim);
+    let quoted = code.strip_prefix('"').and_then(|c| c.strip_suffix('"'));
+    let code = quoted.unwrap_or(code);
+    let substituted = code.strip_prefix("$(").and_then(|c| c.strip_suffix(')'));
+    let quoted = || code.strip_prefix('`').and_then(|c| c.strip_suffix('`'));
+    let Some(copies) = substituted.or_else(quoted).map(str::trim) else {
+        return false;
+    };
+    if let Some(file) = copies.strip_prefix('<') {
+        return fetchexec::is_stdin_path(file.trim());
+    }
+    let mut words = copies.split_whitespace();
+    // `-` is the input too, and an option (`-u`) names no file.
+    words.next() == Some("cat")
+        && words.all(|word| word.starts_with('-') || fetchexec::is_stdin_path(word))
 }
 
 /// How a file run as a program runs, as its first line says (`#!/usr/bin/env python3`, behind a

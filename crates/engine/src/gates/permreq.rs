@@ -211,15 +211,17 @@ fn bash_call(
         let (d, meta) = bash::over_cap(policy);
         found.meta(d, &meta);
     } else if bash::may_concern(command) {
+        // What typed code runs leaves its Solana-family programs to the reader of that code.
+        let solana = policy.solana() && origin != Origin::Launched;
         let (d, meta) = bash::decide(
             command,
-            &Context::build_gated(command, cwd, Some(dir), policy.solana()),
-            policy,
+            &Context::build_gated(command, cwd, Some(dir), solana),
+            &shellcmd::solana_at(policy, solana),
         );
         // A command found inside another one joins as a tier verdict (no grant lifts it).
         match origin {
             Origin::Line => found.meta(d, &meta),
-            Origin::Part | Origin::Script => found.hard(d),
+            Origin::Part | Origin::Launched | Origin::Script => found.hard(d),
         }
     }
     if depth == 0 {
@@ -231,12 +233,15 @@ fn bash_call(
         found.meta(d, &meta);
         Vec::new()
     });
+    let launched = shellcmd::launched_commands(command, &recovered)
+        .into_iter()
+        .map(|line| (line, Origin::Launched));
     let parts = encoded::expand(command)
         .into_iter()
         .chain(gitguard::inner_commands(command))
         .map(|part| (part, Origin::Part));
     let scripts = recovered.into_iter().map(|s| (s, Origin::Script));
-    for (inner, origin) in parts.chain(scripts) {
+    for (inner, origin) in parts.chain(launched).chain(scripts) {
         bash_call(&inner, cwd, policy, dir, depth - 1, origin, found);
     }
 }

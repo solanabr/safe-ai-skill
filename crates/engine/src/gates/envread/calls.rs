@@ -36,6 +36,9 @@ pub(crate) enum Holds {
     Text,
     /// That text after something else: no URL that stands in the file.
     Within,
+    /// The path of a key file, which holds none of the key until something reads the file
+    /// ([`KeyUse::Path`]).
+    Path,
 }
 
 impl Holds {
@@ -46,6 +49,78 @@ impl Holds {
             false => Holds::Credential,
         }
     }
+
+    /// What a use of the value that may read the file it names gives: its text.
+    fn read(self) -> Holds {
+        match self {
+            Holds::Path => Holds::Text,
+            holds => holds.max(Holds::Text),
+        }
+    }
+}
+
+/// Calls that make a path, or a text with it in, of the path they are given and read nothing of the
+/// file, by their last name.
+pub(crate) const KEEPS_A_PATH: &[&str] = &[
+    "Path",
+    "PurePath",
+    "String",
+    "abspath",
+    "basename",
+    "concat",
+    "dirname",
+    "dumps",
+    "expanduser",
+    "format",
+    "fspath",
+    "join",
+    "normalize",
+    "normpath",
+    "realpath",
+    "relative",
+    "repr",
+    "resolve",
+    "str",
+    "stringify",
+];
+
+/// Methods of a path or a text that read nothing of the file it names.
+const METHODS_OF_A_PATH: &[&str] = &[
+    "absolute",
+    "as_posix",
+    "exists",
+    "expanduser",
+    "is_file",
+    "length",
+    "name",
+    "parent",
+    "replace",
+    "resolve",
+    "strip",
+    "toString",
+    "trim",
+];
+
+/// Whether what follows a path (`rest`) reads the file it names: a method of it, or of what its
+/// methods give, that is none of [`METHODS_OF_A_PATH`] (`.read_text()`, `.expanduser().open()`).
+pub(crate) fn reads_the_path(rest: &str) -> bool {
+    // The path may be a string literal, which its quote ends (`"~/x".read_text()`).
+    let mut rest = rest.trim_start_matches(['"', '\'', '`']);
+    while let Some(member) = rest.trim_start().strip_prefix('.') {
+        let name = name_at(member);
+        if name.is_empty() {
+            return false;
+        }
+        if !METHODS_OF_A_PATH.contains(&name) {
+            return true;
+        }
+        let after = &member[name.len()..];
+        rest = match after.trim_start().strip_prefix('(') {
+            Some(inside) => closed(inside).unwrap_or_default(),
+            None => after,
+        };
+    }
+    false
 }
 
 /// How much code before a value, and after it, belongs to its statement.
@@ -169,6 +244,8 @@ pub(crate) enum KeyUse<'a> {
     AlsoIn(Vec<&'a str>),
     /// Its place says, as [`sends_text_of`] judges it.
     Any,
+    /// It is the file's path still, which nothing on its way reads: what gets it holds the path.
+    Path,
     /// It goes into these variables, each holding it as it says: a keypair, or the key's text (the
     /// members of a keypair, or of what holds one, that a destructuring takes).
     Parts(Vec<(&'a str, Holds)>),
@@ -188,9 +265,10 @@ pub(crate) fn sends_key_text<'a>(
     judge: impl Fn(Value) -> KeyUse<'a>,
 ) -> Followed {
     let sends = sends_something(code);
-    follow_texts(code, files, modules, Budget::Uses, |place, value, held| {
+    let judge = |place: Place<'a>, value: Value, held: bool| {
         key_next(judge(value), place, value, held, sends, shows)
-    })
+    };
+    follow_texts(code, files, Holds::Path, modules, Budget::Uses, judge)
 }
 
 /// [`sends_key_text`] for the keypairs code gets without naming their file, from the calls that
@@ -315,13 +393,21 @@ fn key_next<'a>(
                 Next::Found => Next::Found,
             }
         }
+        (KeyUse::Path, place) => match place {
+            Place::Variables(names) | Place::Inside(names) | Place::Held(names) => {
+                Next::to(names, Holds::Path, held)
+            }
+            Place::Members(names) => Next::to(names_of(names), Holds::Path, held),
+            Place::Kept | Place::Shown | Place::Written => Next::Nowhere,
+            place => key_next(KeyUse::Any, place, value, held, sends, shows),
+        },
         (KeyUse::Any, place) => match place {
             // A file the key's text is written to goes on as a copy of the key.
             Place::Written => Next::Found,
             Place::Shown | Place::Unknown if shows => Next::Found,
             Place::Kept | Place::Shown => Next::Nowhere,
             Place::Unknown if !sends => Next::Nowhere,
-            Place::Variables(names) => Next::to(names, value.holds.max(Holds::Text), held),
+            Place::Variables(names) => Next::to(names, value.holds.read(), held),
             Place::Inside(names) => Next::to(names, Holds::Within, held),
             Place::Members(names) => Next::to(names_of(names), Holds::Text, held),
             _ => Next::Found,
@@ -370,13 +456,17 @@ fn follow_text<'a>(
     file: &str,
     judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
 ) -> bool {
-    follow_texts(code, &[file], &Modules::default(), Budget::Values, judge) != Followed::Nowhere
+    let modules = Modules::default();
+    let followed = follow_texts(code, &[file], Holds::Text, &modules, Budget::Values, judge);
+    followed != Followed::Nowhere
 }
 
-/// [`follow`] for the text of a file that code names as each of `files` spells it.
+/// [`follow`] for a file that code names as each of `files` spells it, each mention of which
+/// `holds` its text or its path.
 fn follow_texts<'a>(
     code: &'a str,
     files: &[&str],
+    holds: Holds,
     modules: &Modules<'a>,
     budget: Budget,
     judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
@@ -392,7 +482,7 @@ fn follow_texts<'a>(
         .map(|(at, file)| Value {
             at,
             end: at + file.len(),
-            holds: Holds::Text,
+            holds,
         })
         .collect();
     if values.is_empty() {
@@ -903,7 +993,8 @@ fn place<'a>(
     let mut holds = value.holds;
     let mut rest = within_reach(after);
     if text {
-        given.extend(callbacks(rest).into_iter().map(|name| (name, holds)));
+        // A callback gets what the call it is given to read.
+        given.extend(callbacks(rest).into_iter().map(|name| (name, holds.read())));
     }
     // Whether a service is called with it, whether it has the name of a header or of a credential
     // in an object, whether a function makes something else of it, and whether that is an object.
@@ -918,21 +1009,26 @@ fn place<'a>(
         if public(rest) {
             return Place::Kept;
         }
+        if holds == Holds::Path && reads_the_path(rest) {
+            holds = Holds::Text;
+        }
         rest = closed(rest).unwrap_or_default();
         if text {
             let items = loop_variables(level.before);
             if level.callee.trim_end() == "for" || code[..level.start].trim_end().ends_with("for") {
                 return Place::Variables(items);
             }
-            if items.is_empty() && !starts_value(level.segment, level.key) {
+            let whole = starts_value(level.segment, level.key);
+            if items.is_empty() && !whole && holds != Holds::Path {
                 holds = Holds::Within;
             }
-            let url = holds == Holds::Text && level.argument == 0 && requests_with(&level, false);
+            let one = holds == Holds::Text || (holds == Holds::Path && whole);
+            let url = one && level.argument == 0 && requests_with(&level, false);
             if is_field(rest) || url || COUNTS.contains(&level.function().1) {
                 return Place::Kept;
             }
             let names = items.into_iter().chain(callbacks(rest));
-            given.extend(names.map(|name| (name, holds)));
+            given.extend(names.map(|name| (name, holds.read())));
         }
         // `{token}` is `{token: token}`.
         let short = level.alone && last == at && after.trim_start().starts_with([',', '}']);
@@ -973,6 +1069,10 @@ fn place<'a>(
         let own = modules.own(functions, object, function);
         let parameter = own.and_then(|own| parameter(own, level.argument, level.key));
         given.extend(parameter.map(|name| (name, holds)));
+        // Past a call that may read the file, the value is what it read.
+        if holds == Holds::Path && !function.is_empty() && !KEEPS_A_PATH.contains(&function) {
+            holds = Holds::Text;
+        }
         // The text of an object has no headers.
         header = (header || is_header(key)) && !TEXTS.contains(&function);
         credential |= is_credential(&named);
@@ -1266,7 +1366,12 @@ fn uses<'a>(
         // `key = key.strip()`, but not `f'{key=}'`
         let set = next.starts_with('=') && !["==", "=>", "=}"].iter().any(|w| next.starts_with(w));
         let given = set || (first && next.starts_with(':'));
-        if !whole || Some(at) == given_at || given || in_spans(texts, at) {
+        // `let payer;`, `let payer: Keypair;`: named here, given a value later.
+        let word = before.trim_end().rsplit(|c: char| !part(c)).next();
+        let declared = matches!(word, Some("let" | "var"))
+            && (next.starts_with([';', ',', ':'])
+                || after.trim_start_matches(' ').starts_with('\n'));
+        if !whole || Some(at) == given_at || given || declared || in_spans(texts, at) {
             return None;
         }
         if is_parameter(before, after) || (holds >= Holds::Text && goes_through(before, after)) {

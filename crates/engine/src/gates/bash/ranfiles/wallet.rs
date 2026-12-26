@@ -1,13 +1,14 @@
 use std::ops::Range;
 
 use super::checks::{
-    only_checked, other_spellings, redefines_a_check, spelled_otherwise, Replaced,
+    only_checked, other_spellings, redefines_a_check, spelled_otherwise, Replaced, ANSWERS_ONLY,
 };
 use super::discovery::Kind;
 use super::key_use::{
     assigned_to, assigned_whole, check_at, destructured_keypair, first_word, given_by,
-    gives_the_path, held_keypair, last_name, loads_a_keypair, returned_by, returned_from,
-    secret_taken, solana_cli, starts_a_solana_cli, PASSES, SENDS, SIGNS_WITH,
+    gives_the_path, held_keypair, last_name, loads_a_keypair, path_goes, returned_by,
+    returned_from, secret_taken, solana_cli, starts_a_solana_cli, PathGoes, PASSES, SENDS,
+    SIGNS_WITH,
 };
 #[cfg(doc)]
 use super::keys_sent;
@@ -181,8 +182,8 @@ pub(super) fn follows_key<'a>(
         Key::Default => "",
     };
     let (comments, texts) = text_spans(code, kind);
-    let trusted = !redefines_a_check(code, &texts, kind)
-        && (path.is_empty() || !spelled_otherwise(code, path, &comments));
+    let redefined = redefines_a_check(code, &texts, kind);
+    let trusted = !redefined && (path.is_empty() || !spelled_otherwise(code, path, &comments));
     let replaced = Replaced::of(code, &texts);
     let statements = statements(code);
     let imported = imports(code, &statements);
@@ -238,6 +239,22 @@ pub(super) fn follows_key<'a>(
             return started(rebuilt, solana, sends, &|| KeyUse::Any);
         }
         let brackets = calls::around(code, at);
+        // The path of the file is no key: told in a message, it shows none of it, and a variable
+        // that gets it holds the path still. What a function of the code's own returns is followed
+        // as before, and so is code that may make a check read the file.
+        if value.holds == Holds::Path && !redefined {
+            let own = |bracket: &calls::Bracket| {
+                modules.runs(&functions, bracket).is_some() || replaced.runs(Some(bracket), None)
+            };
+            let top = brackets.last().map_or(at, |b| b.start);
+            match path_goes(code, &texts, (at, end), own) {
+                Some(PathGoes::Told) => return KeyUse::Kept,
+                Some(PathGoes::On) if returned_from(code, &texts, kind, top).is_none() => {
+                    return KeyUse::Path
+                }
+                _ => {}
+            }
+        }
         // A function of the code's own is no call of [`PASSES`] (its `load(p)`).
         let call = brackets.iter().find(|b| {
             let passes =
@@ -269,7 +286,10 @@ pub(super) fn follows_key<'a>(
         if replaced.runs(call, checked) {
             return KeyUse::Sent;
         }
-        if trusted && checked.is_some() {
+        // A check that answers only whether the file is there shows none of the key, however else
+        // the code spells the file.
+        let answers = !redefined && checked.is_some_and(|name| ANSWERS_ONLY.contains(&name));
+        if (trusted && checked.is_some()) || answers {
             return KeyUse::Kept;
         }
         let Some(call) = call else {

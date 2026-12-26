@@ -159,7 +159,7 @@ const fn grammar(
 }
 
 /// The short flags of GNU and BSD `xargs` that take a value.
-const XARGS_VALUES: &str = "ILnPsdEaJRS";
+pub(super) const XARGS_VALUES: &str = "ILnPsdEaJRS";
 
 /// Wrappers: `(name, value-taking short flags, long options, positionals before the command)`.
 /// The long options are all of the wrapper's, so that an abbreviation reads as getopt_long reads

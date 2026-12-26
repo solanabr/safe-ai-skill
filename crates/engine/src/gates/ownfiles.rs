@@ -11,19 +11,22 @@
 //! another project at a higher tier.
 //!
 //! The surfaces are the ones every tier uses, nothing copied: the tamper tripwire's protected state
-//! and its plugin folders ([`tamper::own_files_bash`], [`tamper::own_files_write`]), the read
-//! gate's state key ([`read::decide_own`], [`read::own_path`]), `gate-mcp`'s path arguments and
-//! executor code ([`read::mcp_paths`], [`mcpexec::code_parts`]), and the adapters' targets narrowed
-//! to safe-ai-skill's own ([`CodexTargets::own`], `adapt_opencode::Targets::own`). Above Off their
-//! verdicts are part of those gates, and [`mcp`] runs in `gate-mcp` at every tier.
+//! and its plugin folders ([`tamper::own_files_bash`], [`tamper::own_files_write`]), a lock or an
+//! opening of the folders and files that hold the plugin ([`locks::decide_own`]), the read gate's
+//! state key ([`read::decide_own`], [`read::own_path`]), `gate-mcp`'s path arguments and executor
+//! code ([`read::mcp_paths`], [`mcpexec::code_parts`]: Python and Node code as the same code
+//! typed), and the adapters' targets narrowed to safe-ai-skill's own ([`CodexTargets::own`],
+//! `adapt_opencode::Targets::own`). Above Off their verdicts are part of those gates, and [`mcp`]
+//! runs in `gate-mcp` at every tier.
 
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::adapt::{self, CodexTargets};
+use crate::gate::Verdict;
 use crate::gates::read::{self, ReadVerdict};
-use crate::gates::{mcpexec, tamper};
+use crate::gates::{locks, mcpexec, tamper};
 use crate::io::Decision;
 use crate::policy::Policy;
 
@@ -33,7 +36,17 @@ pub const PREFIX: &str = "safe-ai-skill protects its own files, at tier off too:
 /// The verdict on a Bash `command` run in `cwd`; under Codex also its hook config and engines
 /// ([`CodexTargets::own`]).
 pub fn bash(command: &str, cwd: &Path) -> Decision {
-    let decision = tamper::own_files_bash(command, cwd);
+    let mut decision = own_line(command, cwd);
+    // What typed code hands a process launcher, as the line it runs.
+    if matches!(decision, Decision::Defer) && runs_interpreter(command) {
+        let parsed = crate::context::shell::parse(command);
+        for line in crate::gates::bash::launched_lines(&parsed) {
+            decision = own_line(&line, cwd);
+            if !matches!(decision, Decision::Defer) {
+                break;
+            }
+        }
+    }
     if !matches!(decision, Decision::Defer) || !adapt::is_codex() {
         return told(decision);
     }
@@ -42,6 +55,27 @@ pub fn bash(command: &str, cwd: &Path) -> Decision {
         Some(reason) => told(Decision::Deny { reason }),
         None => Decision::Defer,
     }
+}
+
+/// The verdict on one Bash line run in `cwd`: the tamper tripwire's own files, then a lock or an
+/// opening of the folders and files that hold the plugin ([`locks`]).
+fn own_line(line: &str, cwd: &Path) -> Decision {
+    let decision = tamper::own_files_bash(line, cwd);
+    if let (Decision::Defer, Some(Verdict::Deny(reason))) =
+        (&decision, locks::decide_own(line, cwd))
+    {
+        return Decision::Deny { reason };
+    }
+    decision
+}
+
+/// Whether `command` may run an interpreter whose code could launch a command.
+fn runs_interpreter(command: &str) -> bool {
+    [
+        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby",
+    ]
+    .iter()
+    .any(|name| command.contains(name))
 }
 
 /// The verdict on a `Write|Edit|MultiEdit|NotebookEdit` call, or (`tool` `apply_patch`, Codex) on
@@ -91,7 +125,7 @@ pub fn mcp(tool: &str, input: Option<&Value>, cwd: &Path, policy: &Policy) -> De
         }
     }
     for command in shell {
-        let decision = bash(command, cwd);
+        let decision = bash(&command, cwd);
         if !matches!(decision, Decision::Defer) {
             return decision;
         }
