@@ -144,7 +144,7 @@ fn a_wallet_goes_by_its_name_alone() {
         "find \"$OUT_DIR\" -name id.json -delete",
         "find \"$(cat d.txt)\" -name '*.json' -delete",
         "find \"$OUT_DIR\"/../.config -name '*.json' -delete",
-        "find \"$OUT_DIR\"/solana -name '*.json' -delete",
+        "find \"$OUT_DIR\"/.config/solana -name '*.json' -delete",
         "cd \"$OUT_DIR\"/.config && find . -name '*.json' -delete",
     ];
     let rows: Vec<(Call, Call)> = rows
@@ -152,6 +152,13 @@ fn a_wallet_goes_by_its_name_alone() {
         .map(|line| (Call::bash(*line), spelled()))
         .collect();
     w.assert_refused(&rows);
+    // A folder named only `solana` is as often a project's own.
+    let silent = [
+        "find \"$OUT_DIR\"/solana -name '*.json' -delete",
+        "find \"$OUT_DIR\" -type d -name solana -exec rm -rf {} +",
+        "find \"$OUT_DIR\" -path '*/app/solana/*' -delete",
+    ];
+    w.assert_silent(&silent.map(Call::bash));
 }
 
 /// A name only a store has counts in the start as in a test.

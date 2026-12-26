@@ -935,6 +935,8 @@ struct Entries {
 struct LineListings {
     folders: std::collections::HashMap<PathBuf, Folder>,
     entries: std::collections::HashMap<PathBuf, Rc<Entries>>,
+    /// What [`program_once`] was told of a program's name on a search path.
+    programs: std::collections::HashMap<(String, std::ffi::OsString), bool>,
     unread: std::collections::HashSet<PathBuf>,
 }
 
@@ -960,6 +962,27 @@ pub(crate) fn unread(pattern: &Path) -> bool {
             .as_ref()
             .is_some_and(|line| line.unread.contains(pattern))
     })
+}
+
+/// What `look` says of the program `name` that the search path `path` leads to, asked once a line: each
+/// guard asks it of each of the line's commands, and the answer reads every folder of the path.
+pub(crate) fn program_once(
+    name: &str,
+    path: &std::ffi::OsStr,
+    look: impl FnOnce() -> bool,
+) -> bool {
+    let key = (name.to_string(), path.to_os_string());
+    let known = LISTINGS.with(|cache| cache.borrow().as_ref()?.programs.get(&key).copied());
+    if let Some(known) = known {
+        return known;
+    }
+    let told = look();
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            line.programs.insert(key, told);
+        }
+    });
+    told
 }
 
 /// While it lives, [`listed`] keeps what it lists: the checks of one command line list a folder
@@ -1775,6 +1798,29 @@ mod tests {
             std::env::temp_dir().join(format!("localfs-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A program is looked up once while a listing lives, again for another name or search path, and each
+    /// time where none does.
+    #[test]
+    fn a_program_is_looked_up_once_a_line() {
+        let looks = std::cell::Cell::new(0);
+        let ask = |name: &str, path: &str, answer: bool| {
+            program_once(name, std::ffi::OsStr::new(path), || {
+                looks.set(looks.get() + 1);
+                answer
+            })
+        };
+        assert!(ask("rm", "/bin", true) && !ask("rm", "/bin", false));
+        assert_eq!(looks.replace(0), 2);
+        {
+            let _listings = Listings::enter();
+            assert!(ask("rm", "/bin", true) && ask("rm", "/bin", false));
+            assert!(!ask("cp", "/bin", false) && !ask("rm", "/tmp:/bin", false));
+            assert_eq!(looks.replace(0), 3);
+        }
+        assert!(!ask("rm", "/bin", false));
+        assert_eq!(looks.get(), 1);
     }
 
     /// What the line's listing tells of an entry is what a lookup of it does, with and without one: a

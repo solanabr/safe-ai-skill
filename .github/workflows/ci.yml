@@ -845,6 +845,7 @@ jobs:
             a_listing_budget_limits_archive_and_upload_time \
             naming_or_clearing_a_crowded_folder_says_nothing_at_once \
             naming_files_in_a_folder_of_507k_entries_is_answered_at_once \
+            a_line_of_many_variables_is_answered_in_time_that_grows_as_its_length \
             a_wallet_used_in_4200_places_is_asked_about_in_time \
             a_big_flat_folder_leaves_an_upload_judged_in_time \
             a_long_line_of_arithmetic_expansions_is_scanned_in_linear_time \

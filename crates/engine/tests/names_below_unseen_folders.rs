@@ -149,6 +149,7 @@ fn other_names_below_an_unseen_folder_are_silent() {
         ("find \"$SAS_X\" -type f -delete", ""),
         ("find \"$SAS_X\" -type f -mtime +7 -delete", ""),
         ("find \"$SAS_X/logs\" -delete", ""),
+        ("find \"$SAS_X\" -type d -name solana -exec rm -rf {} +", ""),
         ("fd -e log . \"$SAS_X\" -X rm", ""),
         ("cd \"$SAS_X\" && rm -rf dist", ""),
         ("cd \"$SAS_X\" && rm -rf ../dist", ""),

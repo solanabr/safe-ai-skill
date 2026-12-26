@@ -891,17 +891,24 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
         };
         // What the command removes or moves away with all below it.
         let feeds = feeds_deleter(&parsed, cmd);
-        let removed = match dotdot || named || all_back.any() {
+        let mut removed = match dotdot || named || all_back.any() {
             true => removed_words(cmd, feeds),
             false => Vec::new(),
         };
+        // What typed code deletes or moves: `ln -s ~/.claude l; python3 -c "shutil.rmtree('l/plugins')"`.
+        let by_code = match all_back.any() {
+            true => removed_by_code(cmd),
+            false => Vec::new(),
+        };
+        removed.extend(by_code.iter().map(|word| word.text.clone()));
+        let removed = removed;
         let scopes = || match elsewhere.is_empty() {
             true => std::slice::from_ref(scope).iter(),
             false => elsewhere.iter(),
         };
         let words = || {
             let words = cmd.words.iter().chain(written.iter().copied());
-            words.chain(&unnamed)
+            words.chain(&unnamed).chain(&by_code)
         };
         // What a list the line does not show hands an `xargs`, with no name after it, is no folder of
         // ours by itself: all of such a one is the delete guard's, from Medium up.
@@ -933,7 +940,16 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
             // ~/.claude nl && mv nl/plugins k2`.
             if removes && line.back.borrow().any() {
                 let places = spelled_places(word, scope, &line.back.borrow());
-                if places.iter().any(|place| takes_own_at(place, resolved())) {
+                // Where the line does not say where the link leads, what is spelled after it counts by
+                // its name, as after a start it does not show.
+                let after = |rest: &PathBuf| {
+                    finddelete::names_home_folder(rest, true) && takes_own(rest, resolved())
+                };
+                let paths = spelled_paths(word, scope).into_iter();
+                let mut unseen = paths.flat_map(|path| line.back.borrow().unseen_rests(&path));
+                if places.iter().any(|place| takes_own_at(place, resolved()))
+                    || unseen.any(|rest| after(&rest))
+                {
                     found = holds(resolved()).map(|kind| holds_reason(&word.text, kind));
                     return;
                 }
@@ -1431,6 +1447,29 @@ fn removed_words(cmd: &SimpleCommand, feeds: bool) -> Vec<String> {
         "mv" | "gmv" => ended_words(cmd, feeds),
         _ => Vec::new(),
     }
+}
+
+/// The paths quoted in the code `cmd` hands an interpreter, where that code calls something that takes
+/// a folder away with all in it.
+fn removed_by_code(cmd: &SimpleCommand) -> Vec<Word> {
+    const CALLS: &[&str] = &[
+        "rmtree",
+        "rmSync",
+        "rmdirSync",
+        "rm_rf",
+        "rm_r",
+        "remove_tree",
+        "renameSync",
+        "os.rename",
+        "os.replace",
+        "shutil.move",
+    ];
+    if shell::interpreter_at(&cmd.words).is_none() {
+        return Vec::new();
+    }
+    let code = cmd.words.iter().skip(1).map(|word| word.text.as_str());
+    let code = code.filter(|text| CALLS.iter().any(|call| text.contains(call)));
+    code.flat_map(quoted_paths).map(Word::spelled).collect()
 }
 
 /// A deleter's operands as written, past its options (`--` ends them), and whether an option of its
@@ -8462,10 +8501,17 @@ impl Places {
                     if !made.own && bare {
                         continue;
                     }
+                    // A link of the line's own where a clone may hold one too leads where the line
+                    // spells it (`ln -s ../app r/app`).
+                    let spelled = made.own && self.made.spells_all(&made.part);
+                    if spelled {
+                        out.extend(self.made.spelled_places(&path));
+                    }
+                    let own = made.own && !spelled;
                     let unplaced = Path::new("/?");
                     out.push(unplaced.join(&rest));
                     out.extend(homes.home.iter().map(|home| home.join(&rest)));
-                    if made.own {
+                    if own {
                         out.push(unplaced.join(".claude").join(&rest));
                         out.extend(homes.config_dir.iter().map(|dir| dir.join(&rest)));
                     }

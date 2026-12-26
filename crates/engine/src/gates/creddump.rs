@@ -7470,6 +7470,22 @@ fn resolve_all(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
     places
 }
 
+/// [`resolve_all`] for a word whose own link goes, not what it leads to: through the links that the
+/// line places above it alone (`tar -xf a.tar && rm out`, `out` a link in the archive).
+fn kept_places(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
+    let mut places = spelled_places(word, cwds);
+    let through: Vec<PathBuf> = line_facts(|line| {
+        let split = places.iter().filter_map(|p| p.parent().zip(p.file_name()));
+        let moved = split.flat_map(|(folder, name)| {
+            let folders = line.copied.before(folder, line.at).into_iter();
+            folders.map(move |folder| folder.join(name))
+        });
+        moved.collect()
+    });
+    places.extend(through);
+    places
+}
+
 /// Absolute candidates for `word`: home forms expanded, relative forms joined to each cwd. From a
 /// directory that cannot be placed ([`UNPLACED`]) a relative path could be anywhere: it counts in
 /// each worst folder, the homes, the project and `/`, and each of its tails in each home
@@ -8673,7 +8689,11 @@ fn candidate_hit(word: &str, cwds: &[PathBuf], exempt: Exempt) -> Option<Matched
     };
     // A folder as spelled and without its links is listed once ([`lists_anew`]).
     let mut listed = Vec::new();
-    for path in resolve_all(word, cwds) {
+    let places = match exempt.keeps_link() {
+        true => kept_places(word, cwds),
+        false => resolve_all(word, cwds),
+    };
+    for path in places {
         if wild {
             // What a delete clears in a temporary folder outside the project is not listed.
             if exempt.deletes() && cwds.first().is_some_and(|cwd| disposable(&path, cwd)) {

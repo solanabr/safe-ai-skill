@@ -18,7 +18,7 @@ use super::{resolve_all, Matched, METADATA};
 use crate::context::shell::{self, SimpleCommand, Step, Word};
 use crate::gates::cds::{folded, folder_after, ByCd, Folder};
 use crate::gates::finddelete::{self, Finder, Handed, Pick, Reading, Target};
-use crate::gates::unknowns::LineNames;
+use crate::gates::unknowns::{self, LineNames};
 use crate::gates::{credpaths, secretpath, targets};
 
 /// Most entries looked at in one store or transcripts tree, those nearest its folder first; and in a
@@ -483,6 +483,7 @@ fn files_of(
         let texts = scope.texts(&word);
         // Each as a shell word, as the finder prints it, and where it is.
         let mut starts: Vec<(String, String, Option<PathBuf>)> = Vec::new();
+        let mut unseen = false;
         for text in texts.iter().filter(|text| text.empty.is_empty()) {
             let relative = !Path::new(&text.text).has_root();
             if let (Folder::Unset(tail), true) = (folder, relative) {
@@ -492,6 +493,7 @@ fn files_of(
                     false => format!("{NOWHERE}/{}", glob_word(&below.to_string_lossy())),
                 };
                 starts.push((shown, text.text.clone(), Some(cwd.to_path_buf())));
+                unseen = true;
                 continue;
             }
             let dirs: Vec<Option<&Path>> = match folder {
@@ -510,6 +512,7 @@ fn files_of(
         }
         if starts.is_empty() {
             starts.push((quoted(&word.text, true), word.text.clone(), None));
+            unseen = true;
         }
         for (start, printed, at) in &starts {
             let start = start.trim_end_matches('/');
@@ -542,6 +545,10 @@ fn files_of(
                 }
                 let last = parts.len().saturating_sub(1);
                 for (i, part) in parts.iter().enumerate() {
+                    // Below a start the hook cannot see, a key's name is one in a home's ssh folder.
+                    if unseen && i == last && unknowns::spells_ssh_key(part) {
+                        out.push(format!("{start}/.ssh/{}", glob_word(part)));
+                    }
                     let named = credpaths::spelled_anywhere(part, i == last);
                     out.extend(named.iter().map(|n| format!("{start}/{}", glob_word(n))));
                     if i == last && picks_tables(part) && holds_profiles(at.as_deref()) {

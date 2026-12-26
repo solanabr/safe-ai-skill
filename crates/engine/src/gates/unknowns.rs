@@ -389,12 +389,24 @@ pub(crate) fn names_of(command: &str, parsed: &Parsed, start: &targets::Scope) -
     LineNames::of(&sourced)
 }
 
+/// The kinds of key `ssh-keygen` names a file by (`id_ed25519`).
+const SSH_KEY_KINDS: &[&str] = &["rsa", "dsa", "ecdsa", "ecdsa_sk", "ed25519", "ed25519_sk"];
+
 /// Whether `path` ends in the name of an ssh key as `ssh-keygen` gives it (`id_ed25519`).
 pub(crate) fn names_ssh_key(path: &str) -> bool {
-    const KINDS: &[&str] = &["rsa", "dsa", "ecdsa", "ecdsa_sk", "ed25519", "ed25519_sk"];
     let name = path.rsplit('/').next().unwrap_or(path);
     name.strip_prefix("id_")
-        .is_some_and(|kind| KINDS.contains(&kind))
+        .is_some_and(|kind| SSH_KEY_KINDS.contains(&kind))
+}
+
+/// Whether the name pattern `part` spells the name of an ssh key: `id_ed25519`, or `id_*` and the like,
+/// which could match one.
+pub(crate) fn spells_ssh_key(part: &str) -> bool {
+    part.starts_with("id_")
+        && glob::Pattern::new(part).is_ok_and(|pattern| {
+            let mut kinds = SSH_KEY_KINDS.iter();
+            kinds.any(|kind| pattern.matches(&format!("id_{kind}")))
+        })
 }
 
 /// Whether `word` expands `$_`, the last word of the command before.

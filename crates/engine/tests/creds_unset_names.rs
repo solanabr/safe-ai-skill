@@ -52,6 +52,9 @@ fn everyday() -> Vec<Call> {
         // A pattern that spells an extension alone, and a name a copy leaves out.
         r#"find "$HOME/$DIR" -name '*.json' -exec jq . {} +"#,
         r#"find "$HOME/$DIR" -name '*.json' | xargs cat"#,
+        r#"find "$DIR" -name 'id_*.sql' -exec cat {} +"#,
+        r#"find "$DIR" -name id_ed25519.pub -exec cat {} +"#,
+        r#"find "$DIR" -name id_ed25519 -exec chmod 600 {} +"#,
         r#"rsync -a --exclude id.json "$SRC/" "$DST/""#,
         r#"rsync -a --exclude '*.pem' "$SRC/" "$DST/""#,
         // A function's folder is what its calls give it, and `"$@"` runs that.
@@ -101,6 +104,10 @@ fn spelled(w: &World) -> Vec<(Call, Call)> {
         ("D=$(cat d.txt); cat \"H/$D\"", &id),
         ("read -r f < d.txt; cat \"H/$f\"", &id),
         ("for d in .ssh app; do cat \"H/$d/id_ed25519\"; done", &id),
+        // A finder goes through all that is below such a start, a home's ssh folder too.
+        ("find \"$D\" -name id_ed25519 -exec cat {} +", &id),
+        ("find \"$D\" -name 'id_*' | xargs cat", &id),
+        ("cd \"$D\" && find . -name id_rsa -exec cat {} +", &id),
     ]
     .into_iter()
     .map(|(line, twin)| {

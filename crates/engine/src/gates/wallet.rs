@@ -1716,22 +1716,34 @@ fn finder_deletes(
             named.push(wallet);
         }
     }
-    // From a start that names nothing by itself, where a test spells the name of a wallet or of the
-    // folder it is in (`-name id.json`, not `-name '*.json'`).
+    // From a start that names nothing by itself, where a test spells the name of a wallet
+    // (`-name id.json`, not `-name '*.json'`) or `.config/solana`; a folder named only `solana` is as
+    // often a project's own.
     let is_wallet = |name: &str| {
         let mut names = wallets.canonical.iter().filter_map(|path| path.file_name());
-        name == "solana" || names.any(|wallet| wallet.to_string_lossy().to_lowercase() == name)
-    };
-    let twin = |path: &Path| finddelete::renamed(path, is_wallet);
-    let reading = finddelete::Reading {
-        unset_anywhere: false,
-        spelled: &|tail| finddelete::names_home_folder(tail, true) || twin(tail) != tail,
-        twin: Some(&twin),
-        unfinished: Some(links_unread),
-        ..finddelete::Reading::worst()
+        names.any(|wallet| wallet.to_string_lossy().to_lowercase() == name)
     };
     let home = homes.expand_base();
-    let found = finddelete::line_could_delete(text, Some(cwd), home, &targets, &reading)?;
+    let deletes = |guarded: &dyn Fn(&str) -> bool| {
+        let twin = |path: &Path| finddelete::renamed(path, guarded);
+        let reading = finddelete::Reading {
+            unset_anywhere: false,
+            spelled: &|tail| finddelete::names_home_folder(tail, true) || twin(tail) != tail,
+            twin: Some(&twin),
+            unfinished: Some(links_unread),
+            ..finddelete::Reading::worst()
+        };
+        finddelete::line_could_delete(text, Some(cwd), home, &targets, &reading)
+    };
+    // `-path '*/.config/solana/*'` picks neither where one of the two names is another.
+    let in_config = || {
+        let plain = text.replace(['"', '\'', '\\'], "").to_lowercase();
+        let found = plain
+            .contains(".config")
+            .then(|| deletes(&|name| name == "solana"))??;
+        deletes(&|name| name == ".config").map(|_| found)
+    };
+    let found = deletes(&is_wallet).or_else(in_config)?;
     Some(format!(
         "`find` from `{}` deletes what its tests match, and they could match {}",
         found.start,
@@ -1949,7 +1961,9 @@ mod tests {
             "fd -H id.json \"$SAS_UNSET\" -X rm".to_string(),
             "cd \"$SAS_UNSET\" && find . -name id.json -delete".to_string(),
             "cd \"$SAS_UNSET\"/x && find . -iname ID.json -exec rm {} +".to_string(),
-            "find \"$SAS_UNSET\" -name solana -exec rm -rf {} +".to_string(),
+            "find \"$SAS_UNSET\" -path '*/.config/solana' -exec rm -rf {} +".to_string(),
+            "find \"$SAS_UNSET\" -path '*/.config/solana/*' -delete".to_string(),
+            "find \"$SAS_UNSET\" -ipath '*.CONFIG/Solana*' -delete".to_string(),
             // From one that may be any.
             "find \"$(cat d.txt)\" -name '*.json' -delete".to_string(),
             "D=$(cat d.txt); find \"$D\" -name '*.json' -delete".to_string(),
@@ -1969,6 +1983,10 @@ mod tests {
             format!("find -L -P {t}/hl -name id.json -delete"),
             "find . -name '*.json' -delete".to_string(),
             "find \"$SAS_UNSET\" -name '*.json' -delete".to_string(),
+            "find \"$SAS_UNSET\" -type d -name solana -exec rm -rf {} +".to_string(),
+            "find \"$SAS_UNSET\" -path '*/app/solana/*' -delete".to_string(),
+            "find \"$SAS_UNSET\" -name .config -prune -o -name solana -exec rm -rf {} +"
+                .to_string(),
             "find \"$SAS_UNSET/logs\" -type f -delete".to_string(),
             "find \"$SAS_UNSET\" ! -name '*.bak' -name '*.json' -delete".to_string(),
             "find -L \"$SAS_UNSET\" -name '*.json' -delete".to_string(),

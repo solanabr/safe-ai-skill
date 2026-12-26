@@ -1512,6 +1512,25 @@ impl Made {
         self.links.makes && !self.own && self.links.made.is_empty()
     }
 
+    /// Whether the line makes a link at `part` and spells out where each one it makes there leads,
+    /// whatever else may make one there.
+    pub(crate) fn spells_all(&self, part: &Path) -> bool {
+        let made = self.links.made.iter().enumerate();
+        let mut leads = made
+            .filter(|(_, link)| *link == part)
+            .map(|(at, _)| self.links.leads.get(at));
+        let spelled = |leads: Option<&Vec<_>>| leads.is_some_and(|leads| !leads.is_empty());
+        leads.next().is_some_and(spelled) && leads.all(spelled)
+    }
+
+    /// What follows the links of the line's own in `path` that lead where the line does not spell out
+    /// (`ln -s "$(cat t.txt)" nl`, then `nl/x`).
+    pub(crate) fn unseen_rests(&self, path: &Path) -> Vec<std::path::PathBuf> {
+        let own = |made: &MadeRest| made.named && self.links.made.contains(&made.part);
+        let rests = self.rests_of(path).into_iter().filter(own);
+        rests.map(|made| made.rest).collect()
+    }
+
     /// What follows a `..` of `path` that steps back from a link the line makes, or points elsewhere,
     /// to a place it does not spell out, and whether the link may be the line's own
     /// ([`MadeRest::own`]): one the path goes through (`tl/../x`), or one such a link leads through

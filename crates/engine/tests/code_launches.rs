@@ -171,6 +171,34 @@ fn a_part_the_code_computes_is_a_name_the_hook_cannot_know() {
     w.assert_as_strict(&rows);
 }
 
+/// What the user reads has such a part as `…`, and says that the code computes it.
+#[test]
+fn a_part_the_code_computes_shows_as_an_ellipsis() {
+    let w = World::new("launch-shown");
+    let one = "a folder the code computes";
+    let part = "a part it computes";
+    for (code, says) in [
+        ("os.system('rm -rf ' + sys.argv[1] + '/*')", part),
+        ("os.system('rm -rf ' + sys.argv[1] + '/')", part),
+        ("os.system('rm -rf ' + sys.argv[1] + '/Documents')", one),
+        (
+            "os.system('mv ' + sys.argv[1] + '/* /tmp/x')",
+            "the part the code computes",
+        ),
+        ("os.system('cd ' + sys.argv[1] + ' && rm -rf *')", ""),
+        ("os.system('chmod -R 777 ' + sys.argv[1] + '/*')", ""),
+        ("os.system('cat ~/' + sys.argv[1] + '/.netrc')", ""),
+    ] {
+        let line = Call::bash(format!("python3 -c \"import os, sys; {code}\""));
+        for setting in DECIDING {
+            let (said, reason) = w.decide(setting, &line);
+            assert_eq!(said, "deny", "{code}: {reason}");
+            assert!(!reason.contains("CODE_PART"), "{code}: {reason}");
+            assert!(reason.contains(says), "{code}: {reason}");
+        }
+    }
+}
+
 #[test]
 fn what_code_only_names_or_runs_plainly_stays_silent() {
     let w = World::new("launch-ordinary");

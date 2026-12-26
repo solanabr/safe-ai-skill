@@ -28,6 +28,13 @@ fn world(tag: &str) -> World {
         std::os::unix::fs::symlink(w.home.join(to), w.temp.join(link)).unwrap();
     }
     std::os::unix::fs::symlink(w.home.join(".ssh"), w.proj.join("keys")).unwrap();
+    // `keys.tar` holds `out`, a link to the same folder.
+    let packed = w.temp.join("packed");
+    std::fs::create_dir_all(&packed).unwrap();
+    std::os::unix::fs::symlink(w.home.join(".ssh"), packed.join("out")).unwrap();
+    let mut tar = std::process::Command::new("tar");
+    tar.args(["-cf", "keys.tar", "-C"]).arg(&packed).arg("out");
+    assert!(tar.current_dir(&w.proj).status().unwrap().success());
     w
 }
 
@@ -46,6 +53,10 @@ fn link_alone(w: &World) -> Vec<Call> {
         "rm keys".to_string(),
         format!("find {t}/sshl -delete"),
         "find \"$TMPDIR\"/sshl -delete".to_string(),
+        // `out`, a link that the archive holds.
+        "tar -xf keys.tar && rm out".to_string(),
+        "tar -xf keys.tar && unlink out".to_string(),
+        "tar -xf keys.tar && mv out old".to_string(),
         format!("find {t} -name sshl -delete"),
         format!("find {t} -maxdepth 1 -type l -name 'ssh*' -exec rm {{}} +"),
         format!("mv {t}/sshl {t}/old"),
@@ -103,6 +114,18 @@ fn through_the_link(w: &World) -> Vec<(Call, Call)> {
             format!("cp {h}/.ssh/id_ed25519 d/x"),
         ),
         (format!("cat {t}/keyl"), format!("cat {h}/.ssh/id_ed25519")),
+        (
+            "tar -xf keys.tar && cat out/id_ed25519".to_string(),
+            format!("cat {h}/.ssh/id_ed25519"),
+        ),
+        (
+            "tar -xf keys.tar && mv out old && cat old/id_ed25519".to_string(),
+            format!("cat {h}/.ssh/id_ed25519"),
+        ),
+        (
+            "tar -xf keys.tar && rm out/id_ed25519".to_string(),
+            format!("rm {h}/.ssh/id_ed25519"),
+        ),
         // Into the folder a link leads to, one that the line makes among them.
         (
             format!("ln -sf d {t}/walletd"),

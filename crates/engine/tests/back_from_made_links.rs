@@ -58,6 +58,20 @@ const TAKES_OURS: &[&str] = &[
     "ln -sfn \"$(cat d.txt)\" {t}/tl && cd -P {t}/tl/.. && rm -rf .claude",
     "ln -sfn {h}/.claude/sub {t}/tl && tar -xzf r.tgz && mv {t}/tl/../plugins {t}/k2",
     "ln -s {h}/.claude {t}/nl && tar -xzf r.tgz && mv {t}/nl/plugins {t}/k2",
+    // A target by a pattern, a link that goes along with its folder, and typed code that makes one or
+    // goes through one.
+    "ln -s {h}/.cl* {t}/nl && mv {t}/nl/plugins {t}/k2",
+    "mkdir {t}/ap && ln -s {h}/.claude {t}/ap/nl && mv {t}/ap {t}/ap2 && rm -rf {t}/ap2/nl/plugins",
+    "mkdir {t}/ap && ln -s {h}/.claude {t}/ap/nl && cp -R {t}/ap {t}/ap2 && rm -rf {t}/ap2/nl/plugins",
+    "python3 -c \"import os; os.symlink('{h}/.claude', '{t}/nl')\"; rm -rf {t}/nl/plugins",
+    "python3 -c \"import os; os.symlink(os.path.expanduser('~/.claude'), '{t}/nl')\"; rm -rf {t}/nl/plugins",
+    "node -e \"require('fs').symlinkSync('{h}/.claude', '{t}/nl')\"; rm -rf {t}/nl/plugins",
+    "ln -s {h}/.claude {t}/nl; python3 -c \"import shutil; shutil.rmtree('{t}/nl/plugins')\"",
+    // The link itself, moved to another folder or copied, and one that leads where the line does not
+    // say, with a name of ours after it.
+    "mkdir {t}/ap && ln -s {h}/.claude {t}/ap/nl && mv {t}/ap/nl {t}/nm && rm -rf {t}/nm/plugins",
+    "ln -s {h}/.claude {t}/nl && cp -P {t}/nl {t}/nm && rm -rf {t}/nm/plugins",
+    "ln -s \"$(cat t.txt)\" {t}/nl && rm -rf {t}/nl/.claude/plugins",
     // Every `cd` steps back as the system does after `set -P`.
     "set -P; ln -sfn {h}/sub {t}/tl; cd {t}/tl/..; rm -rf .claude",
     "set -eo physical; ln -sfn {h}/sub {t}/tl; cd {t}/tl/..; rm -rf .claude",
@@ -86,6 +100,12 @@ fn other_folders_beside_a_made_link_may_go() {
         "ln -sfn {h}/sub {t}/tl && cd {t}/tl/.. && ls",
         "ln -sfn {h}/sub {t}/tl && cd -PL {t}/tl/.. && ls",
         "ln -s ../x y && cd -P y/.. && rm -rf build",
+        "mkdir app && ln -s \"$PWD\"/dist app/nl && mv app ap2 && rm -rf ap2/nl/cache",
+        "ln -s dist nl && mv nl nm && rm -rf nm/plugins",
+        "ln -s \"$(cat t.txt)\" nl && rm -rf nl/cache nl/dist nl/.cache",
+        "python3 -c \"import os; os.symlink('dist', 'nl')\"; rm -rf nl/cache",
+        "ln -s dist nl; python3 -c \"import shutil; shutil.rmtree('nl/cache')\"",
+        "git clone https://example.org/x.git r && ln -s ../app r/app && cp b.txt r/app/settings.json",
         "ln -sfn releases/2 current && mv current/cache {t}/old",
         "ln -sfn releases/2 current && mv current/../cache {t}/old",
         "set -euo pipefail; ln -sfn {h}/sub {t}/tl; cd {t}/tl/..; ls",

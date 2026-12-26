@@ -60,6 +60,7 @@ use std::time::{Duration, SystemTime};
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
+use crate::gates::codeuse;
 use crate::gates::finddelete::{self, Finder, FDS, FINDS};
 use crate::gates::keyfiles::clean::BUILD_DIRS;
 use crate::gates::targets::{self, Scope, Text};
@@ -1934,6 +1935,13 @@ fn refusal(hit: &Hit, how: How) -> String {
     };
     let shown = &hit.shown;
     if let Some((name, path)) = &hit.empty {
+        if codeuse::is_code_part(name) {
+            return format!(
+                "safe-ai-skill delete guard: the code typed on the line deletes `{shown}`, a path with a \
+                 part it computes, which the hook cannot know without running it; with nothing there \
+                 that is `{path}`, {what}; spell the path out, or ask the user to run it."
+            );
+        }
         let instead = match name.as_str() {
             "TMPDIR" => "write `${TMPDIR:-/tmp}` so it is the temporary folder there too".into(),
             _ => format!("write `${{{name}:?}}` so an unset variable stops the command"),
@@ -1999,11 +2007,17 @@ fn refusal(hit: &Hit, how: How) -> String {
              folder the command runs in; write `${{NAME:?}}` so an unset variable stops the command, \
              spell the folder out, or ask the user to run it."
         ),
-        _ if hit.kind == Kind::Unseen => format!(
-            "safe-ai-skill delete guard: this deletes `{shown}`, the name of a personal folder below \
-             one that a variable names which nothing in sight sets, and in the home it removes what \
-             cannot be undone; spell the folder out, or ask the user to run it."
-        ),
+        _ if hit.kind == Kind::Unseen => {
+            let one = match codeuse::shown_parts(shown) != *shown {
+                true => "a folder the code computes",
+                false => "one that a variable names which nothing in sight sets",
+            };
+            format!(
+                "safe-ai-skill delete guard: this deletes `{shown}`, the name of a personal folder below \
+                 {one}, and in the home it removes what cannot be undone; spell the folder out, or \
+                 ask the user to run it."
+            )
+        }
         _ if hit.kind == Kind::Made => format!(
             "safe-ai-skill delete guard: this deletes through `{shown}`, which the line makes \
              first; run the link and the delete as separate commands, so the delete can be \
@@ -2073,6 +2087,10 @@ fn moved_refusal(hit: &Hit, how: How) -> String {
         Kind::Unnamed | Kind::Made | Kind::AfterCd | Kind::Unplaced | Kind::Unlooked
     );
     let (place, instead) = match &hit.empty {
+        Some((name, path)) if codeuse::is_code_part(name) => (
+            format!("with nothing in the part the code computes that is `{path}`, {what}"),
+            "spell the path out, or ask the user to run it".to_string(),
+        ),
         Some((name, path)) => (
             format!("with `${name}` unset that is `{path}`, {what}"),
             format!(

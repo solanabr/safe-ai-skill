@@ -323,6 +323,17 @@ pub(crate) fn names_home(code: &str) -> bool {
 /// so each guard takes it at its worst as it takes such a word typed.
 pub(crate) const CODE_PART: &str = "\"$__CODE_PART\"";
 
+/// Whether the variable `name` is the one [`CODE_PART`] spells.
+pub(crate) fn is_code_part(name: &str) -> bool {
+    CODE_PART.trim_matches(['"', '$']) == name
+}
+
+/// `text`, which the user reads, with each [`CODE_PART`] in it as `…`.
+pub(crate) fn shown_parts(text: &str) -> String {
+    let unquoted = CODE_PART.trim_matches('"');
+    text.replace(CODE_PART, "…").replace(unquoted, "…")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

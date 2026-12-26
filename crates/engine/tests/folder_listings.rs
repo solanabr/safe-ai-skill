@@ -123,6 +123,42 @@ fn a_read_of_a_pattern_past_the_listing_asks() {
     }
 }
 
+/// A line of many variables is read to its end, and answered in time that grows as its length: 40 of
+/// them within half a second in a release build, and four times as many in far less than sixteen times
+/// that. Each guard asks of each command whether its program is the system's own, which reads every
+/// folder of the PATH: once a line.
+#[test]
+fn a_line_of_many_variables_is_answered_in_time_that_grows_as_its_length() {
+    let w = BashWorld::new("many-variables");
+    let line = |pairs: usize| {
+        let pairs = (0..pairs).map(|i| format!("D{i}=app; rm -rf \"$D{i}/dist\""));
+        pairs.collect::<Vec<_>>().join("; ")
+    };
+    // macOS scans a new binary at its first start.
+    w.verdict(Tier::Relaxed, "ls");
+    let best = |pairs: usize| {
+        let line = line(pairs);
+        let time = |_| {
+            let start = Instant::now();
+            assert_eq!(w.verdict(Tier::Relaxed, &line), "", "{pairs} pairs");
+            start.elapsed()
+        };
+        (0..3).map(time).min().unwrap()
+    };
+    let last = format!("{}; D=$HOME; rm -rf \"$D\"", line(40));
+    assert_eq!(w.verdict(Tier::Relaxed, &last), "deny", "{last}");
+    if common::perf_assertions_enabled() {
+        let (forty, many) = (best(40), best(160));
+        assert!(
+            forty < Duration::from_millis(500),
+            "40 pairs took {forty:?}"
+        );
+        assert!(many < forty * 8, "40 pairs took {forty:?}, 160 {many:?}");
+    } else {
+        assert_eq!(w.verdict(Tier::Relaxed, &line(40)), "");
+    }
+}
+
 /// A credential store that a pattern matches keeps the credential-dump gate's deny, in a folder of
 /// a few files and in one of 70,000.
 #[test]

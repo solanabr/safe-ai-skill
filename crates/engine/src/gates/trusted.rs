@@ -136,7 +136,9 @@ fn trusted_with(word: &Word, parsed: &Parsed, path: Option<&OsStr>) -> bool {
 
 /// One of [`BUILTINS`], or a file `path` leads to safely ([`system_file`]).
 fn known(word: &Word, path: Option<&OsStr>) -> bool {
-    BUILTINS.contains(&word.text.as_str()) || path.is_some_and(|path| system_file(&word.text, path))
+    let name = word.text.as_str();
+    let found = |path: &OsStr| crate::localfs::program_once(name, path, || system_file(name, path));
+    BUILTINS.contains(&name) || path.is_some_and(found)
 }
 
 /// A name the shell looks up as it is: no path, quote, escape or expansion, and no zsh `=name`.

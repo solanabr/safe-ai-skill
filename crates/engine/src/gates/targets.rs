@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use crate::context::shell::{self, Parsed, SimpleCommand, Step, Streams, Word};
 use crate::gates::bash::dynamic_script;
-use crate::gates::codeuse::CODE_PART;
+use crate::gates::codeuse;
 use crate::gates::creddump::option_letters;
 use crate::gates::fetchexec;
 use crate::gates::secretpath;
@@ -978,11 +978,10 @@ impl<'a> Scope<'a> {
     }
 
     /// Whether something the hook does not see may have set `name`, or the line tests it. What typed
-    /// code computes into a command it starts ([`CODE_PART`]) is no such variable: it reads as one that
+    /// code computes into a command it starts ([`codeuse::CODE_PART`]) is no such variable: it reads as one that
     /// nothing sets, as the command typed would.
     fn may_be_set(&self, name: &str) -> bool {
-        let computed = CODE_PART.trim_matches(['"', '$']) == name;
-        (self.open && !computed) || self.tested.contains(name)
+        (self.open && !codeuse::is_code_part(name)) || self.tested.contains(name)
     }
 
     /// What `$name` stands for.
@@ -2342,10 +2341,9 @@ impl LineLinks {
 
     /// Take the links the code `cmd` hands an interpreter makes at paths it spells ([`code_links`]).
     fn add_code(&mut self, cmd: &SimpleCommand, scope: &Scope) {
-        let links = code_links(cmd, scope);
-        if !links.is_empty() {
-            let within = Vec::new();
-            self.add(&Made::At { links, within }, &[], None);
+        for (link, lead) in code_links(cmd, scope) {
+            let leads: Vec<String> = lead.into_iter().collect();
+            self.add(&Made::one(link), &leads, scope.dir.as_deref());
         }
     }
 
@@ -2483,15 +2481,86 @@ fn spelled_leads(cmd: &SimpleCommand, scope: &Scope) -> Vec<String> {
     let mut leads = Vec::new();
     for source in sources {
         let texts = scope.texts(source);
-        let known = |t: &Text| {
-            !t.pattern && t.empty.is_empty() && !t.text.is_empty() && !t.text.contains('{')
-        };
+        let known = |t: &Text| t.empty.is_empty() && !t.text.is_empty() && !t.text.contains('{');
         if texts.is_empty() || !texts.iter().all(known) {
             return Vec::new();
         }
-        leads.extend(texts.into_iter().map(|t| t.text));
+        for text in texts {
+            if !text.pattern {
+                leads.push(text.text);
+                continue;
+            }
+            // What a pattern matches on disk (`ln -s ~/.cl* l`); a shell hands on one that matches
+            // nothing as it is.
+            let found = matched(&text.text, scope.dir.as_deref());
+            if found.is_empty() || found.len() > MAX_TEXTS {
+                return Vec::new();
+            }
+            leads.extend(found.iter().map(|path| path.to_string_lossy().into_owned()));
+        }
     }
     leads
+}
+
+/// The links that `cmd` takes along with a folder it moves or copies (`ln -s x app/l && mv app new`
+/// puts one at `new/l`), each with where it leads, as `before` has what the line makes before it. The
+/// folder may become the destination or go into it. A link moved or copied by its own name (`mv app/l
+/// new`) counts too, beside what [`link_maker`] says of it.
+fn carried(cmd: &SimpleCommand, scope: &Scope, before: &LineLinks) -> Vec<(PathBuf, Vec<String>)> {
+    use crate::gates::copyargs::{copy_args, Dest};
+    if before.made.is_empty() {
+        return Vec::new();
+    }
+    let copy = copy_args(cmd).filter(|copy| matches!(copy.program, "cp" | "mv"));
+    let Some((copy, dest)) = copy.and_then(|copy| {
+        let (Dest::Into(dest) | Dest::Last(dest) | Dest::File(dest)) = copy.dest.clone()?;
+        Some((copy, dest))
+    }) else {
+        return Vec::new();
+    };
+    // `cp -L` copies what each link leads to.
+    let letters = cmd.words.iter().skip(1);
+    let mut letters = letters.flat_map(|word| option_letters(&word.text, "St").chars());
+    let last = letters.rfind(|c| matches!(c, 'L' | 'P' | 'H' | 'a'));
+    if copy.program == "cp" && last == Some('L') {
+        return Vec::new();
+    }
+    // Each with whether a slash follows it: a copy takes what a link leads to there.
+    let places = |word: &Word| -> Vec<(PathBuf, bool)> {
+        let texts = scope.texts(word).into_iter().filter(|text| !text.pattern);
+        let place = |text: Text| {
+            let path = absolute(&text.text, scope.dir.as_deref())?;
+            Some((path, text.text.ends_with('/') || text.text.ends_with("/.")))
+        };
+        texts.filter_map(place).collect()
+    };
+    let dests: Vec<PathBuf> = places(&dest).into_iter().map(|(path, _)| path).collect();
+    let mut out = Vec::new();
+    for (source, entered) in copy.sources.iter().flat_map(places) {
+        for (at, link) in before.made.iter().enumerate() {
+            let Ok(rest) = link.strip_prefix(&source) else {
+                continue;
+            };
+            let itself = rest.as_os_str().is_empty();
+            if itself && copy.program == "cp" && (entered || last == Some('H')) {
+                continue;
+            }
+            let leads = before.leads.get(at).into_iter().flatten();
+            let leads: Vec<String> = leads.map(|to| to.to_string_lossy().into_owned()).collect();
+            for dest in &dests {
+                let inside = source.file_name().map(|name| dest.join(name));
+                let folders = std::iter::once(dest.clone()).chain(inside);
+                // Joining an empty rest would end the path in a slash.
+                let at = |folder: PathBuf| match itself {
+                    true => folder,
+                    false => folder.join(rest),
+                };
+                out.extend(folders.map(|folder| (at(folder), leads.clone())));
+            }
+        }
+    }
+    out.truncate(MAX_TEXTS);
+    out
 }
 
 /// Whether `cmd`, a command that makes links ([`link_maker`]), only may make one: an unpacker, a
@@ -2533,6 +2602,9 @@ pub(crate) fn line_links(parsed: &Parsed, start: &Scope) -> LineLinks {
             for (made, leads) in with_leads(cmd, scope, made, &links, known) {
                 links.add(&made, &leads, scope.dir.as_deref());
             }
+        }
+        for (link, leads) in carried(cmd, scope, &links) {
+            links.add(&Made::one(link), &leads, None);
         }
         // Where typed code makes a link at a path it spells, a later `..` after it is taken at its
         // worst as after one `ln` makes.
@@ -2584,6 +2656,9 @@ impl LinksByThen {
                         links.add(&made, &leads, scope.dir.as_deref());
                     }
                 }
+            }
+            for (link, leads) in carried(cmd, scope, &found.line) {
+                links.add(&Made::one(link), &leads, None);
             }
             links.add_code(cmd, scope);
             if !links.makes {
@@ -2694,8 +2769,9 @@ fn runs_where_spelled(parsed: &Parsed) -> bool {
 
 /// The links code an interpreter is handed on the line makes at a path it spells as a string
 /// literal: the second argument of a `symlink` call (Python's `os.symlink(src, dst)`, node's
-/// `fs.symlinkSync(target, path)` and `fs.symlink`), where `cmd` runs.
-fn code_links(cmd: &SimpleCommand, scope: &Scope) -> Vec<PathBuf> {
+/// `fs.symlinkSync(target, path)` and `fs.symlink`), where `cmd` runs. Each with where it leads,
+/// when the code spells that too, as a literal or one that `expanduser` reads.
+fn code_links(cmd: &SimpleCommand, scope: &Scope) -> Vec<(PathBuf, Option<String>)> {
     if !is_interpreter(&cmd.program()) {
         return Vec::new();
     }
@@ -2715,7 +2791,15 @@ fn code_links(cmd: &SimpleCommand, scope: &Scope) -> Vec<PathBuf> {
                 continue;
             };
             let dest = args.get(1).and_then(|arg| literal(arg));
-            out.extend(dest.and_then(|dest| absolute(&dest, scope.dir.as_deref())));
+            let expanded = |arg: &str| {
+                let inner = arg.trim().split_once("expanduser(")?.1.strip_suffix(')')?;
+                let texts = scope.texts(&Word::spelled(&literal(inner)?));
+                texts.into_iter().next().map(|text| text.text)
+            };
+            let target = args.first().copied().map(str::trim);
+            let lead = target.and_then(|arg| literal(arg).or_else(|| expanded(arg)));
+            let link = dest.and_then(|dest| absolute(&dest, scope.dir.as_deref()));
+            out.extend(link.map(|link| (link, lead)));
         }
     }
     out
@@ -2779,6 +2863,16 @@ enum Made {
     },
     /// Where the line does not say.
     Anywhere,
+}
+
+impl Made {
+    /// A link at `link` alone.
+    fn one(link: PathBuf) -> Made {
+        Made::At {
+            links: vec![link],
+            within: Vec::new(),
+        }
+    }
 }
 
 /// Whether `cd` looks for `operand` in the folders `CDPATH` lists, as bash and zsh do: a relative

@@ -15,9 +15,9 @@ use crate::context::Context;
 use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
-    bash, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard, history,
-    keyfiles, kill, linevalues, locks, pathplant, publish, secrets, sshdir, system, tamper,
-    volumes, wallet, wipe,
+    bash, codeuse, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard,
+    history, keyfiles, kill, linevalues, locks, pathplant, publish, secrets, sshdir, system,
+    tamper, volumes, wallet, wipe,
 };
 use crate::headless;
 use crate::io::Decision;
@@ -259,6 +259,7 @@ pub fn recovered_verdict(
             ),
             encoded_verdict(line, cwd, policy, dir),
         ]
+        .map(|v| v.map(with_parts_shown))
     });
     strictest(
         scripts
@@ -289,6 +290,15 @@ fn run_by(verdict: Verdict, source: &str) -> Verdict {
     match verdict {
         Verdict::Ask(reason) => Verdict::Ask(format!("{source}. {reason}")),
         Verdict::Deny(reason) => Verdict::Deny(format!("{source}. {reason}")),
+        other => other,
+    }
+}
+
+/// `verdict` on a command that typed code starts, its reason with the parts the code computes as `…`.
+fn with_parts_shown(verdict: Verdict) -> Verdict {
+    match verdict {
+        Verdict::Ask(reason) => Verdict::Ask(codeuse::shown_parts(&reason)),
+        Verdict::Deny(reason) => Verdict::Deny(codeuse::shown_parts(&reason)),
         other => other,
     }
 }
