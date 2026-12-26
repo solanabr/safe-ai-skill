@@ -819,15 +819,21 @@ jobs:
           }
           cargo test --manifest-path "$MANIFEST" --release --locked --target x86_64-unknown-linux-musl --test rules_perf
           perf --lib --bin safe-ai-skill \
-            --test cluster_default --test env_walk --test ex_g4-report --test ex_g5-keyfiles \
+            --test cluster_default --test creds_archive_links --test env_walk \
+            --test ex_g4-report --test ex_g5-keyfiles \
             --test folder_listings --test gate_bash_parsing --test history_scan --test home_folder \
             --test keypair_by_content --test ran_files --test redact_code \
             --test rules_evasion --test shell_nesting --test tamper --test tiers_deps \
             --test tiers_onchain --test verify_perf -- \
             tests::within_times_out_on_a_slow_path \
+            gates::bash::ranfiles::tests::a_long_scripts_starts_are_read_in_time_that_grows_as_its_length \
             sandbox::failure::tests::many_files_git_names_are_read_in_linear_time \
             verify::gittracked::tests::long_non_ascii_names_cost_bounded_work_and_no_allocation_per_entry \
             a_slow_solana_on_the_path_leaves_the_config_on_disk_in_force \
+            a_tree_past_the_run_lookups_is_silent_at_relaxed_only \
+            a_tree_past_the_walks_cap_asks_but_at_relaxed \
+            a_zip_of_a_large_project_is_decided_within_a_second \
+            past_the_cap_the_links_the_git_index_lists_are_judged \
             large_log_is_bounded \
             sweep_is_bounded \
             e2e_nested_process_substitutions_keep_a_deny \

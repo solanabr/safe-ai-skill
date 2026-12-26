@@ -1574,14 +1574,17 @@ pub(crate) fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
             }
         }
         "rsync" | "ditto" | "scp" => {
-            let local: Vec<&Word> = ops
-                .iter()
-                .copied()
-                .filter(|w| program == "ditto" || !remote(&w.text))
-                .collect();
-            if let Some((dest, sources)) = local.split_last() {
-                if !sources.is_empty() {
-                    let mut sources: Vec<Word> = sources.iter().map(|w| (*w).clone()).collect();
+            // What a copy from another machine is named here: the last part of its path there.
+            let from = |w: &Word| match w.text.split_once(':') {
+                Some((_, path)) if program != "ditto" && remote(&w.text) => Word {
+                    text: path.to_string(),
+                    ..w.clone()
+                },
+                _ => w.clone(),
+            };
+            if let Some((dest, sources)) = ops.split_last() {
+                if !sources.is_empty() && (program == "ditto" || !remote(&dest.text)) {
+                    let mut sources: Vec<Word> = sources.iter().map(|w| from(w)).collect();
                     // What `ditto` copies is a folder's files.
                     if program == "ditto" {
                         sources = folders_of(&sources);
@@ -2292,6 +2295,22 @@ mod tests {
         assert!(!loses_hosts("# nothing\n", "Host new\n"));
         assert!(!mentions_program("sed -i '1i Include config.d/*' f"));
         assert!(mentions_program("sed -i '1i Include /tmp/x' f"));
+    }
+
+    /// A copy from another machine writes here, under the last part of its path there; one to another
+    /// machine writes nothing here.
+    #[test]
+    fn a_copy_from_another_machine_is_a_write() {
+        let writes = |line: &str| -> Vec<String> {
+            let parsed = shell::parse(line);
+            let written = written(&parsed.commands[0]).into_iter();
+            written.map(|(target, _)| target.shown()).collect()
+        };
+        assert_eq!(writes("scp host:a/k l/x"), ["l/x", "l/x/k"]);
+        assert_eq!(writes("rsync -a me@host:a/k l"), ["l", "l/k"]);
+        assert_eq!(writes("scp a/k l"), ["l", "l/k"]);
+        assert!(writes("scp a/k host:l").is_empty());
+        assert!(writes("rsync -a a/ host:l/").is_empty());
     }
 
     /// A delete or a move of a link takes the link, not the file in `~/.ssh` it leads to; through a

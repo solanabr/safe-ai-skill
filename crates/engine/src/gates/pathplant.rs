@@ -1,8 +1,14 @@
 //! The PATH guard: a file named like a system tool, put in a folder the user can change that comes
 //! before the system's folders in PATH, runs in place of the system's tool wherever a shell looks
 //! that name up. A Bash line that writes such a file, or gives one execute permission, is asked
-//! about at Relaxed and refused at Medium, High and headless; Off decides nothing.
+//! about at Relaxed (refused headless) and refused at Medium and High; Off decides nothing.
 //!
+//! - **At Relaxed** only a file whose name the line spells out, with content of the project's, of a
+//!   download or of the line's own ([`counts_at_relaxed`]): `cp evil.sh ~/.local/bin/git`,
+//!   `curl … -o ~/.local/bin/ssh`. A name the hook cannot read, or reads only in a listing or a
+//!   pattern, says nothing there; nor does a link to a program that is installed already
+//!   (`ln -sf /opt/homebrew/bin/gsed ~/.local/bin/sed`), or a project's own venv and
+//!   `node_modules/.bin`.
 //! - **The folders:** the entries of the PATH a command sees that come before the first system
 //!   folder (`/bin`, `/usr/bin`, `/sbin`, `/usr/sbin`) and that the user can change, and for a
 //!   relative or empty entry the folder the command runs in ([`trusted::user_folders_ahead`]). What
@@ -35,8 +41,10 @@ use std::sync::OnceLock;
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::copyargs::{self, Dest};
 use crate::gates::sshdir::{self, Change, Named, Target};
-use crate::gates::{targets, trusted};
+use crate::gates::unknowns::LineNames;
+use crate::gates::{secretpath, targets, trusted};
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
@@ -67,13 +75,29 @@ struct Planted {
     folder: PathBuf,
 }
 
-/// A file a command writes or makes runnable, as it spells it, where it lands, and what the
-/// command does to it.
-type Place = (String, PathBuf, &'static str);
+/// A file a command writes or makes runnable, or a folder it does that in.
+#[derive(Debug, Clone)]
+struct Place {
+    /// As the command spells it.
+    shown: String,
+    /// Where it lands.
+    path: PathBuf,
+    /// What the command does to it.
+    verb: &'static str,
+    /// The line gives its name, not a listing or a pattern.
+    spelled: bool,
+}
 
-/// Files as a command spells them and where they land, or folders as it spells them and where
-/// they are.
-type Spelled = Vec<(String, PathBuf)>;
+impl Place {
+    fn new(shown: &str, path: PathBuf, verb: &'static str, spelled: bool) -> Place {
+        Place {
+            shown: shown.to_string(),
+            path,
+            verb,
+            spelled,
+        }
+    }
+}
 
 /// The verdict on a Bash `command` (see the module docs).
 pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<Verdict> {
@@ -89,6 +113,9 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
     let home = homes.first().map(PathBuf::as_path);
     let root = crate::gates::envread::session_root(cwd);
     let start = targets::Scope::new(&env, home, root.as_deref(), cwd, true);
+    let names = LineNames::of(&parsed);
+    // What the line has put anywhere so far.
+    let mut made: Vec<PathBuf> = Vec::new();
     let mut found: Option<Planted> = None;
     let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
         if found.is_some() {
@@ -101,13 +128,12 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         for (target, change) in sshdir::written(cmd) {
             if change == Change::Write {
                 let (named, any) = files(&target, scope);
-                places.extend(named.into_iter().map(|(s, p)| (s, p, "puts")));
-                unnamed.extend(any.into_iter().map(|(s, p)| (s, p, "puts")));
+                places.extend(named);
+                unnamed.extend(any);
             }
         }
         for word in streams.iter().flat_map(|s| s.written()) {
-            let paths = scope.paths(word).into_iter();
-            places.extend(paths.map(|p| (word.text.clone(), p, "puts")));
+            places.extend(at(word, scope, "puts"));
         }
         let (named, any) = made_runnable(cmd, scope);
         places.extend(named);
@@ -115,19 +141,31 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         // The PATH folders once for the command, not for each of the many files it may name.
         let folders = OnceCell::new();
         let ahead = || folders.get_or_init(|| ahead(scope)).as_slice();
-        let named = places.iter();
+        // At Relaxed, what counts of them; looked at once a file lands on a tool's name.
+        let relaxed = tier < Tier::Medium;
+        let project = root.as_deref();
+        let content = OnceCell::new();
+        let ours = || counts_at_relaxed(cmd, scope, &names, project, &homes, &made);
+        let counts = |place: &Place| {
+            !relaxed || (!own_tools(&place.path, project) && *content.get_or_init(ours))
+        };
+        let named = places.iter().filter(|place| place.spelled || !relaxed);
         found = named
-            .filter_map(|(shown, path, verb)| planted(shown, path, verb, ahead))
-            .chain(unnamed.iter().filter_map(|(shown, folder, verb)| {
-                let entry = ahead().iter().find(|e| same_folder(folder, e))?;
+            .filter_map(|place| {
+                let hit = planted(&place.shown, &place.path, place.verb, ahead)?;
+                counts(place).then_some(hit)
+            })
+            .chain(unnamed.iter().filter(|_| !relaxed).filter_map(|place| {
+                let entry = ahead().iter().find(|e| same_folder(&place.path, e))?;
                 Some(Planted {
-                    shown: shown.clone(),
-                    verb,
+                    shown: place.shown.clone(),
+                    verb: place.verb,
                     tool: None,
                     folder: entry.clone(),
                 })
             }))
             .next();
+        made.extend(places.into_iter().chain(unnamed).map(|place| place.path));
     });
     // What a redirect with no command writes (`{ …; } > f`).
     if found.is_none() {
@@ -196,12 +234,11 @@ fn concerns(text: &str) -> bool {
 /// whose names the hook cannot read: a path itself, or each source's name in a folder they go into
 /// ([`sshdir::source_names`]), a pattern's by what it matches and a folder's files by its listing.
 /// The names an archive holds are not read ([`Target::Contents`]).
-fn files(target: &Target, scope: &targets::Scope) -> (Spelled, Spelled) {
+fn files(target: &Target, scope: &targets::Scope) -> (Vec<Place>, Vec<Place>) {
     let (mut named, mut unnamed) = (Vec::new(), Vec::new());
     match target {
         Target::Path(word) | Target::Key(word) => {
-            let paths = scope.paths(word).into_iter();
-            named.extend(paths.map(|p| (word.text.clone(), p)));
+            named.extend(at(word, scope, "puts"));
         }
         Target::Into(dir, sources) => {
             into(
@@ -236,6 +273,15 @@ fn files(target: &Target, scope: &targets::Scope) -> (Spelled, Spelled) {
     (named, unnamed)
 }
 
+/// The files the word `word` names for a command that `scope` sees, each with what it does to it.
+fn at(word: &Word, scope: &targets::Scope, verb: &'static str) -> Vec<Place> {
+    let spelled = !scope.texts(word).iter().any(|text| text.pattern);
+    let paths = scope.paths(word).into_iter();
+    paths
+        .map(|path| Place::new(&word.text, path, verb, spelled))
+        .collect()
+}
+
 /// The files `sources` put into the folders `dir` names at `folders`, into `named`, and those
 /// folders where a name cannot be read, into `unnamed` ([`files`]).
 fn into(
@@ -243,21 +289,22 @@ fn into(
     sources: &[Word],
     folders: Vec<PathBuf>,
     scope: &targets::Scope,
-    named: &mut Spelled,
-    unnamed: &mut Spelled,
+    named: &mut Vec<Place>,
+    unnamed: &mut Vec<Place>,
 ) {
-    let mut names: Vec<String> = Vec::new();
+    // Each name with whether the line spells it.
+    let mut names: Vec<(String, bool)> = Vec::new();
     let mut any = false;
     for source in sshdir::source_names(sources, scope) {
         match source {
-            Named::Name(name) => names.push(name),
+            Named::Name(name) => names.push((name, true)),
             Named::Matches(pattern) => {
                 let found = targets::matched(&pattern, scope.dir.as_deref());
                 let found = found.iter().filter_map(|p| p.file_name());
-                names.extend(found.map(|n| n.to_string_lossy().into_owned()));
+                names.extend(found.map(|n| (n.to_string_lossy().into_owned(), false)));
             }
             Named::Files(folder) => match listing(&folder, scope) {
-                Some(found) => names.extend(found),
+                Some(found) => names.extend(found.into_iter().map(|name| (name, false))),
                 None => any = true,
             },
             Named::Any => any = true,
@@ -265,13 +312,111 @@ fn into(
     }
     let shown = dir.text.trim_end_matches('/');
     for folder in folders {
-        for name in &names {
-            named.push((format!("{shown}/{name}"), folder.join(name)));
+        for (name, spelled) in &names {
+            let shown = format!("{shown}/{name}");
+            named.push(Place::new(&shown, folder.join(name), "puts", *spelled));
         }
         if any {
-            unnamed.push((shown.to_string(), folder));
+            unnamed.push(Place::new(shown, folder, "puts", false));
         }
     }
+}
+
+/// Whether what `cmd`, which sees `scope`, puts in a place counts at Relaxed: its content comes from the
+/// project `project`, from a download, or from the line itself, whose variables are `names` and which
+/// has put files at `made` so far. A copy, a move or a link of a file somewhere else is one of a program
+/// that is there already.
+fn counts_at_relaxed(
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    names: &LineNames,
+    project: Option<&Path>,
+    homes: &[PathBuf],
+    made: &[PathBuf],
+) -> bool {
+    let program = cmd.program();
+    let copy = copyargs::copy_args(cmd);
+    let copies = matches!(program.as_str(), "rsync" | "ditto" | "scp");
+    let sources: Vec<Word> = match &copy {
+        Some(copy) => copy.sources.clone(),
+        None if copies => {
+            let operands = cmd.words.iter().skip(1);
+            let operands: Vec<&Word> = operands.filter(|w| !w.text.starts_with('-')).collect();
+            let sources = operands
+                .split_last()
+                .map_or(&[][..], |(_, sources)| sources);
+            sources.iter().map(|w| (*w).clone()).collect()
+        }
+        // Text of the line's, a download, or a file that is there made runnable.
+        None => return true,
+    };
+    // Where a symbolic link's relative target is taken from: the folder the link is in.
+    let symbolic = copy.as_ref().filter(|copy| {
+        let short = |t: &str| t.starts_with('-') && !t.starts_with("--") && t.contains('s');
+        let mut options = cmd.words.iter().skip(1).map(|w| w.text.as_str());
+        copy.program == "ln" && options.any(|t| t == "--symbolic" || short(t))
+    });
+    let link_folders: Vec<PathBuf> = match symbolic.and_then(|copy| copy.dest.as_ref()) {
+        Some(Dest::Into(word) | Dest::Last(word) | Dest::File(word)) => {
+            let paths = scope.paths(word).into_iter();
+            let is_dir = |path: &Path| crate::localfs::is_dir(path);
+            let folder = |path: PathBuf| match is_dir(&path) {
+                true => Some(path),
+                false => path.parent().map(Path::to_path_buf),
+            };
+            paths.filter_map(folder).collect()
+        }
+        None => Vec::new(),
+    };
+    let ours = |path: &Path| {
+        let within = |folder: &Path| within(path, folder);
+        let mut homes = homes.iter();
+        project.is_some_and(within)
+            || made.iter().any(|put| within(put))
+            || match homes.find(|home| within(home)) {
+                Some(home) => within(&home.join("Downloads")),
+                None => targets::temp_folders().iter().any(|temp| within(temp)),
+            }
+    };
+    sources.iter().any(|source| {
+        let texts = scope.texts(source);
+        if texts.is_empty() || texts.iter().any(|t| !t.empty.is_empty()) {
+            // A name nothing sets, and what `which` prints, say nothing.
+            let known = |spelled: &str| secretpath::known_in(scope, spelled);
+            return names.unset_parts(&source.text, &known).is_none();
+        }
+        texts.iter().any(|text| {
+            let path = Path::new(&text.text);
+            match (path.has_root(), symbolic.is_some()) {
+                (true, _) => ours(path),
+                // From where the line works, or from another machine.
+                (false, false) => true,
+                (false, true) => {
+                    link_folders.is_empty() || link_folders.iter().any(|f| ours(&f.join(path)))
+                }
+            }
+        })
+    })
+}
+
+/// Whether the file `path` goes into the project's own tools: a venv of the project `project`, or its
+/// `node_modules/.bin`.
+fn own_tools(path: &Path, project: Option<&Path>) -> bool {
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    if !project.is_some_and(|project| within(folder, project)) {
+        return false;
+    }
+    let named = |path: Option<&Path>, names: &[&str]| {
+        let name = path.and_then(Path::file_name);
+        name.is_some_and(|name| names.iter().any(|n| name == OsStr::new(n)))
+    };
+    let above = folder.parent();
+    let venv = named(above, &[".venv", "venv", "env"])
+        || above.is_some_and(|venv| crate::localfs::is_file(venv.join("pyvenv.cfg")));
+    (named(Some(folder), &[".bin"]) && named(above, &["node_modules"]))
+        || (named(Some(folder), &["bin", "Scripts"]) && venv)
 }
 
 /// The names of the files in the folder `text` names, as a command that `scope` sees has it, in
@@ -339,20 +484,20 @@ fn made_runnable(cmd: &SimpleCommand, scope: &targets::Scope) -> (Vec<Place>, Ve
     }
     let verb = "makes runnable";
     for word in operands {
-        for path in scope.paths(word) {
-            named.push((word.text.clone(), path.clone(), verb));
+        for place in at(word, scope, verb) {
+            let path = place.path.clone();
+            named.push(place);
             if !recursive {
                 continue;
             }
             for folder in ahead(scope).iter().filter(|f| within(f, &path)) {
                 let shown = folder.display().to_string();
                 match listed(folder) {
-                    Some(names) => named.extend(
-                        names
-                            .into_iter()
-                            .map(|n| (format!("{shown}/{n}"), folder.join(n), verb)),
-                    ),
-                    None => unnamed.push((shown, folder.clone(), verb)),
+                    Some(names) => named.extend(names.into_iter().map(|name| {
+                        let shown = format!("{shown}/{name}");
+                        Place::new(&shown, folder.join(name), verb, false)
+                    })),
+                    None => unnamed.push(Place::new(&shown, folder.clone(), verb, false)),
                 }
             }
         }

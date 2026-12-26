@@ -1139,6 +1139,8 @@ impl<'a> Scope<'a> {
                 &mut none,
                 &mut judged,
             );
+            // The subshell's folder, which `.` out here does not name where the hook cannot place it.
+            there.dir.as_ref()?;
             let options: Vec<&str> = pwd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
             return there.printed_pwd(&options);
         }
