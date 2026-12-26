@@ -95,6 +95,15 @@ fn a_folder_sent_after_a_cd_is_the_one_the_line_is_in() {
         "cd ../BESIDE && scp -r . host:/srv/",
         "cd ../BESIDE && rsync -av ./ host:/srv/",
         "cd ../BESIDE && tar czf - . | ssh host 'tar xzf -'",
+        // The project's root, and each word of a loop.
+        "cd \"$(git rev-parse --show-toplevel)\" && rsync -av ./ host:/srv/",
+        "cd src && cd \"$(git rev-parse --show-toplevel)\" && scp -r . host:/srv/",
+        "ROOT=$(git rev-parse --show-toplevel); cd \"$ROOT\" && tar czf - . | ssh host 'tar xzf -'",
+        "cd \"$(git rev-parse --show-toplevel)/app\" && rsync -av ./ host:/srv/",
+        "for d in app dist; do (cd \"$d\" && scp -r . host:/srv/$d); done",
+        "for d in dist app; do (cd \"$d\" && tar czf - . | ssh host 'tar xzf -'); done",
+        "for d in app dist; do cd \"$d\"; rsync -av ./ host:/srv/$d/; cd ..; done",
+        "(cd app && tar czf - .) | ssh host 'tar xzf -'",
     ];
     let quiet = [
         "cd dist && rsync -av ./ host:/srv/",
@@ -105,6 +114,10 @@ fn a_folder_sent_after_a_cd_is_the_one_the_line_is_in() {
         "cd app && ls && cd ../dist && scp -r . host:/srv/app",
         "cd \"$DEPLOY_DIR\" && rsync -av ./ host:/srv/app/",
         "cd \"$DEPLOY_DIR\" && tar czf - . | ssh host 'tar xzf -'",
+        "cd \"$(git rev-parse --show-toplevel)/dist\" && rsync -av ./ host:/srv/",
+        "for d in dist src; do (cd \"$d\" && scp -r . host:/srv/$d); done",
+        "for d in dist src; do (cd \"$d\" && tar czf - . | ssh host 'tar xzf -'); done",
+        "(cd dist && tar czf - .) | ssh host 'tar xzf -'",
     ];
     let mut wrong = Vec::new();
     for tier in tiers() {

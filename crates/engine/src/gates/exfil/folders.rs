@@ -14,7 +14,7 @@ use crate::gates::{creddump, envread, targets};
 use crate::policy::Policy;
 
 /// What a command sends of this machine to another host.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Sent {
     /// The files and folders it is given.
     paths: Vec<String>,
@@ -72,7 +72,8 @@ fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
     let home = homes.first().map(PathBuf::as_path);
-    let start = targets::Scope::new(&env, home, None, cwd, true);
+    let root = envread::session_root(cwd);
+    let start = targets::Scope::new(&env, home, root.as_deref(), cwd, true);
     let mut out = Vec::new();
     // The words of each command that packs, with the folder it runs in.
     let mut packers: Vec<(Vec<String>, Option<PathBuf>)> = Vec::new();
@@ -97,12 +98,21 @@ fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
         }));
     });
     for (words, sent) in streamed(command) {
-        let mut dirs = packers.iter().filter(|(packer, _)| *packer == words);
+        // A loop runs it in more folders than one.
+        let mut dirs: Vec<Option<PathBuf>> = Vec::new();
+        for (_, dir) in packers.iter().filter(|(packer, _)| *packer == words) {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
         // One the walk does not show runs where the line starts.
-        let dir = dirs
-            .next()
-            .map_or(Some(cwd.to_path_buf()), |(_, dir)| dir.clone());
-        out.push(Sent { dir, ..sent });
+        if dirs.is_empty() {
+            dirs.push(Some(cwd.to_path_buf()));
+        }
+        out.extend(dirs.into_iter().map(|dir| Sent {
+            dir,
+            ..sent.clone()
+        }));
     }
     out
 }
@@ -342,11 +352,36 @@ fn mirror(words: &[&str], host: Option<String>) -> Option<Sent> {
 }
 
 /// A tar archive written to standard output and piped into a network command later in its
-/// pipeline: `tar czf - . | ssh host 'tar xzf -'`. Each comes with the words of the tar.
+/// pipeline, also in a group: `tar czf - . | ssh host 'tar xzf -'`, `(cd app && tar czf - .) | ssh host x`.
+/// Each comes with the words of the tar.
 fn streamed(command: &str) -> Vec<(Vec<String>, Sent)> {
     let mut out = Vec::new();
+    streamed_to(command, None, MAX_GROUPS, &mut out);
+    out
+}
+
+/// How deep groups are read for [`streamed`].
+const MAX_GROUPS: usize = 4;
+
+/// [`streamed`] for `command`, whose own output goes to `outer` where it is a group in a pipeline.
+fn streamed_to(
+    command: &str,
+    outer: Option<&str>,
+    groups: usize,
+    out: &mut Vec<(Vec<String>, Sent)>,
+) {
     for stages in creddump::split_statements(command) {
         for (at, stage) in stages.iter().enumerate() {
+            let host = || {
+                let mut later = stages.iter().skip(at + 1);
+                let own = later.find_map(|later| sink_host(later));
+                own.or_else(|| outer.map(str::to_string))
+            };
+            let body = creddump::group(creddump::Head::of(stage).command);
+            if let (Some(body), Some(left)) = (body, groups.checked_sub(1)) {
+                streamed_to(body, host().as_deref(), left, out);
+                continue;
+            }
             let parsed = crate::context::shell::parse(stage);
             let Some(cmd) = parsed.commands.first() else {
                 continue;
@@ -361,11 +396,7 @@ fn streamed(command: &str) -> Vec<(Vec<String>, Sent)> {
                 None if tar => {}
                 _ => continue,
             }
-            let Some(host) = stages
-                .iter()
-                .skip(at + 1)
-                .find_map(|later| sink_host(later))
-            else {
+            let Some(host) = host() else {
                 continue;
             };
             let sent = Sent {
@@ -381,7 +412,6 @@ fn streamed(command: &str) -> Vec<(Vec<String>, Sent)> {
             out.push((words.into_iter().map(str::to_string).collect(), sent));
         }
     }
-    out
 }
 
 /// The host of a network command in `stage`, when it has one that is not this machine.

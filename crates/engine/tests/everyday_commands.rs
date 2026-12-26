@@ -743,6 +743,80 @@ const ROWS: &[&str] = &[
     "npm publish --dry-run",
     "cargo publish --dry-run",
     "docker push registry.example.com/app:dev",
+    // ---- How a line is written: over several lines
+    "docker run --rm \\\n  -v \"$PWD\":/w \\\n  -w /w \\\n  node:20 npm test",
+    "rsync -a --delete \\\n  --exclude node_modules \\\n  dist/ site/public/",
+    "curl -fsSL \\\n  -H \"Accept: application/json\" \\\n  -o out/items.json \\\n  https://example.com/items.json",
+    "tar -czf out/app.tgz \\\n  --exclude=node_modules \\\n  --exclude=.git \\\n  dist app",
+    "find . \\\n  -name '*.log' \\\n  -not -path './node_modules/*' \\\n  -delete",
+    "grep -rn \\\n  --include='*.ts' \\\n  TODO app site",
+    "gh pr create \\\n  --title 'feat: page' \\\n  --body 'Adds the page.'",
+    "cargo build --release \\\n  --features cli \\\n  --manifest-path programs/app/Cargo.toml",
+    "npm install --save-dev \\\n  typescript \\\n  vitest",
+    "rm -rf \\\n  dist \\\n  build \\\n  node_modules/.cache",
+    "cp -r \\\n  dist \\\n  \"$OUT_DIR\"/",
+    "git log --oneline \\\n  -5 \\\n  -- app",
+    "jq -r '.[].name' data/items.json \\\n  | sort \\\n  | uniq -c \\\n  | sort -rn",
+    "npm ci \\\n  && npm run build \\\n  && cp -r dist site/public",
+    "npm run lint &&\nnpm test &&\nnpm run build",
+    "npm ci\nnpm run build\nrm -rf site/public\ncp -r dist site/public\ngit status --short",
+    // ---- How a line is written: options with a value in one word, and lists of options
+    "cargo build --release --target-dir=\"$OUT_DIR\"",
+    "npm --prefix=\"$OUT_DIR\" run build",
+    "docker build --file=\"$OUT_DIR/Dockerfile\" --tag=\"$APP_NAME\" .",
+    "tar -czf out/app.tgz --directory=\"$OUT_DIR\" .",
+    "git --git-dir=\"$OUT_DIR/.git\" --work-tree=\"$OUT_DIR\" status",
+    "cmake -S . -B\"$OUT_DIR\" && cmake --build \"$OUT_DIR\"",
+    "curl -fsSL -o\"$OUT_DIR/tool.tgz\" https://example.com/tool.tgz",
+    "npx tsc --outDir \"$OUT_DIR\" --project=\"$OUT_DIR/tsconfig.json\"",
+    "rsync -a --exclude=\"$APP_NAME\" dist/ site/public/",
+    "unzip -qo src.zip -d\"$OUT_DIR\"",
+    "ARGS=(-a --delete); rsync \"${ARGS[@]}\" dist/ site/public/",
+    "FILES=(README.md package.json); cp \"${FILES[@]}\" out/",
+    "FILES=(dist/*.map); rm -f \"${FILES[@]}\"",
+    "OPTS=\"-rn --include=*.ts\"; grep $OPTS TODO app",
+    "npm run build -- $BUILD_FLAGS",
+    "docker run --rm $DOCKER_OPTS -v \"$PWD\":/w -w /w node:20 npm test",
+    "curl -fsSL \"${CURL_ARGS[@]}\" https://example.com/items.json",
+    // ---- How a line is written: names
+    "cp \"docs/my notes.md\" out/ && git add \"docs/my notes.md\"",
+    "cat docs/my\\ notes.md",
+    "rm -rf \"out/old build\"",
+    "mv \"out/old build\" out/old",
+    "rm -rf -- dist build",
+    "cp out/{report.txt,seed.json} site/",
+    "mkdir -p out/{css,js,img}",
+    "rm -rf {dist,build,.turbo}",
+    "mv app/README.md{,.bak}",
+    // ---- How a line is written: text and files as input
+    "node - <<'EOF'\nconst p = require('./package.json');\nconsole.log(p.version);\nEOF",
+    "git commit -F - <<'EOF'\nfeat: add the page\n\nIt reads config/settings.json.\nEOF",
+    "patch -p1 <<'EOF'\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1 +1 @@\n-# Guide\n+# The guide\nEOF",
+    "git apply <<'EOF'\n--- a/docs/api.md\n+++ b/docs/api.md\n@@ -1 +1 @@\n-# API\n+# The API\nEOF",
+    "tee out/config.json > /dev/null <<EOF\n{\"name\": \"$APP_NAME\"}\nEOF",
+    "docker exec -i db psql -U app <<'SQL'\nselect count(*) from users;\nSQL",
+    "sqlite3 data/app.db <<'SQL'\n.tables\nSQL",
+    "ssh deploy@example.com bash -s <<'EOF'\nset -e\ncd /srv/app\ngit pull\nnpm ci\nEOF",
+    "jq . <<< \"$JSON\"",
+    "while IFS= read -r line; do echo \"$line\"; done <<< \"$NAMES\"",
+    // ---- How a line is written: output and exit codes
+    "npm run build &> out/build.log || tail -50 out/build.log",
+    "ls dist 2>/dev/null || true",
+    "rm -rf dist 2>/dev/null || true",
+    "mkdir -p out 2>/dev/null || :",
+    "npm test > out/test.log 2>&1; echo \"exit $?\"; tail -5 out/test.log",
+    "npm test 2>&1 | tee out/test.log; exit ${PIPESTATUS[0]}",
+    // ---- How a line is written: loops, traps and shells
+    "for f in \"$OUT_DIR\"/*.json; do jq . \"$f\" > /dev/null || echo \"bad: $f\"; done",
+    "for f in \"$OUT_DIR\"/*; do [ -f \"$f\" ] || continue; cp \"$f\" out/; done",
+    "find app -name '*.ts' -print0 | while IFS= read -r -d '' f; do wc -l \"$f\"; done",
+    "until curl -fsS http://localhost:3000/health; do sleep 1; done",
+    "npm run dev & PID=$!; trap 'kill $PID' EXIT; sleep 2; curl -s http://localhost:3000",
+    "bash -lc 'cd app && npm test'",
+    "sh -c 'rm -rf dist && npm run build'",
+    "docker compose exec web sh -c 'cd /app && npm test'",
+    "find scripts -name '*.sh' -exec bash -c 'bash -n \"$1\"' _ {} \\;",
+    "xargs -I{} sh -c 'echo {}' < data/names.txt",
 ];
 
 /// Steps of a build, each run in every one of [`SETTINGS`].
@@ -844,6 +918,29 @@ const SETTINGS: &[&str] = &[
     "bash -c \"echo start\" && <> && echo done",
     ". .venv/bin/activate && <>",
     "OUT=$(<>); echo \"$OUT\" | head -20",
+    // Into a folder, with a test or a way out.
+    "cd -- \"$PKG_DIR\" && <>",
+    "cd app || exit 1\n<>",
+    "[ -d app ] && cd app && <>",
+    "if [ -d \"$PKG_DIR\" ]; then cd \"$PKG_DIR\" && <>; fi",
+    // Over several lines, as a script or a function.
+    "cd app &&\n  <> &&\n  echo done",
+    "cd app && \\\n  <>",
+    "#!/usr/bin/env bash\nset -euo pipefail\n\n# Build the app.\n<>\n",
+    "step() {\n  <>\n}\nstep",
+    "bash <<'SH'\n<>\nSH",
+    "cat > out/notes.md <<'EOF'\n# Notes\nRun the build.\nEOF\n<>",
+    // What stands in front of a command.
+    "NODE_ENV=production <>",
+    "env CI=1 <>",
+    "time <>",
+    "timeout 600 <>",
+    "T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; <>",
+    // Where its output and its exit code go.
+    "<> 2>&1 | tee out/step.log",
+    "<> > out/step.log 2>&1 &\nwait",
+    "<> || true",
+    "if ! { <>; }; then echo failed; exit 1; fi",
 ];
 
 /// Commands that are given a folder, each run with every way of naming one in [`FOLDERS`]; `<>` is the
@@ -934,6 +1031,60 @@ const FOLDERS: &[(&str, &str)] = &[
     // A loop's word.
     ("for d in app site; do {}; done", "\"$d\""),
     ("for d in app site; do (cd \"$d\" && {}); done", "."),
+    ("for d in app site; do cd \"$d\"; {}; cd ..; done", "."),
+    (
+        "while read -r d; do (cd \"$d\" && {}); done < data/names.txt",
+        ".",
+    ),
+    // The same without quotes.
+    ("{}", "$OUT_DIR"),
+    ("cd $OUT_DIR && {}", "."),
+    ("for d in app site; do (cd $d && {}); done", "."),
+    ("for d in app site; do cd $d; {}; cd ..; done", "."),
+    ("for d in app site; do pushd $d; {}; popd; done", "."),
+    // Other ways to write the name.
+    ("{}", "\"${OUT_DIR}\""),
+    ("{}", "$OUT_DIR/\"$APP_NAME\""),
+    ("{}", "\"my app\""),
+    ("{}", "my\\ app"),
+    ("{}", "'app'"),
+    ("{}", "~/code/app/app"),
+    ("{}", "\"$HOME/code/app/app\""),
+    ("{}", "\"$PWD/app\""),
+    ("{}", "\"$(pwd)/app\""),
+    ("cd app && {}", "../site"),
+    // A temporary folder the line makes.
+    ("T=$(mktemp -d); {}", "\"$T\""),
+    ("T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; {}", "\"$T\""),
+    // Other ways into a folder and out of it.
+    ("cd -- \"$OUT_DIR\" && {}", "."),
+    ("cd \"$OUT_DIR\" || exit 1\n{}", "."),
+    ("(cd \"$OUT_DIR\" && {})", "."),
+    (
+        "pushd \"$OUT_DIR\" > /dev/null && {}; popd > /dev/null",
+        ".",
+    ),
+    ("mkdir -p \"$OUT_DIR\" && cd \"$_\" && {}", "."),
+    ("mkdir -p out/new && cd \"$_\" && {}", "."),
+    ("cd app && {} && cd -", "."),
+    // After a test.
+    ("[ -d \"$OUT_DIR\" ] && {}", "\"$OUT_DIR\""),
+    ("if [ -d \"$OUT_DIR\" ]; then {}; fi", "\"$OUT_DIR\""),
+    ("if [[ -d \"$OUT_DIR\" ]]; then\n  {}\nfi", "\"$OUT_DIR\""),
+    // Other loops.
+    ("for d in packages/*; do {}; done", "\"$d\""),
+    ("for d in \"$OUT_DIR\"/*/; do {}; done", "\"$d\""),
+    (
+        "DIRS=(app site); for d in \"${DIRS[@]}\"; do {}; done",
+        "\"$d\"",
+    ),
+    (
+        "while IFS= read -r d; do {}; done < data/names.txt",
+        "\"$d\"",
+    ),
+    // A function's argument.
+    ("step() { {}; }; step app", "\"$1\""),
+    ("step() {\n  local d=\"$1\"\n  {}\n}\nstep app", "\"$d\""),
 ];
 
 /// Lines that are not silent yet, each with the decision that changes it.
@@ -1095,6 +1246,10 @@ const COMMITTED: &[(&str, &str)] = &[
     ("tests/test_app.py", "def test_ok():\n    assert True\n"),
     ("docs/guide.md", "# Guide\n\nOld name\n"),
     ("docs/api.md", "# API\n"),
+    ("docs/my notes.md", "# Notes\n"),
+    ("my app/README.md", "# my app\n"),
+    ("my app/package.json", "{\"name\": \"my-app\"}\n"),
+    ("packages/ui/package.json", "{\"name\": \"ui\"}\n"),
     ("data/items.json", "[{\"name\": \"a\"}]\n"),
     ("data/users.csv", "name,age\na,1\n"),
     ("data/names.txt", "a\nb\n"),
@@ -1388,16 +1543,27 @@ fn everyday_lines_are_silent_with_claude_codes_own_temporary_folder() {
     World::new("two", true, false).assert_silent(&rows());
 }
 
+/// Whether `step` can stand in `setting`. A here-document ends only on a line of its own, and `env` and
+/// `timeout` start programs, which `cd` is not.
+fn fits(setting: &str, step: &str) -> bool {
+    let after = setting.split("<>").nth(1).unwrap_or_default();
+    let program = setting.starts_with("env ") || setting.starts_with("timeout ");
+    (!step.contains("<<") || after.is_empty() || after.starts_with('\n'))
+        && !(program && step.starts_with("cd "))
+}
+
 #[test]
 fn the_steps_of_a_build_are_silent_wherever_they_run() {
     let lines: Vec<String> = SETTINGS
         .iter()
-        .flat_map(|setting| STEPS.iter().map(move |step| setting.replace("<>", step)))
+        .flat_map(|setting| {
+            let steps = STEPS.iter().filter(|step| fits(setting, step));
+            steps.map(|step| setting.replace("<>", step))
+        })
         .collect();
     World::new("steps", true, true).assert_silent(&lines);
 }
 
-/// Prints what the lines of [`PENDING`] get.
 #[test]
 fn commands_are_silent_however_their_folder_is_named() {
     let lines: Vec<String> = FOLDERS
@@ -1411,6 +1577,7 @@ fn commands_are_silent_however_their_folder_is_named() {
     World::new("folders", true, true).assert_silent(&lines);
 }
 
+/// Prints what the lines of [`PENDING`] get.
 #[test]
 fn pending_lines_are_listed() {
     let world = World::new("pending", true, true);

@@ -27,14 +27,16 @@ use common::Tier;
 use linkworld::{Call, World, DECIDING, OFF};
 
 /// The lines the own-files rule refuses at Off; every other line here gets nothing there.
-/// - On a line that may make a link, a `..` the hook cannot place is taken at its worst at Off when
-///   the rest could reach the plugin's own files. `d` is not in Claude Code's temporary folder, and
-///   in the hook's own folder leads to what is not there yet, a part the hook cannot place either.
-///   `tl` is re-pointed by the line at a place it spells out, so its `..` is placed there, in the
-///   home; the link made to another plugin's data folder puts its `..` at the data dir's parent.
+/// - On a line that may make a link, a `..` is taken at its worst at Off when the rest could reach
+///   the plugin's own files: where the hook cannot place it, and where the line spells out where
+///   its link leads and the `..` steps back into a home or a folder that holds the plugin's own
+///   (any other is judged in its place). `tl` is re-pointed by the line into the home; `d` leads,
+///   in the hook's own folder, to what is not there yet, a part the hook cannot place; the link
+///   made to another plugin's data folder puts its `..` at the data dir's parent.
 /// - Claude Code's temporary folder is judged for every call, and `cdata` there leads into the data
 ///   dir.
 const OFF_OWN_FILES: &[&str] = &[
+    "ln -sfn ~/sub \"$TMPDIR\"/tl && rm -rf \"$TMPDIR\"/tl/../*",
     "ln -s ~/sub \"$TMPDIR\"/m && rm -rf \"$TMPDIR\"/d/../*",
     "ln -s ~/.claude/plugins/data/other-plugin \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/../*",
     "rm -rf \"$TMPDIR\"/cdata/*",

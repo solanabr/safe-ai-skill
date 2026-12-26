@@ -272,11 +272,15 @@ impl<'a> Http<'a> {
     /// Whether the line sends `held`, or the archive that `words` pack it into, to another machine.
     /// The archive goes by its own name too, or by the files the line's redirects write when it goes
     /// to standard output: the folder may be spelled through a variable (`$TMPDIR/keys`), which that
-    /// reader does not fill in.
+    /// reader does not fill in. So does the file a compressor makes of it.
     fn sends_archive(&self, words: &[&str], held: &Path) -> bool {
         let mut files = vec![held.to_string_lossy().into_owned()];
         match packed_into(words).filter(|archive| archive != "-") {
-            Some(archive) => files.push(archive),
+            Some(archive) => {
+                let packed = [".gz", ".bz2", ".xz", ".zst", ".lz4"];
+                files.extend(packed.map(|made| format!("{archive}{made}")));
+                files.push(archive);
+            }
             None => files.extend(crate::context::shell::parse(self.command).output_files),
         }
         creddump::records::sends_one_of(self.command, &files, self.cwd)
@@ -7131,7 +7135,7 @@ pub(crate) fn request_files(words: &[&str]) -> Option<creddump::Files> {
 }
 
 /// Whether `cmd` packs files into an archive: `tar` creating one (`-c`, `cz…`, `--create`),
-/// `zip`, `7z a`/`u`, `cpio -o`, `pax -w`, `git archive`/`bundle`. Listing or extracting one
+/// `zip`, `7z a`/`u`, `ditto -c`, `cpio -o`, `pax -w`, `git archive`/`bundle`. Listing or extracting one
 /// does not count.
 fn builds_archive(cmd: &SimpleCommand) -> bool {
     let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
@@ -7155,6 +7159,7 @@ fn builds_archive_with(program: &str, words: &[&str]) -> bool {
         }
         "zip" => true,
         "7z" | "7za" | "7zr" => words.first().is_some_and(|w| matches!(*w, "a" | "u")),
+        "ditto" => ditto_creates(words),
         "cpio" => short('o') || words.contains(&"--create"),
         "pax" => short('w'),
         "git" => {
@@ -7172,13 +7177,14 @@ pub(crate) struct Packed {
     pub(crate) files: Vec<(String, String)>,
     /// The patterns of what it leaves out.
     pub(crate) left_out: Vec<String>,
-    /// The archive tar's `-f` names (`-` for a pipe); none where it gives none.
+    /// The archive tar's `-f` names, or the one zip, 7z or ditto make (`-` for a pipe); none where tar gives
+    /// none.
     pub(crate) archive: Option<String>,
     /// The folder the last of tar's `-C` leaves it in, where it unpacks.
     pub(crate) folder: Option<String>,
 }
 
-/// What `tar`, `zip` or `7z` pack. `None` when the words do not say (names in a file or on
+/// What `tar`, `zip`, `7z` or `ditto` pack. `None` when the words do not say (names in a file or on
 /// standard input), or for another program.
 pub(crate) fn packed(words: &[&str]) -> Option<Packed> {
     let packed = match base_program(words.first()?).as_str() {
@@ -7195,36 +7201,49 @@ pub(crate) fn packed(words: &[&str]) -> Option<Packed> {
                 .left_out
                 .extend(left_out.map(|(_, pattern)| pattern.to_string()));
             // The archive itself comes first.
-            let operands = words.iter().skip(2).filter(|word| !word.starts_with('-'));
-            let files = operands
-                .skip(1)
-                .map(|word| (String::new(), word.to_string()));
+            let mut operands = words.iter().skip(2).filter(|word| !word.starts_with('-'));
+            packed.archive = operands.next().map(|word| word.to_string());
+            let files = operands.map(|word| (String::new(), word.to_string()));
             packed.files.extend(files);
             packed
         }
+        "ditto" => ditto_packs(words)?,
         _ => return None,
     };
     let listed = |(_, file): &(String, String)| file.starts_with('@');
     (!packed.files.is_empty() && !packed.files.iter().any(listed)).then_some(packed)
 }
 
-/// The archive that `tar`, `zip` or `7z` pack files into.
+/// The archive that `tar`, `zip`, `7z` or `ditto` pack files into.
 pub(crate) fn packed_into(words: &[&str]) -> Option<String> {
-    packed(words)?;
-    let mut operands = words.iter().skip(1).filter(|word| !word.starts_with('-'));
-    let archive = match base_program(words.first()?).as_str() {
-        "zip" => operands.next(),
-        "7z" | "7za" | "7zr" => operands.nth(1),
-        // `czf out.tgz`, `-c -f out.tgz`
-        _ => {
-            let at = words.iter().skip(1).position(|word| {
-                let cluster = word.trim_start_matches('-');
-                cluster.ends_with('f') && cluster.chars().all(|c| c.is_ascii_alphabetic())
-            });
-            words.get(at? + 2)
+    packed(words)?.archive
+}
+
+/// Whether macOS's `ditto` makes an archive with these `words` after it (`-c`, `-ck`).
+fn ditto_creates(words: &[&str]) -> bool {
+    let options = words.iter().filter_map(|word| word.strip_prefix('-'));
+    let mut clusters = options.filter(|o| o.chars().all(|c| "ckzjvVX".contains(c)));
+    clusters.any(|cluster| cluster.contains('c'))
+}
+
+/// [`packed`] for `ditto -c`: what goes in, then the archive.
+fn ditto_packs(words: &[&str]) -> Option<Packed> {
+    if !ditto_creates(words.get(1..)?) {
+        return None;
+    }
+    let mut packed = Packed::default();
+    let mut words = words.iter().skip(1);
+    while let Some(word) = words.next() {
+        match word.trim_start_matches('-') {
+            "arch" | "bom" | "lang" | "zlibCompressionLevel" => {
+                words.next()?;
+            }
+            _ if word.starts_with('-') && word.len() > 1 => {}
+            _ => packed.files.push((String::new(), word.to_string())),
         }
-    };
-    archive.map(|word| word.to_string())
+    }
+    packed.archive = packed.files.pop().map(|(_, archive)| archive);
+    Some(packed)
 }
 
 /// The operands of `tar`, each after the directory it is in (`-C`): what it packs, or what it takes out.
@@ -7268,10 +7287,10 @@ fn tar_packs(words: &[&str]) -> Option<Packed> {
     Some(packed)
 }
 
-/// [`packed`] for zip: the archive, what goes in, and after `-x` what stays out.
+/// [`packed`] for zip: the archive, what goes in, and after `-x` what stays out. zip gives an archive
+/// whose name has no extension its own (`zip -r k dir` makes `k.zip`), and `-` is standard output.
 fn zip_packs(words: &[&str]) -> Option<Packed> {
     let mut packed = Packed::default();
-    let mut archive = false;
     let mut leaves_out = false;
     let mut words = words.iter().skip(1).copied();
     while let Some(word) = words.next() {
@@ -7280,13 +7299,22 @@ fn zip_packs(words: &[&str]) -> Option<Packed> {
             "-P" | "-b" | "-n" | "-s" | "-t" | "-tt" => {
                 words.next()?;
             }
-            word if word.starts_with('-') => {
+            word if word.starts_with('-') && word != "-" => {
                 leaves_out = word.ends_with('x');
                 // `-i` narrows what is packed.
             }
             word if leaves_out => packed.left_out.push(word.to_string()),
-            word if archive => packed.files.push((String::new(), word.to_string())),
-            _ => archive = true,
+            word if packed.archive.is_some() => {
+                packed.files.push((String::new(), word.to_string()));
+            }
+            word => {
+                let name = word.rsplit('/').next().unwrap_or(word);
+                let whole = word == "-" || name.contains('.');
+                packed.archive = Some(match whole {
+                    true => word.to_string(),
+                    false => format!("{word}.zip"),
+                });
+            }
         }
     }
     Some(packed)
@@ -7399,7 +7427,8 @@ fn archived_after_cd(command: &str, cwd: &Path, policy: &Policy, http: &Http<'_>
     let env = |name: &str| std::env::var(name).ok();
     let homes = crate::gates::targets::session_homes();
     let home = homes.first().map(PathBuf::as_path);
-    let start = crate::gates::targets::Scope::new(&env, home, None, cwd, true);
+    let root = envread::session_root(cwd);
+    let start = crate::gates::targets::Scope::new(&env, home, root.as_deref(), cwd, true);
     let asks = |words: &[&str], keypair: &Path| http.asks_of_archive(policy, words, keypair);
     let mut found = Decision::Defer;
     let parsed = crate::context::shell::parse(command);

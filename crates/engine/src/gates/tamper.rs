@@ -939,7 +939,7 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
             landings.extend(back.map(|(tail, _)| Landing::Unknown { tail }));
             // Where the line spells out where that link leads, there.
             if dotdot && (links == Links::All || scope.links_may()) {
-                led_landings(word, scope, &line.back.borrow(), &mut landings);
+                led_landings(word, scope, &line.back.borrow(), resolved(), &mut landings);
             }
             if folder(&word.text) || removes {
                 let tail = beyond_here(word, here, left.as_deref());
@@ -1906,11 +1906,13 @@ fn takes_own(tail: &Path, protected: &Protected) -> bool {
 
 /// Where every text of `word` that has a `..` goes through links the line makes to places it spells
 /// out ([`secretpath::Made::led`]), put those places in `landings` instead of the ones that are not
-/// known.
+/// known. A `..` that steps back into a home, or a folder that holds safe-ai-skill's own, keeps its
+/// worst too (the user's: `ln -s ~/sub l && rm -rf l/../*`).
 fn led_landings(
     word: &Word,
     scope: &targets::Scope,
     made: &secretpath::Made,
+    protected: &Protected,
     landings: &mut Vec<Landing>,
 ) {
     if !word.dynamic && !targets::names_parent(&word.text) {
@@ -1928,12 +1930,37 @@ fn led_landings(
         return;
     };
     landings.retain(|landing| !landing.is_unknown());
+    let worst = led.iter().flatten();
+    let worst = worst.filter_map(|led| above_ours(Path::new(&led.text), protected));
+    landings.extend(worst.map(|tail| Landing::Unknown { tail }));
     landings.extend(led.iter().flatten().filter_map(|led| {
         match crate::localfs::landing_of(Path::new(&led.text)).landing {
             Landing::Moved(place) => Some(Landing::Moved(place)),
             _ => targets::absolute(&led.text, None).map(Landing::Moved),
         }
     }));
+}
+
+/// What follows the last `..` of `path` when that steps back into a home, or into a folder that holds
+/// safe-ai-skill's own.
+fn above_ours(path: &Path, protected: &Protected) -> Option<PathBuf> {
+    let parts: Vec<Component> = path.components().collect();
+    let last = parts
+        .iter()
+        .rposition(|part| *part == Component::ParentDir)?;
+    let (folder, tail) = parts.split_at(last + 1);
+    let folder = folder.iter().collect::<PathBuf>();
+    let folder = match crate::localfs::landing_of(&folder).landing {
+        Landing::Moved(place) => place,
+        _ => folder,
+    };
+    let folder = normalize_path(&folder.to_string_lossy());
+    let within = format!("{}/", folder.trim_end_matches('/'));
+    let holds = own_folders(protected)
+        .iter()
+        .any(|own| own.starts_with(&within));
+    (holds || protected.homes.contains(&folder))
+        .then(|| past_start(&tail.iter().collect::<PathBuf>()))
 }
 
 /// Where the folder `word` lands for a command that runs beyond a `..` the hook cannot place,
@@ -11909,16 +11936,16 @@ mod tests {
                 }
             }
         }
-        let t = world.temp.display();
+        let (t, h) = (world.temp.display(), world.home.display());
         for line in [
-            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../hooks/hooks.json"),
-            format!("ln -s \"$(cat x)\" {t}/m && cp {t}/a/key {t}/m/../bin/safe-ai-skill"),
-            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../h*/hooks.json"),
-            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../1.3.13/hooks/hooks.json"),
-            format!("ln -s \"$(cat x)\" {t}/m && rm -rf {t}/m/../safe-ai-skill"),
-            format!("ln -s \"$(cat x)\" {t}/m && echo '{{}}' > {t}/m/../tier.json"),
-            format!("ln -s \"$(cat x)\" {t}/m && cat {t}/m/../s*/key"),
-            format!("ln -s \"$(cat x)\" {t}/m && cat {t}/m/../key"),
+            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../hooks/hooks.json"),
+            format!("ln -s {h}/x {t}/m && cp {t}/a/key {t}/m/../bin/safe-ai-skill"),
+            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../h*/hooks.json"),
+            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../1.3.13/hooks/hooks.json"),
+            format!("ln -s {h}/x {t}/m && rm -rf {t}/m/../safe-ai-skill"),
+            format!("ln -s {h}/x {t}/m && echo '{{}}' > {t}/m/../tier.json"),
+            format!("ln -s {h}/x {t}/m && cat {t}/m/../s*/key"),
+            format!("ln -s {h}/x {t}/m && cat {t}/m/../key"),
         ] {
             for (at, verdict) in both(&line) {
                 if !matches!(verdict, Decision::Deny { .. }) {
@@ -12266,7 +12293,7 @@ mod tests {
         for line in [
             "./mk.sh; cd gone && grep -rn foo ..".to_string(),
             "x; grep -rn foo gone/..".to_string(),
-            format!("ln -sfn \"$(cat x)\" {t}/tl && rm -rf {t}/tl/../*"),
+            format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
             "cd gone && grep -rn foo ..; f() { ./mk.sh; }".to_string(),
             "cd gone && grep -rn foo ..; while false; do ./mk.sh; done".to_string(),
             "cd gone && grep -rn foo .. & ./mk.sh".to_string(),
@@ -12293,8 +12320,9 @@ mod tests {
         let (home, t) = (world.home.display(), world.temp.display());
         let mut wrong = Vec::new();
         for line in [
+            format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
+            format!("ln -sfn {home}/sub {t}/tl; rm -rf {t}/tl/../*"),
             format!("ln -sfn \"$(cat x)\" {t}/tl && rm -rf {t}/tl/../*"),
-            format!("ln -sfn \"$(cat x)\" {t}/tl; rm -rf {t}/tl/../*"),
         ] {
             let verdict = decide_own_bash(&line, &protected);
             if !matches!(verdict, Decision::Deny { .. }) {
@@ -12302,9 +12330,12 @@ mod tests {
             }
         }
         for line in [
-            // Where the line spells out where it leads, there.
-            format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
-            format!("ln -sfn \"$(cat x)\" {t}/tl && rm -f {t}/tl/../notes.txt"),
+            format!("ln -sfn {home}/sub {t}/tl && rm -f {t}/tl/../notes.txt"),
+            // Where the `..` steps back into no home, there.
+            format!(
+                "ln -sfn {}/src {t}/tl && rm -rf {t}/tl/../*",
+                world.proj.display()
+            ),
             format!("rm -rf {t}/tl/../*; ln -sfn {home}/sub {t}/tl"),
             format!("rm -rf {t}/tl/../*"),
         ] {

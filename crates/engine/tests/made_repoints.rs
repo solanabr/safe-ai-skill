@@ -1,8 +1,7 @@
 //! A link the line re-points before a `..` after it, by a move of a link it made (`mv -fT`, macOS's
-//! `mv -fh`) or by typed code (`os.remove` then `os.symlink`), counts as one `ln -sfn` re-points
-//! (`ln -sfn <home>/sub <temp>/tl && rm -rf <temp>/tl/../*`): read where it leads for a move, as
-//! the line spells that out, and at its worst for typed code. `<temp>/tl` is a link to `<temp>/a`.
-//! The verdicts print with `--nocapture`.
+//! `mv -fh`) or by typed code (`os.remove` then `os.symlink`), is taken at its worst as one
+//! `ln -sfn` re-points (`ln -sfn <home>/sub <temp>/tl && rm -rf <temp>/tl/../*`). `<temp>/tl` is a
+//! link to `<temp>/a`. The verdicts print with `--nocapture`.
 
 #![cfg(unix)]
 
@@ -32,7 +31,6 @@ fn rows(w: &World) -> Vec<(Call, Call)> {
     let h = w.home.display().to_string();
     let t = w.temp.display().to_string();
     let through_ln = format!("ln -sfn {h}/sub {t}/tl && rm -rf {t}/tl/../*");
-    let anywhere = format!("ln -sfn \"$(cat d.txt)\" {t}/tl && rm -rf {t}/tl/../*");
     [
         (
             format!("ln -s {h}/sub {t}/x && mv -fT {t}/x {t}/tl && rm -rf {t}/tl/../*"),
@@ -40,13 +38,13 @@ fn rows(w: &World) -> Vec<(Call, Call)> {
         ),
         (
             format!("ln -s {h}/sub {t}/x && mv -fh {t}/x {t}/tl && rm -rf {t}/tl/../*"),
-            through_ln,
+            through_ln.clone(),
         ),
         (
             format!(
                 "python3 -c 'import os; os.remove(\"{t}/tl\"); os.symlink(\"{h}/sub\", \"{t}/tl\")' && rm -rf {t}/tl/../*"
             ),
-            anywhere,
+            through_ln,
         ),
     ]
     .into_iter()

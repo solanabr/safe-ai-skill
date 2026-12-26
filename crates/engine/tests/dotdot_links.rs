@@ -459,23 +459,18 @@ fn at_off_a_link_and_dotdot_get_what_the_place_spelled_out_gets() {
             file("Write", &w.temp.join("dlink/../tier.json")),
             file("Write", &w.data.join("tier.json")),
         ),
-        // A link the line makes may point beside the data dir, where the line does not spell out
-        // where it leads: the delete may empty the folder that holds it.
+        // A link the line makes may point beside the data dir: the delete may empty the folder
+        // that holds it.
         (
-            bash("ln -s \"$(cat d.txt)\" \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/../*"),
+            bash(&format!(
+                "ln -s {home}/sub \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/../*"
+            )),
             bash(&format!("rm -rf {plugins}/*")),
         ),
     ];
     let others = [
         (
             bash("rm -rf \"$TMPDIR\"/link/../*"),
-            bash(&format!("rm -rf {home}/*")),
-        ),
-        // Where it spells that out, there.
-        (
-            bash(&format!(
-                "ln -s {home}/sub \"$TMPDIR\"/l && rm -rf \"$TMPDIR\"/l/../*"
-            )),
             bash(&format!("rm -rf {home}/*")),
         ),
         (
@@ -496,7 +491,7 @@ fn at_off_a_link_and_dotdot_get_what_the_place_spelled_out_gets() {
         ),
     ];
     let mut wrong = Vec::new();
-    for (pairs, refused) in [(&own[..], true), (&others[..], false)] {
+    for (pairs, refused) in [(&own, true), (&others, false)] {
         for (through, spelled) in pairs {
             let want = w.verdict(Tier::Off, false, spelled.tool, spelled.input.clone());
             let got = w.verdict(Tier::Off, false, through.tool, through.input.clone());

@@ -40,6 +40,7 @@ const SILENT: &[&str] = &[
     "ln -sfn dist current && grep -rn foo current/..",
     "ln -sfn dist current && tar -czf \"$TMPDIR\"/a.tgz current/..",
     "ln -sfn dist current && tail -n 5 current/../.zsh_history",
+    "ln -sfn dist current && cd -P current/.. && cat state.json",
     // A link that is there, pointed at the build.
     "ln -sfn {proj}/dist \"$TMPDIR\"/tl && rm -rf \"$TMPDIR\"/tl/../out/*",
     "ln -sfn {proj}/dist \"$TMPDIR\"/tl && rm -f \"$TMPDIR\"/tl/../k*",
