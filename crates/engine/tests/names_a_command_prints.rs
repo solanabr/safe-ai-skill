@@ -150,3 +150,31 @@ fn all_of_such_a_folder_is_no_ones_to_delete_or_lock() {
         ),
     ]);
 }
+
+/// A folder the line has made under that name in that place is its own to delete; any other is not.
+#[test]
+fn a_folder_the_line_made_under_the_name_goes_again() {
+    let w = world("printed-made");
+    let silent = [
+        "V=$(node -p \"require('./package.json').version\"); mkdir -p release/$V && cp -r dist release/$V/ && cd release && zip -r $V.zip $V && rm -rf $V && cd ..",
+        "V=$(cat VERSION); mkdir -p release/$V && cd release && rm -rf \"$V\"",
+        "V=$(cat VERSION); mkdir -p \"release/$V\"; cd release; ls; rm -rf ./$V",
+        "V=$(cat VERSION); mkdir -p $V && cp -r dist $V && rm -rf $V",
+        "mkdir -p out/$(git describe) && cd out && rm -rf \"$(git describe)\"",
+    ];
+    w.assert_silent(&silent.map(Call::bash));
+    let refused = [
+        "V=$(cat VERSION); rm -rf $V",
+        "V=$(cat VERSION); rm -rf $V && mkdir -p $V",
+        "rm -rf \"$(cat VERSION)\"",
+        // Made elsewhere, under another name, or not only that.
+        "V=$(cat VERSION); mkdir -p out/$V && cd dist && rm -rf $V",
+        "V=$(cat VERSION); mkdir -p out/$V && cd out && V=$(cat away.txt) && rm -rf $V",
+        "V=$(cat VERSION); mkdir -p out/$V && cd out && rm -rf \"$V\"/*",
+        // The name leads elsewhere, or the home is where it is made.
+        "V=$(cat away.txt); mkdir -p out/$V && cd out && rm -rf $V",
+        "V=$(cat VERSION); cd ~ && mkdir -p $V && rm -rf $V",
+    ];
+    let row = |line: &str| (Call::bash(line), Call::bash("rm -rf ~/Documents"));
+    w.assert_refused(&refused.map(row));
+}

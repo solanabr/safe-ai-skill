@@ -306,6 +306,23 @@ const DATA_PROGRAMS: &[&str] = &[
     "ssh",
 ];
 
+/// Programs that delete, move or lock what they name.
+const CHANGERS: &[&str] = &[
+    "rm", "grm", "srm", "unlink", "shred", "mv", "gmv", "find", "gfind", "bfs", "rsync", "chmod",
+    "gchmod", "chown", "gchown", "chflags",
+];
+
+/// Programs that run the command after them.
+const WRAPS: &[&str] = &[
+    "env", "sudo", "doas", "nice", "ionice", "nohup", "time", "timeout", "command",
+];
+
+/// In a variable's name: programs with commands of the names in [`CHANGERS`], or that only print them.
+const ITS_OWN_NAMES: &[&str] = &[
+    "git", "docker", "podman", "nerdctl", "compose", "npm", "yarn", "bun", "kube", "aws", "gcloud",
+    "gsutil", "rclone", "svn", "hg", "brew", "cargo", "echo", "print", "log",
+];
+
 /// Programs that run commands in a container, with its files and its CLI config.
 const CONTAINERS: &[&str] = &[
     "docker",
@@ -511,6 +528,9 @@ pub(super) fn carried(words: &[Word], prose: bool) -> Option<Carried> {
         // `$SUDO solana transfer …`: it may stand for nothing.
         return Some(command(words, 1));
     }
+    if let Some(at) = behind_expansion(words).filter(|_| open && !prose) {
+        return Some(command(words, at));
+    }
     let Some((carrier, from)) = Carrier::of(words).filter(|_| !open) else {
         let at = perl_arguments(words).or_else(|| given_at(words, prose))?;
         return Some(command(words, at));
@@ -605,6 +625,38 @@ fn name_python(words: &mut Vec<Word>) {
             },
         );
     }
+}
+
+/// Where the command starts that `words` run behind an expansion in the place of their program, as
+/// `sudo` or `env` would run it (`$SUDO rm -rf x`, `$SUDO -n rm -rf x`): one of [`CHANGERS`], by its name
+/// or its path, with a wrapper before it or none. Not behind a program with commands of those names
+/// (`$GIT rm x`), nor one that prints them (`$ECHO rm x`).
+fn behind_expansion(words: &[Word]) -> Option<usize> {
+    let first = words.first()?.text.to_lowercase();
+    if ITS_OWN_NAMES.iter().any(|name| first.contains(name)) {
+        return None;
+    }
+    let mut at = 1;
+    loop {
+        let word = words.get(at)?;
+        let text = word.text.as_str();
+        let open = word.dynamic && !literal_program(text);
+        at += match text {
+            _ if open || assignment_name(word).is_some() => 1,
+            "-u" | "-g" | "--user" | "--group" => 2,
+            "-n" | "-E" | "-H" | "-S" | "--" | "--non-interactive" | "--preserve-env" => 1,
+            _ => break,
+        };
+    }
+    let changes = |word: &Word| {
+        let text = word.text.as_str();
+        !word.dynamic
+            && (!text.contains('/') || text.starts_with('/'))
+            && CHANGERS.contains(&base_name(text).as_str())
+    };
+    let wraps = |word: &Word| !word.dynamic && WRAPS.contains(&word.text.as_str());
+    let (word, rest) = words.get(at..)?.split_first()?;
+    (changes(word) || (wraps(word) && rest.iter().any(changes))).then_some(at)
 }
 
 /// What follows an expansion that stands where a program does: behind `env` it may give variables

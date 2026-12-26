@@ -64,8 +64,10 @@ use crate::gates::codeuse;
 use crate::gates::finddelete::{self, Finder, FDS, FINDS};
 use crate::gates::keyfiles::clean::BUILD_DIRS;
 use crate::gates::readfrom::loops::{self, Turn};
+use crate::gates::secretpath;
 use crate::gates::secretpath::Made;
 use crate::gates::targets::{self, Scope, Text};
+use crate::gates::unknowns::LineNames;
 use crate::headless::{self, Unattended};
 use crate::lists::{self, CredClass};
 use crate::policy::tier::{Tier, TierContext};
@@ -416,8 +418,12 @@ pub fn decide(
     let parsed = shell::parse(command);
     let mut commands = parsed.commands.iter();
     if parsed.opaque_shell_scripts.is_empty()
-        && !commands
-            .any(|c| deleter(c).is_some() || mover(c).is_some() || dynamic_script(c).is_some())
+        && !commands.any(|c| {
+            deleter(c).is_some()
+                || mover(c).is_some()
+                || dynamic_script(c).is_some()
+                || unnamed(c).is_some()
+        })
     {
         return None;
     }
@@ -545,6 +551,10 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
         places.lists = parsed.lists.clone();
     }
     places.made = targets::may_make_links(&parsed).then(|| Made::of(&parsed, &session.cwd));
+    let makes = |cmd: &SimpleCommand| cmd.program() == "mkdir";
+    if parsed.commands.iter().any(makes) {
+        places.names = LineNames::of(&parsed);
+    }
     let looped = loops::loops(&parsed);
     let mut found: Vec<(Hit, How)> = Vec::new();
     let mut kept = Kept::default();
@@ -556,8 +566,14 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
             kept = Kept::default();
             places.dots.set(false);
             places.links.restart();
+            places.named.clear();
         }
         kept.after(cmd);
+        if makes(cmd) {
+            let made = cmd.words.iter().skip(1);
+            let made: Vec<_> = made.filter_map(|w| places.printed_name(w, scope)).collect();
+            places.named.extend(made);
+        }
         places.links.reach(streams);
         if let Some(on) = crate::gates::tamper::folders::dotglob_change(cmd) {
             places.dots.set(on);
@@ -614,7 +630,9 @@ fn deleted(
     places: &Places,
     reads: &mut Reads,
 ) -> Option<(Hit, How)> {
-    let (how, args) = deleter(cmd)?;
+    let Some((how, args)) = deleter(cmd) else {
+        return unnamed_rm(cmd, scope, places).map(|hit| (hit, How::Rm));
+    };
     let operands = || rm_operands(args).1;
     match how {
         How::Rm => rm(args, scope, places)
@@ -677,7 +695,7 @@ fn may_concern(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     [
         "rm", "find", "bfs", "rsync", "unlink", "shred", "$'", "mv", "remove", "zip", "sdel",
-        "trash", "rclone",
+        "trash", "rclone", "-rf", "-fr", "-r -f", "-f -r",
     ]
     .iter()
     .any(|n| lower.contains(n))
@@ -708,6 +726,11 @@ struct Places {
     lists: Vec<String>,
     /// The links the line makes, for a finder that starts from one or finds one.
     made: Option<Made>,
+    /// The folders its `mkdir`s have made by then under a name that a command prints: the folder each
+    /// is in, and the name as spelled.
+    named: Vec<(PathBuf, String)>,
+    /// What the line's names say.
+    names: LineNames,
 }
 
 impl Places {
@@ -730,6 +753,8 @@ impl Places {
             followed: std::cell::Cell::new(0),
             lists: Vec::new(),
             made: None,
+            named: Vec::new(),
+            names: LineNames::NEW,
         }
     }
 
@@ -986,7 +1011,11 @@ impl Places {
         // All of a folder a substitution the hook cannot work out names, or the folder a `cd` went
         // into that way; not what a list hands an `xargs`, below Medium.
         if unknown_folder_all_of(word, scope) {
-            return (!self.is_a_list(word, scope)).then(|| Hit::unnamed(&word.text));
+            let made = || {
+                let name = self.printed_name(word, scope);
+                name.is_some_and(|name| self.named.contains(&name))
+            };
+            return (!self.is_a_list(word, scope) && !made()).then(|| Hit::unnamed(&word.text));
         }
         // A part named inside such a folder, as after a `cd` into it: `"$(cat d.txt)"/.ssh` as
         // `cd "$(cat d.txt)" && rm -rf .ssh`.
@@ -1014,6 +1043,26 @@ impl Places {
             Some(Hit { any_name, ..hit })
         });
         hits.min_by_key(Hit::rank)
+    }
+
+    /// The folder that `word` names in one the line spells out by a name that a command prints: where
+    /// that one is, and the name as spelled. `None` where the name may lead elsewhere
+    /// ([`crate::gates::printed`]).
+    fn printed_name(&self, word: &Word, scope: &Scope) -> Option<(PathBuf, String)> {
+        let at = word.text.find(['$', '`'])?;
+        let (before, from) = word.text.split_at(at);
+        let code = secretpath::expansion_at(from)?;
+        let after = &from[code.len()..];
+        if !code.starts_with(['`', '$']) || !after.trim_matches(['"', '\'']).is_empty() {
+            return None;
+        }
+        let before = before.replace(['"', '\''], "");
+        let (folder, start) = before.rsplit_once('/').unwrap_or(("", &before));
+        let dir = targets::absolute(folder, scope.dir.as_deref())
+            .or_else(|| scope.dir.clone().filter(|_| folder.is_empty()))?;
+        let path = format!("{}/{start}{code}", dir.display());
+        self.names.unset_parts(&path, &|_| None)?;
+        Some((dir, format!("{start}{code}")))
     }
 
     /// Whether `word` is what a list the line does not show hands an `xargs` ([`Places::lists`]); not
@@ -2219,6 +2268,53 @@ fn rm(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
         hit.or_else(|| places.below_unseen(w, scope))
     });
     hits.min_by_key(Hit::rank)
+}
+
+/// The arguments of `cmd` when a variable stands in the place of its program and they are what a
+/// recursive `rm` takes: `"$RM" -rf x`, `$SUDO $RM -r -f x`. Not where the variable's name says that it
+/// copies, archives or sets rights (`$CP -rf x y`).
+fn unnamed(cmd: &SimpleCommand) -> Option<&[Word]> {
+    const OTHERS: &[&str] = &[
+        "cp", "copy", "sync", "tar", "zip", "chmod", "chown", "ln", "grep",
+    ];
+    let named = |word: &Word| {
+        let text = word.text.trim_matches('"');
+        let name = text.trim_start_matches(['$', '{']).trim_end_matches('}');
+        text.starts_with('$')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let programs = cmd.words.iter().take_while(|word| named(word)).count();
+    let (program, args) = cmd.words.get(programs.checked_sub(1)?..)?.split_first()?;
+    let program = program.text.to_lowercase();
+    if OTHERS.iter().any(|other| program.contains(other)) {
+        return None;
+    }
+    let options = args.iter().map(|word| word.text.as_str());
+    let options: Vec<&str> = options.take_while(|text| text.starts_with('-')).collect();
+    let has = |letters: &str, long: &str| {
+        let short = |o: &&str| !o.starts_with("--") && o.contains(|c| letters.contains(c));
+        options.iter().any(|o| *o == long || short(o))
+    };
+    (has("rR", "--recursive") && has("f", "--force")).then_some(args)
+}
+
+/// The hit of `cmd` as `rm`, where a variable that the hook does not know stands in the place of its
+/// program ([`unnamed`]): the home, or a folder of it that the line spells out.
+fn unnamed_rm(cmd: &SimpleCommand, scope: &Scope, places: &Places) -> Option<Hit> {
+    const PERSONAL: &[Kind] = &[
+        Kind::AboveHome,
+        Kind::Home,
+        Kind::HomeStore,
+        Kind::HomeFolder,
+    ];
+    let args = unnamed(cmd)?;
+    let program = cmd
+        .words
+        .get(cmd.words.len().checked_sub(args.len() + 1)?)?;
+    let known = scope.texts(program).iter().any(|t| !t.text.is_empty());
+    let spelled = |hit: &Hit| PERSONAL.contains(&hit.kind) && hit.empty.is_none() && !hit.any_name;
+    rm(args, scope, places).filter(|hit| !known && spelled(hit))
 }
 
 /// Whether `rm` with `args` deletes recursively, and its operands.
@@ -4063,6 +4159,8 @@ mod tests {
             followed: std::cell::Cell::new(0),
             lists: Vec::new(),
             made: None,
+            named: Vec::new(),
+            names: LineNames::NEW,
         };
         let kind = |p: &str| places.classify_one(Path::new(p), false);
         assert_eq!(kind("/"), Some(Kind::Root));
