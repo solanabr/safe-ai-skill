@@ -4,6 +4,127 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 ---
 
+## [1.3.13] — 2026-12-26
+
+**SafeAI gets in the way less.** Deploying a build folder, writing a README about SSH keys, signing a devnet transaction and running a long script no longer bring up a needless question or refusal.
+
+**It is stricter about what can't be undone.** A path gets the same answer however a command writes it. Scripts and code that an agent runs are read for what they do with your wallet, your keys and your personal folders.
+
+**After updating,** Claude Code needs nothing from you. In Codex, add two hooks for the new prompt check. Deploy grants and session keys now count SOL against their limits, so a deploy grant needs limits that fit your program. [Upgrading](docs/upgrading.md#from-1312-to-1313) has the steps.
+
+**safe-ai-skill is now called SafeAI.** The command, the plugin id, the packages, the settings and the data folder keep their names until 1.4.
+
+### Fewer false refusals and questions
+
+- **Deploying a build folder no longer asks about the project's `.env`.** SafeAI now looks in the folder that is sent, so `cd dist && rsync -av ./ host:/srv/app/` asks only if `dist` holds an env or key file.
+- **Text about keys is only text.** A script that writes a README on SSH keys, or edits a heading that names `~/.aws/credentials`, runs.
+- **Listing names is not reading.** `git ls-files '.env*'`, `git check-ignore .env` and `env | cut -d= -f1 | tr '\n' ' '` pass, and so does a loop that lists env files.
+- **Code that mentions `env` is not an env file:** `{ ...process.env }`, `{ ...env }`, `config.env()`.
+- **Signing with the Solana wallet is left alone more often:**
+  - a script that signs a login message and sends only the signature;
+  - typed code that signs a devnet transaction or shows the public key;
+  - a script whose own module loads the wallet and signs with it;
+  - `solana balance --keypair <wallet>` started by a script;
+  - a one-line check that the wallet file exists.
+- **A Solana command that typed code starts gets that command's own answer.** An `anchor deploy` to devnet is silent this way at Relaxed.
+- **`spl-token create-token`, `create-account` and `mint` on a test cluster** no longer ask at Medium.
+- **Long scripts given as one command,** such as solana-ai-kit's installer, are judged in under a second. They used to run into the time limit and ask.
+- **Removing a link is judged by the link,** not by what it points to.
+- **Git:** `GIT_AUTHOR_NAME=x git stash pop` no longer asks in a project with its own policy file. On Windows, neither does a discard that loses nothing (#83).
+- **Tidying Claude's folder passes:** `chmod -R go-rwx ~/.claude/plugins`, and `find ~/.claude -name '*.log' -mtime +7 -delete`. So does `find ~ -name '*.sh' -exec chmod +x {} +`.
+- **A curl or wget config file is judged by the options in it,** where its text is known. Every one used to ask.
+- **Settings files and `.mcp.json` that start with a byte order mark** are read as Claude Code reads them.
+- **Test data and code are no longer taken for SafeAI's own files,** such as a JSON fixture with an unclosed `[`.
+- **A skill pack is no longer blocked** over a path in a Python cache that was made on your own machine.
+- **On Linux, a file name that isn't UTF-8** no longer makes every wildcard in its folder ask (#84).
+- **Two notices come only when they apply:** the one about the sandbox's network, and the one about SafeAI being installed twice.
+
+### New
+
+- **Install one release and stay on it:** `install.sh --version X.Y.Z`. Without a version you get the latest, and the plugin takes later releases when you update it. The installer never moves or removes what is already there.
+- **The audit log keeps what was asked about or refused:** the first 160 characters of the call, with the kinds of secret SafeAI knows redacted. File names and hosts are kept. A call nobody objected to keeps only its fingerprint, as before. `safe-ai-skill status` lists the last ten.
+- **Codex:** a prompt that pastes a Solana private key or a seed phrase is blocked before it is sent, and sessions write a report. `doctor --codex` says when Codex ignores a project's hooks because it doesn't trust the project.
+- **Grok Build:** the calls of its Agents Window are read. This was tested offline, not in the live window. `doctor` warns about versions before 1.0.106.
+
+### Newly refused or asked about
+
+These apply from Relaxed up, unless a line says otherwise. At Off, only the rules under "SafeAI's own files" are new.
+
+**A path gets the same answer however a command writes it** ([how paths are judged](docs/tiers.md#how-paths-are-judged)):
+
+- **Links** are followed to where they lead: one that is there, and one the same line makes, copies, moves or unpacks. Copying or archiving a folder counts what the links inside it lead to.
+- **Wildcards and variables** are filled in where the line or the folder shows what they stand for, also when a line builds a name in steps or hands it to `sh -c` or `xargs`. An unset `$TMP` counts as empty, so `rm -rf "$TMP"/*` is a delete from `/`.
+- **A change of folder** counts, however the line makes it.
+- **A script on standard input** is read like the file: `cat p.sh | sh` like `sh p.sh`.
+
+**Names SafeAI can't know.** Deleting all of a folder whose name comes from a file or a command is refused: `rm -rf "$(cat dir.txt)"`. So is emptying a folder whose name may turn out empty, which makes the line `rm -rf /*`: `rm -rf "$(npm config get cache)"/*` without npm, or `rm -rf "$d"/*` where `read` takes `d` from a file. The same goes for deleting a personal folder (`Documents`, `Desktop`, `.ssh` and the like) below a variable that nothing sets: `rm -rf "$X/Documents"`. Your shell may set that variable to your home. Everyday lines stay silent: `cp dist/* "$DEPLOY_DIR/$APP"/`, `rm -rf "$X/build"`, `rm -rf $(find . -name node_modules -prune)`.
+
+**Personal folders and keys:**
+
+- **Moving away or locking a personal folder counts like deleting it:** `mv ~/Documents /tmp/x`, `chmod -R 000 ~/Documents`.
+- **A file that holds a Solana keypair is a key file, whatever its name.** Deleting, reading or sending it is refused. Sending a folder that holds one asks, and from Medium so does archiving it.
+- **From Medium, an env file counts too when a listing, `xargs` or a loop supplies its name.**
+- **`~/.pgpass`, PostgreSQL's password file, is a credential store.** `psql` itself keeps working.
+- **A key that `find` hands to a program,** or that a batch or config file uploads, is refused like the same command with the key's name typed.
+
+**Scripts and code the agent runs:**
+
+- **A new or changed script is read for a short list of things nothing brings back:** deleting, moving or locking your home or a personal folder, deleting the wallet or a keypair, showing or copying a keypair, and touching SafeAI's own files. It asks at Relaxed and Medium, and is refused at High and in headless runs. Scripts that sign with the wallet, clean `build/` or run tests say nothing, and committed scripts are not read for this. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed.
+- **What code starts is judged as the command it runs:** `subprocess.run(['rm', '-rf', …])`, `os.system`, `execSync`, and calls that do the same themselves, such as `shutil.rmtree`. So is code that git runs, as in `git submodule foreach` and `git rebase --exec`.
+- **A script that uses the wallet is judged by what happens to the key.** Sending the key to the network, to a file or to another program is refused.
+- **A Solana command that code starts on mainnet, or on a cluster that can't be told, is refused** if the same line typed would ask or be refused. Run it on its own line, and it gets its own answer.
+
+**Solana, with its rules on:**
+
+- **A session key stops at its SOL cap.** SOL sent to it or from it past the cap is refused.
+- **A deploy grant counts what a deploy can cost** against its limits (#89). A grant without limits covers no deploy that costs SOL.
+- **A local port that a relay forwards to mainnet counts as mainnet** for more relays (`ncat`, `websocat`, mitmproxy, nginx and others). The sandbox closes more of a project's own mainnet hosts at Relaxed.
+- **Overwriting the default wallet with `solana-keygen new --force`** is refused in code and through `yarn` and `pnpm` too.
+
+**Other:**
+
+- **Putting a file in the place of a program such as `git`, `ssh`, `sudo` or `cat`** asks at Relaxed, when its folder comes before the system's in `PATH`: `cp x.sh ~/.cargo/bin/git`. From Medium, that is refused for any system program.
+- **Headless runs refuse a privileged container that mounts the root or a credential store,** also where a variable's default names the folder.
+- **Reading, on the same line, from an archive the line downloads** asks at Medium and High.
+- **`busybox` and `toybox`** are judged by the program they run.
+- **A refusal stays a refusal** when another check takes too long.
+
+**SafeAI's own files, at Off too:**
+
+- **Locking or opening up the folders that hold the plugin is refused:** `chmod 000 ~/.claude`, `chmod 777 ~/.claude/plugins`. So is deleting them, however the command names them.
+- **Uninstalling SafeAI with a `claude` command inside a session is refused.** From Relaxed up, so is turning it off with `claude plugin disable --all`, with `claude config set`, or with a settings entry that moves Claude Code's config folder.
+
+### `env set` and `env unset`
+
+- **`env set` refuses less.** A line elsewhere in the file that it can't be sure about brings only a warning. It still refuses a value that no spelling makes safe for every program that reads the file.
+- **`KEY = value` and `KEY= value` are rewritten as `KEY=value`,** since a shell runs such a line as a command. Keys must be shell variable names.
+- **`env unset` refuses a removal that would change how another line is read,** and names the line.
+- **A change made to the file while the command runs is kept.**
+
+### Fixed
+
+- **Several sessions at once** no longer lose each other's spending, pack approvals or session keys.
+- **On the very first command after an install,** two hooks that start together no longer take the day's SOL budget for spent.
+- **The installer** says whose copy of the plugin is there, adds no second one, and leaves the policy file's permissions and comments alone with `--solana`.
+- **`install`** changes nothing in a pack but a real telemetry block, never leaves half an install, and exits 1 when a pack failed.
+- **The npm launcher** exits with an error when the engine is killed.
+- **Secrets near the top of an env file over 1 MiB** are redacted in output.
+- **When the machine runs out of open files,** the hooks answer as they do after a crash, and at Off they stay out of the way.
+
+### Removed
+
+- **The Rugcheck and Squads helpers** and the `swap.rugcheck*` and `swap.trusted_mints` settings. A policy that still has them loads as before.
+
+### Documentation
+
+- **Report vulnerabilities to tech@superteam.com.br.** Bug reports have a form, and testers have a guide ([docs/testing.md](docs/testing.md)).
+- **How paths are judged, and what isn't read,** are now sections of [docs/tiers.md](docs/tiers.md#how-paths-are-judged).
+
+### Tooling & CI
+
+- **A test holds over 6,000 everyday command lines silent at Relaxed.** Any line there that asks or is refused stops a release.
+- **The latency job runs every test with a time budget,** the npm checks cover Windows, and real Grok Build turns run against a fake model.
+
 ## [1.3.12] — 2026-12-16
 
 ### Changed
@@ -543,7 +664,7 @@ The first release since 1.0.0. 1.0.1, 1.1.0 and 1.2.0 below were never released 
 - **MCP tool-name denies.** From Medium, context-mode's executor, fetcher and indexer and Playwright's code runner and raw HTTP client are refused by name; at High also Playwright's page evaluator and Cloudflare's `execute`. See [docs/tiers.md](docs/tiers.md#mcp-calls).
 - **Download-and-run at High** covers `cargo install`/`binstall` of an undeclared crate, `go install`/`go run` of `pkg@version` for a module `go.mod` does not require, and `uv run --with` of an undeclared package: no opinion at Relaxed and Medium, denied at High.
 - **More credential reads denied.** Stores that environment variables move (`GH_CONFIG_DIR`, `DOCKER_CONFIG`, `KUBECONFIG`, `XDG_CONFIG_HOME` and others), hard links to single-file stores, cloud token printers (`gcloud auth print-access-token`, `az account get-access-token`), the macOS Bitwarden data directory, and MCP `path` arguments that reach a store directly or through a symlinked child.
-- **Settings manager:** `safe-ai-skill firewall apply|show|check` writes the sandbox block and permission denies for a tier into `.claude/settings.local.json`, since a plugin cannot ship them. See [README](README.md#settings-manager-firewall) and [docs/tiers.md](docs/tiers.md#settings-manager).
+- **Settings manager:** `safe-ai-skill firewall apply|show|check` writes the sandbox block and permission denies for a tier into `.claude/settings.local.json`, since a plugin cannot ship them. See [README](README.md#the-sandbox-firewall) and [docs/tiers.md](docs/tiers.md#settings-manager).
 
 - **Session report** (`report.rs`; new `session-end` hook, `SessionStart` recap). At `SessionEnd` the engine writes `reports/<session>.json` in the plugin data dir: decision counts, denies and asks by gate class, the top reasons (redacted and shortened), the grants whose budget was drawn on, and the spend added to the daily ledger. It stores a hash of the project root, never the path. At the next `SessionStart` in the same project, a one-line recap is shown to you (in `systemMessage`, not to the model), once, and only when the previous session had a deny or an ask. Informational: it never blocks, and `session-end` always exits 0. Limits: grants used are visible only for budgeted scopes; a killed session gets no report; a forked session gets no start marker. See [docs/tiers.md](docs/tiers.md#session-report).
 - **Key-file hygiene** (`gates/keyfiles.rs`). A `SessionStart` notice names key and secret files that git tracks, that no `.gitignore` covers, or (private keys only) that are group/world-readable; it names files, never contents. `git add`, `git commit -a` and `git stash -u`/`--all` of such a file ask at Off and Relaxed, and are denied at Medium and High and when headless. The notice is shown to you, once per project and finding set, not to the model. The general patterns (SSH, PKCS#8, PKCS#12, Java key stores, PuTTY keys, plus the engine's env, dotenvx and PEM names) run with an empty domain-pack slot: domain key formats, such as a Solana keypair JSON, come from domain packs. See [docs/tiers.md](docs/tiers.md#key-file-hygiene).

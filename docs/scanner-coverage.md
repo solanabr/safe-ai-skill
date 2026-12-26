@@ -1,6 +1,6 @@
 # Scanner coverage
 
-safe-ai-skill scans skill packs with a native rule engine (`crates/engine/src/verify/rules/`).
+SafeAI scans skill packs with a native rule engine (`crates/engine/src/verify/rules/`).
 It has no network access, runs no processes and has no LLM. This page maps the engine against the
 pack-review checklist in solanabr/ai-kit's `docs/skill-packs.md`, and lists what stays a manual
 review step.
@@ -61,7 +61,7 @@ Trust rests on the artifact itself, not on a hash allowlist someone has to maint
 3. **Catalog gating.** Entries in a project's `skill-registry.json` are classified by risk class (`wallet_signing`, `key_custody`, `installer_script`, `standard`). Installing a high-risk class needs explicit approval (`add ... --yes`); `add` matches an entry by its id or by the npm package or GitHub repository it names, however the source spells it. The three shipped classes all `ask`, and a repo cannot change catalog classes.
 4. **Provenance check.** `add` classifies the source by its structure (a GitHub repository by its exact host or the `owner/repo` shorthand, an npm package by a valid name, or a local directory) and fetches no content. A local directory is graded by the rule scan. A GitHub source passes when it names a full 40-hex commit; any other ref, the default branch included, is a MEDIUM `unpinned_ref` finding. An npm source passes when it names an exact `major.minor.patch` version; otherwise it is a MEDIUM `unpinned_version` finding, and a name within edit distance 2 of a popular package is a HIGH `typosquat` finding that blocks. Either unpinned finding holds the add until you pass `--yes`, even online, where `add` resolves a moving GitHub ref to its commit (GitHub API) and a missing npm version or dist-tag to the exact version (npm registry) and prints a command pinned to it, so `--yes` installs what was graded. Any other source (a non-GitHub URL, a tarball or a remote MCP server) is a MEDIUM `unrecognised_source` finding and holds too. `add` writes no pin. `@latest` entries in `.mcp.json` are flagged as informational.
 5. **CVE lookup.** `add` queries osv.dev for an npm source's exact version: the one you named, or the one the registry resolved, which the printed command installs. A range is not resolved or looked up. No API key is needed. These lookups are the only network steps: the session sweep and the gates make no network calls, and `--offline` turns them off (a LOW `osv_skipped`). A CVSS 7 or higher advisory (or a HIGH or CRITICAL label, or no severity) is HIGH and blocks; 4 to 7 is MEDIUM and holds the add until `--yes`. `add` follows osv.dev's result pages, up to 5. When osv.dev cannot answer (an HTTP error, unreachable, a timeout, a malformed reply) or the answer is still unfinished after 5 pages, `add` records a MEDIUM `osv_unavailable` finding and holds until `--yes`. `install` makes no CVE lookup.
-6. **Local state.** Per-pack state (`state.json`, authenticated) records the pin, grade and findings. A project may commit `.safe-ai-skill/packs.lock` to pin pack contents for everyone: a mismatch blocks, and a match can't clear a block.
+6. **Local state.** Per-pack state (`state.json`, authenticated) records the pin, grade and findings; sessions that run at once keep each other's changes to it. A pack whose folder has been gone for 30 days is forgotten at a session start, so one that comes back after that is pinned afresh, as on first sight; one back sooner, as after checking out another branch and back, keeps its pin, its block and its approval. Past 1,024 entries the oldest are dropped, never one a gate denies for. A project may commit `.safe-ai-skill/packs.lock` to pin pack contents for everyone: a mismatch blocks, and a match can't clear a block.
 
 At SessionStart: block on a combination rule and from Medium on drift, report a HIGH as unreviewed, warn on documentation findings, pin a clean pack. At tier Off the session start runs no sweep, so nothing is pinned, re-pinned, reported or blocked, and no gate denies a pack ([Off](tiers.md#names-order-and-off)); `verify check`, `add` and `install` still grade packs. Wherever this page says "at every tier", it means Relaxed to High. `add` blocks an npm version with a known high-severity advisory and holds one osv.dev could not check (see item 5); `install` does no CVE lookup.
 
@@ -120,7 +120,7 @@ The checklist from ai-kit's `docs/skill-packs.md` ("Non-official pack provenance
 | Invisible and bidirectional Unicode | `unicode_bidi`, `unicode_invisible` WARN / INFO; `unicode_tag` WARN. Emoji joiners, script joiners and a leading BOM are ignored. | Trojan Source review of flagged lines |
 | Symlinks (target, and whether it leaves the pack) | `symlink` INFO; combo `symlink_escape`. Links are never followed. | — |
 | Executables (`find -perm -u+x`, naming each) | `executable` INFO for each file with an exec bit; shebang and exec-bit files are scanned as code | **What each executable does** |
-| Every blob in full history | At `verify add\|check` and `install` (not at SessionStart; `install` only for a skill directory that holds its own `.git`): every blob in the pack's own `.git` object store (loose objects and packfiles, deltas resolved, unreachable objects included) is scanned with the same rules under each distinct file name it had (up to 8), so a rename does not move it out of a rule's context; findings at WARN or above and combos are kept, located `git:<commit>:<path>`. A blob is left to the checkout scan only under a name whose checked-out file holds the same bytes. `history_unscanned` WARN when a budget (10 s, 512 MiB of inflated and parsed data, 500k objects and tree visits), the 16 MiB per-object cap, or a missing or unreadable object leaves part of it unread | Reading what each historical version did |
+| Every blob in full history | History checks run at `add`, `verify check` and `install`. `install` reads history only for a skill directory with its own `.git`. The reader scans every blob in the pack’s Git object store, including loose objects, packfiles, resolved deltas and unreachable objects. It applies the same rules under up to eight distinct historical names per blob, so a rename retains context. It keeps WARN and higher findings and combinations at `git:<commit>:<path>`. The checkout scan covers a blob only when that name still holds the same bytes. A `history_unscanned` warning identifies incomplete coverage when the scan hits a limit of 10 seconds, 512 MiB of inflated and parsed data, or 500,000 objects and tree visits, or encounters a missing or unreadable object or one larger than 16 MiB. | Reading what each historical version did |
 | A commit whose message is docs-only but whose diff touches source | `docs_commit_code`, report-only (listed at INFO, never holds `add` or `install`): a non-merge commit whose subject claims docs (`docs:`, "Update README.md", "fix typo") and that adds or changes a code file (by name or exec bit) or a `package.json`. Combo `docs_commit_sink` (BLOCK) only when the lines that commit added carry a HIGH signal that the parent version did not have | Subjects that do not claim docs ("Docs update", "chore(docs): …", emoji), merge commits (skipped), and changes the subject describes honestly |
 | `hooks.json` | `harness_hooks` WARN (`hooks/`, `.claude-plugin/`, `.codex-plugin/`) | — |
 | `.claude/settings.json` | `harness_settings` WARN; combo `harness_bypass` | — |
@@ -311,7 +311,7 @@ HIGH or worse.
 
 ## External scanners
 
-| | safe-ai-skill | SkillSpector | Sentry skill-scanner | Cisco skill-scanner |
+| | SafeAI | SkillSpector | Sentry skill-scanner | Cisco skill-scanner |
 |---|---|---|---|---|
 | Runs offline, no LLM | yes | only with `--no-llm` (still calls osv.dev) | yes | partly |
 | Padding | yes, plus combo | yes | no | no |
@@ -396,11 +396,7 @@ rule ideas were reimplemented here; no rule lists were copied.
   command files.
 * **Unknown endpoint variables.** An unresolved variable named like an endpoint (`$RPC_URL`) is
   treated as user-configured.
-* **History.** The full-history and docs-only-commit checks run at `verify add|check` and
-  `install`, not at SessionStart (their cost depends on the history's size), so a pack picked up
-  only by the sweep has its checkout scanned and its history unread until `verify check` runs on
-  it. `install --from` reads history only for a skill directory with its own `.git`, not for the
-  repository it was cloned from. The reader never runs git: it reads `.git/objects` directly.
+* **History.** The full-history and docs-only-commit checks run at `add`, `verify check` and `install`. SessionStart scans only the checkout, because reading history takes time in proportion to its size. Run `verify check` for a pack discovered only by the sweep. `install --from` reads a skill directory’s own `.git` history and skips the enclosing repository. The reader opens `.git/objects` directly without running Git. An unknown `verify` action returns a JSON error with exit code 0. Check the [CLI output](cli.md) as well as the status.
   A `.git` file's `gitdir:` and a `commondir` are followed only when they resolve (canonically)
   inside the pack, or, for a submodule checkout, to exactly `<A>/.git/modules/<pack path>` in a
   directory above the pack; a symlinked `.git`, `objects` or `objects/pack` is refused. Not read,
