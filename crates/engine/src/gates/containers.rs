@@ -976,6 +976,23 @@ fn cd_dirs<'a>(
                     for text in read {
                         enter(&mut out, here, dir, Placed::Here, Some(past_unset(&text)));
                     }
+                    // With nothing in the name the line stays where it is, and so it does where the
+                    // `cd` fails. In the project that says nothing: a script steps out of its own
+                    // folder (`cd "$(dirname "$0")" && cd ..`).
+                    let real = |path: &Path| crate::localfs::canonicalize(path).ok();
+                    let project = here.root.is_some_and(|root| {
+                        let real = real(dir).zip(real(root));
+                        dir.starts_with(root) || real.is_some_and(|(d, r)| d.starts_with(r))
+                    });
+                    if project {
+                        continue;
+                    }
+                    if !out
+                        .iter()
+                        .any(|h| h.dir == here.dir && h.below == here.below)
+                    {
+                        out.push(here.clone());
+                    }
                 }
                 // A substitution the hook cannot run, or a variable set from one: the folder cannot
                 // be placed.

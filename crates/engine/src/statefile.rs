@@ -101,12 +101,16 @@ pub fn load<T: DeserializeOwned + Default>(dir: &DataDir, name: &str) -> Loaded<
         return Loaded::Tampered;
     }
     // The index first: a store writes the file, then the index (see the module docs).
-    let index = read_envelope(&dir.path, GEN_INDEX);
+    let mut index = read_index(&dir.path);
     let (gen, body) = match read_envelope(&dir.path, name) {
         Envelope::Missing => return Loaded::Missing,
         Envelope::Bad => return Loaded::Tampered,
         Envelope::Good { gen, body } => (gen, body),
     };
+    // The folder's first store ran between the two reads.
+    if matches!(index, Envelope::Missing) {
+        index = read_index(&dir.path);
+    }
     let Envelope::Good { body: index, .. } = index else {
         return Loaded::Tampered;
     };
@@ -134,7 +138,7 @@ pub fn listed(dir: &DataDir, name: &str) -> Option<bool> {
     if dir.is_unresolved() || !valid_name(name) {
         return Some(false);
     }
-    match read_envelope(&dir.path, GEN_INDEX) {
+    match read_index(&dir.path) {
         Envelope::Good { body, .. } => {
             Some(body.get(name).and_then(Value::as_u64).unwrap_or(0) > 0)
         }
@@ -143,6 +147,20 @@ pub fn listed(dir: &DataDir, name: &str) -> Option<bool> {
             let has_key = std::fs::symlink_metadata(dir.path.join(KEY_FILE)).is_ok();
             (!has_key).then_some(false)
         }
+    }
+}
+
+/// The index of `dir`, once its first store is through. That store makes the key, then the files, then
+/// the index, all under [`STATE_LOCK`], and a hook that starts beside it would take a key without an
+/// index for a deleted one.
+fn read_index(dir: &Path) -> Envelope {
+    const FIRST_STORE: Duration = Duration::from_millis(500);
+    match read_envelope(dir, GEN_INDEX) {
+        Envelope::Missing if !absent(&dir.join(KEY_FILE)) => {
+            drop(FileLock::acquire_within(dir, STATE_LOCK, FIRST_STORE));
+            read_envelope(dir, GEN_INDEX)
+        }
+        found => found,
     }
 }
 
@@ -1046,6 +1064,34 @@ pub(crate) mod tests {
         let dir = tmp_data("roundtrip");
         store(&dir, "grants.json", &demo()).unwrap();
         assert_eq!(load::<Demo>(&dir, "grants.json"), Loaded::Valid(demo()));
+        let _ = std::fs::remove_dir_all(&dir.path);
+    }
+
+    /// A hook that reads while another makes the folder's first state finds what that one stores, not a
+    /// deleted file: the key is there first, the index last.
+    #[test]
+    fn a_read_beside_the_first_store_waits_for_it() {
+        let dir = tmp_data("first-store");
+        create_dir_private(&dir.path).unwrap();
+        let held = FileLock::acquire(&dir.path, STATE_LOCK).unwrap();
+        let (key, _file) = load_or_create_key(&dir.path).unwrap();
+        std::thread::scope(|s| {
+            let ledger = s.spawn(|| crate::spend::ledger_state(&dir.path));
+            let listed = s.spawn(|| listed(&dir, "tier.json"));
+            let loaded = s.spawn(|| load::<Demo>(&dir, "grants.json"));
+            std::thread::sleep(Duration::from_millis(60));
+            let ledger_text = serde_json::to_value(crate::spend::initial_ledger()).unwrap();
+            publish(&dir.path, &key, crate::spend::SPEND_FILE, &ledger_text).unwrap();
+            let demo_text = serde_json::to_value(demo()).unwrap();
+            publish(&dir.path, &key, "grants.json", &demo_text).unwrap();
+            drop(held);
+            assert_eq!(ledger.join().unwrap(), crate::spend::LedgerState::Valid);
+            assert_eq!(listed.join().unwrap(), Some(false));
+            assert_eq!(loaded.join().unwrap(), Loaded::Valid(demo()));
+        });
+        // A key that stays without an index is still a deleted one.
+        std::fs::remove_file(dir.path.join(GEN_INDEX)).unwrap();
+        assert_eq!(super::listed(&dir, "tier.json"), None);
         let _ = std::fs::remove_dir_all(&dir.path);
     }
 

@@ -81,7 +81,7 @@ use std::path::{Path, PathBuf};
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::cds::{self, Folder};
-use crate::gates::copyargs::Dest;
+use crate::gates::copyargs::{CopyArgs, Dest};
 use crate::gates::innerlinks::{self, Inside};
 use crate::gates::targets::{cdpath_at, cdpath_search, Cdpath, Searched};
 use crate::gates::unknowns::{self, LineNames};
@@ -6119,6 +6119,45 @@ fn lists_in_loop(
         .all(list)
 }
 
+/// Where the `mv` or `ln` with the words `words` puts something, when a link there goes itself and what
+/// it leads to stays, and whether that holds for a link to a folder too (`-T`, `-h`, `ln -n`), which
+/// these go into otherwise.
+fn replaces<'c>(copy: &'c CopyArgs, words: &[&str]) -> Option<(&'c str, bool)> {
+    let keeps = |w: &&str| {
+        let short = w.strip_prefix('-').filter(|w| !w.starts_with('-'));
+        // `-S` and `-t` take the rest as their value.
+        let letters = short.unwrap_or_default().chars();
+        let mut letters = letters.take_while(|c| !matches!(c, 'S' | 't'));
+        *w == "--no-dereference" || letters.any(|c| c == 'h' || (c == 'n' && copy.program == "ln"))
+    };
+    match (copy.program, copy.dest.as_ref()?) {
+        ("mv" | "ln", Dest::File(dest)) => Some((dest.text.as_str(), true)),
+        ("mv" | "ln", Dest::Last(dest)) => {
+            let mut options = words.iter().take_while(|w| **w != "--");
+            Some((dest.text.as_str(), options.any(keeps)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `text`, where a command that [`replaces`] a link puts something, is one: in each of `cwds`
+/// where anything is there. A place the line links or copies something to before is none.
+fn replaced_link(text: &str, itself: bool, cwds: &[PathBuf]) -> bool {
+    let texts = expand_known(text);
+    let unread =
+        |text: &String| text.contains(['$', '`']) || crate::gates::targets::is_pattern(text);
+    if texts.iter().any(unread) {
+        return false;
+    }
+    let places: Vec<PathBuf> = texts.iter().flat_map(|t| spelled_places(t, cwds)).collect();
+    let placed =
+        |place: &PathBuf| line_facts(|line| !line.copied.before(place, line.at).is_empty());
+    let there = |place: &&PathBuf| crate::localfs::symlink_metadata(place).is_ok();
+    let goes = |place: &PathBuf| is_link(place) && (itself || !crate::localfs::is_dir(place));
+    let mut found = places.iter().filter(there).peekable();
+    !places.iter().any(placed) && found.peek().is_some() && found.all(goes)
+}
+
 /// Whether the find with the arguments `words` deletes a link it starts at, and does nothing with
 /// what the link leads to: it deletes, runs no program and follows no link.
 fn find_deletes_links(words: &[&str]) -> bool {
@@ -6239,6 +6278,7 @@ fn path_check(
                     .is_some_and(|copy| copy.sources.iter().any(is))
         };
         let find_deletes = program == "find" && find_deletes_links(&words[1..]);
+        let replaces = copy.as_ref().and_then(|copy| replaces(copy, &words));
         let judged = finds::judged_starts(cmd);
         for (i, files) in operands(cmd).iter().enumerate().skip(skip) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
@@ -6277,6 +6317,13 @@ fn path_check(
                     false => (vec![file.text.clone()], &cwds),
                 };
                 for text in &texts {
+                    let goes = replaces.is_some_and(|(dest, itself)| {
+                        dest == words[i] && replaced_link(text, itself, cwds)
+                    });
+                    let exempt = match goes && itself && exempt == Exempt::None {
+                        true => Exempt::LinkKept,
+                        false => exempt,
+                    };
                     let hit = || word_hit(text, file.splits, cwds, exempt);
                     let hit = match written || file.used == Use::Write {
                         true => secretpath::with_transcripts_closed(hit),

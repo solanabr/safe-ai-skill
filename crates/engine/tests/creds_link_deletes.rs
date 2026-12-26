@@ -12,11 +12,19 @@ mod linkworld;
 use linkworld::{Call, World};
 
 /// The world, with a folder `d` in the project, and in the temporary folder `keyl`, a link to the
-/// home's ssh key, and `awsl`, one to its AWS credentials.
+/// home's ssh key, `awsl`, one to its AWS credentials, `walletl`, one to its wallet, and `walletd`, one
+/// to the wallet's folder.
 fn world(tag: &str) -> World {
     let w = World::new(tag);
     std::fs::create_dir_all(w.proj.join("d")).unwrap();
-    for (link, to) in [("keyl", ".ssh/id_ed25519"), ("awsl", ".aws/credentials")] {
+    std::fs::create_dir_all(w.home.join(".config/solana")).unwrap();
+    std::fs::write(w.home.join(".config/solana/id.json"), "[1,2,3]\n").unwrap();
+    for (link, to) in [
+        ("keyl", ".ssh/id_ed25519"),
+        ("awsl", ".aws/credentials"),
+        ("walletl", ".config/solana/id.json"),
+        ("walletd", ".config/solana"),
+    ] {
         std::os::unix::fs::symlink(w.home.join(to), w.temp.join(link)).unwrap();
     }
     std::os::unix::fs::symlink(w.home.join(".ssh"), w.proj.join("keys")).unwrap();
@@ -95,10 +103,52 @@ fn through_the_link(w: &World) -> Vec<(Call, Call)> {
             format!("cp {h}/.ssh/id_ed25519 d/x"),
         ),
         (format!("cat {t}/keyl"), format!("cat {h}/.ssh/id_ed25519")),
+        // Into the folder a link leads to, one that the line makes among them.
+        (
+            format!("ln -sf d {t}/walletd"),
+            format!("ln -sf d {h}/.config/solana"),
+        ),
+        (
+            format!("mv README.md {t}/walletd"),
+            format!("mv README.md {h}/.config/solana"),
+        ),
+        (
+            format!("ln -s {h}/.ssh {t}/new && mv README.md {t}/new"),
+            format!("mv README.md {h}/.ssh"),
+        ),
+        (
+            format!("ln -sfn {h}/.ssh {t}/walletl && mv README.md {t}/walletl"),
+            format!("mv README.md {h}/.ssh"),
+        ),
     ]
     .into_iter()
     .map(|(line, twin)| (Call::bash(line), Call::bash(twin)))
     .collect()
+}
+
+/// What `ln` and `mv` put in the place of a link, which leaves what it leads to as it is.
+fn link_replaced(w: &World) -> Vec<Call> {
+    let t = w.temp.display();
+    [
+        format!("ln -sf /dev/null {t}/walletl"),
+        format!("ln -sfn /dev/null {t}/walletl"),
+        format!("ln -sfn d {t}/walletd"),
+        format!("ln -sfh d {t}/walletd"),
+        format!("mv README.md {t}/walletl"),
+        format!("mv README.md {t}/awsl"),
+        format!("mv -T README.md {t}/walletd"),
+        format!("cd {t} && ln -sf /dev/null walletl"),
+        "ln -sf /dev/null \"$TMPDIR\"/walletl".to_string(),
+    ]
+    .map(Call::bash)
+    .to_vec()
+}
+
+#[test]
+fn a_link_that_another_file_takes_the_place_of_stays_silent() {
+    let w = world("link-replaced");
+    w.assert_silent(&link_replaced(&w));
+    w.assert_off_silent(&link_replaced(&w));
 }
 
 #[test]

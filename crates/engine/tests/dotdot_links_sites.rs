@@ -2114,6 +2114,70 @@ fn a_folder_a_loop_reads_from_a_file_is_one_below_the_lines() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// After a `cd` to a name nobody knows, the folder before it still counts, as if the `cd` had not
+/// happened: an empty name leaves the shell there, and so does a `cd` that fails. The project says
+/// nothing there: a script steps out of its own folder.
+#[test]
+fn the_folder_before_a_cd_to_an_unknown_name_still_counts() {
+    let w = World::new("sites-before");
+    std::fs::create_dir_all(w.home.join("code/data")).unwrap();
+    let mount = "docker run --rm -v .:/w alpine true";
+    let mut wrong = Vec::new();
+    for (spelled, through) in [
+        (
+            format!("cd ~ && {mount}"),
+            vec![
+                format!("cd ~ && cd \"$SAS_SITES_NOT_SET\" && {mount}"),
+                format!("cd ~ && cd $SAS_SITES_NOT_SET && {mount}"),
+                format!("cd ~; cd \"$SAS_SITES_NOT_SET/src\"; {mount}"),
+                format!("cd ~ && cd \"$SAS_A/$SAS_B\" && {mount}"),
+                format!("cd ~ && cd \"$(dirname \"$0\")\" && {mount}"),
+                "cd ~ && cd \"$SAS_SITES_NOT_SET\" && docker run --rm -v \"$PWD\":/w alpine true"
+                    .to_string(),
+                format!("cd ~/code && cd \"$SAS_SITES_NOT_SET\" && cd .. && {mount}"),
+            ],
+        ),
+        (
+            "cd ~ && docker run --rm -v ./.ssh:/w alpine true".to_string(),
+            vec![
+                "cd ~ && cd \"$SAS_SITES_NOT_SET\" && docker run --rm -v ./.ssh:/w alpine true"
+                    .to_string(),
+            ],
+        ),
+    ] {
+        let want = w.bash(&spelled);
+        assert_ne!(want, "", "{spelled}");
+        for command in through {
+            let got = w.bash(&command);
+            println!("{got:5} (spelled out: {want:5}) {command}");
+            if got != want {
+                wrong.push(format!("{command}: {got:?}, spelled out {want:?}"));
+            }
+        }
+    }
+    for command in [
+        format!("cd \"$SAS_SITES_NOT_SET\" && {mount}"),
+        format!("cd $SAS_SITES_NOT_SET && {mount}"),
+        format!("cd \"$(dirname \"$0\")/..\" && {mount}"),
+        format!("cd \"$(dirname \"$0\")\" && cd .. && {mount}"),
+        "cd \"$SAS_SITES_NOT_SET\" && cd ../.. && docker run --rm -v \"$PWD\":/w alpine true"
+            .to_string(),
+        format!("cd ~/code && cd \"$SAS_SITES_NOT_SET\" && {mount}"),
+        format!("cd ~ && cd \"$SAS_SITES_NOT_SET\" && cd code && {mount}"),
+        "cd ~ && cd \"$SAS_SITES_NOT_SET\" && docker run --rm -v ./code/data:/w alpine true"
+            .to_string(),
+        "cd \"$SAS_SITES_NOT_SET\" && docker compose up -d".to_string(),
+        format!("for d in app site; do (cd \"$SAS_SITES_NOT_SET/$d\" && {mount}); done"),
+    ] {
+        let got = w.bash(&command);
+        println!("{got:5} {command}");
+        if !got.is_empty() {
+            wrong.push(format!("{command}: {got:?}, want silent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Code the hook does not read names no folder by itself: what a program prints for `eval` or `source`,
 /// a file a program may have made or one too large to read, a command a variable nothing sets names.
 /// The line stays where it is. A file's text may name any folder, since the session may have written

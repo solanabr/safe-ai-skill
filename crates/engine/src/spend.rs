@@ -399,18 +399,19 @@ pub fn ledger_state(plugin_data: &Path) -> LedgerState {
 
 /// Load the ledger envelope and classify it.
 fn read_ledger(dir: &DataDir) -> (LedgerState, Option<SpendLedger>) {
-    match statefile::load::<SpendLedger>(dir, SPEND_FILE) {
-        Loaded::Valid(l) => (LedgerState::Valid, Some(l)),
-        Loaded::Tampered => (LedgerState::Tampered, None),
-        Loaded::Missing if dir.is_unresolved() => (LedgerState::Tampered, None),
-        Loaded::Missing => {
-            let key = dir.path.join(statefile::KEY_FILE);
-            if std::fs::symlink_metadata(key).is_ok() {
-                (LedgerState::Deleted, None)
-            } else {
-                (LedgerState::Fresh, None)
-            }
+    let keyed = || std::fs::symlink_metadata(dir.path.join(statefile::KEY_FILE)).is_ok();
+    let mut loaded = statefile::load::<SpendLedger>(dir, SPEND_FILE);
+    if matches!(loaded, Loaded::Missing) && !dir.is_unresolved() {
+        if !keyed() {
+            return (LedgerState::Fresh, None);
         }
+        // The key may be newer than the first look: another hook then starts the ledger with it.
+        loaded = statefile::load::<SpendLedger>(dir, SPEND_FILE);
+    }
+    match loaded {
+        Loaded::Valid(l) => (LedgerState::Valid, Some(l)),
+        Loaded::Missing if !dir.is_unresolved() => (LedgerState::Deleted, None),
+        Loaded::Missing | Loaded::Tampered => (LedgerState::Tampered, None),
     }
 }
 
