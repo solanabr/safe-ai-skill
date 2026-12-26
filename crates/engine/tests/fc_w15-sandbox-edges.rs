@@ -475,7 +475,7 @@ fn fifo(path: &Path) {
 
 #[test]
 fn a_git_file_opens_only_a_directory_that_knows_the_project() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for named in ["/", "elsewhere"] {
             let w = World::new("gitfile");
             let elsewhere = w.dir("elsewhere");
@@ -503,12 +503,12 @@ fn a_git_file_opens_only_a_directory_that_knows_the_project() {
             );
             assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         }
-    }
+    });
 }
 
 #[test]
 fn a_worktree_is_followed_only_to_the_repository_that_knows_it() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("worktree");
         let main = w.dir("main");
         kit(&main, tier);
@@ -545,7 +545,7 @@ fn a_worktree_is_followed_only_to_the_repository_that_knows_it() {
         );
         w.session(&p).start();
         assert_eq!(text(&local(&other)), before, "{tier:?}");
-    }
+    });
 }
 
 /// Checked live on Claude Code 2.1.330: which `settings.local.json` a session reads, by layout and
@@ -641,7 +641,7 @@ fn the_file_is_placed_where_claude_code_reads_it() {
 
 #[test]
 fn kit_projects_in_a_package_or_a_bare_repositorys_worktree_are_recognised() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("kitplaces");
         let mono = w.dir("mono");
         repo(&mono);
@@ -661,7 +661,7 @@ fn kit_projects_in_a_package_or_a_bare_repositorys_worktree_are_recognised() {
         kit(&wt, tier);
         let out = w.session(&wt).first(tier);
         assert!(has(&hub, DENY_READ, "~/.ssh"), "{tier:?}: {out}");
-    }
+    });
 }
 
 #[test]
@@ -727,7 +727,7 @@ fn a_pipe_in_the_way_never_hangs_a_hook() {
 
 #[test]
 fn a_projects_packs_never_reach_another_projects_block() {
-    for tier in [Tier::Relaxed, Tier::High] {
+    common::at_once(&[Tier::Relaxed, Tier::High], |tier| {
         let w = World::new("bigpack");
         let good = w.managed("good", tier);
         let big = w.dir("big");
@@ -756,7 +756,7 @@ fn a_projects_packs_never_reach_another_projects_block() {
         kit(&good, Tier::High);
         w.session(&good).changed(&good.join(POLICY));
         assert_eq!(w.enforced(&good), "high", "{tier:?}");
-    }
+    });
 }
 
 #[test]
@@ -905,7 +905,7 @@ fn path_with(w: &World, tools: &[&str]) -> String {
 /// Claude Code's sandbox doesn't let a tool make the folder it needs, so the first `go get` of a new home would fail.
 #[test]
 fn a_start_makes_the_folders_that_installed_tools_need() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new(&format!("dirs-{}", tier.label()));
         let path = path_with(&w, &["go", "bun"]);
         let p = w.dir("p");
@@ -937,7 +937,7 @@ fn a_start_makes_the_folders_that_installed_tools_need() {
         s.env("GOPATH", &elsewhere.to_string_lossy())
             .source("resume");
         assert!(!w.home.join("go").exists(), "{tier:?}");
-    }
+    });
 }
 
 #[test]
@@ -1171,7 +1171,7 @@ fn an_interrupted_change_of_the_block_is_finished() {
 
 #[test]
 fn a_first_write_that_failed_leaves_the_project_unmanaged() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("firstfails");
         let p = w.dir("proj");
         kit(&p, tier);
@@ -1191,12 +1191,12 @@ fn a_first_write_that_failed_leaves_the_project_unmanaged() {
             tier.label(),
             "and without it, it is tried again"
         );
-    }
+    });
 }
 
 #[test]
 fn taking_over_a_block_keeps_its_tier_and_the_users_own_rules() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("takeover");
         let p = w.managed("proj", tier);
         let pristine = text(&local(&p));
@@ -1233,12 +1233,12 @@ fn taking_over_a_block_keeps_its_tier_and_the_users_own_rules() {
         assert_eq!(list(&p, DENY_READ), mine, "{tier:?}");
         assert!(list(&p, ALLOW_WRITE).is_empty(), "{tier:?}");
         assert!(pristine.contains("~/.ssh"));
-    }
+    });
 }
 
 #[test]
 fn a_block_is_taken_over_only_where_the_user_wants_one() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("lookalike");
         let donor = w.managed("donor", tier);
         // A repository without the kit that ships such a file.
@@ -1254,12 +1254,12 @@ fn a_block_is_taken_over_only_where_the_user_wants_one() {
             w.session(&p).env(sync::OPTION_ENV, option).start();
             assert_eq!(w.enforced(&p), tier.label(), "{tier:?}/{option}");
         }
-    }
+    });
 }
 
 #[test]
 fn a_new_project_in_an_old_ones_place_starts_afresh() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("reused");
         let p = w.managed("proj", tier);
         std::fs::remove_dir_all(&p).unwrap();
@@ -1275,12 +1275,12 @@ fn a_new_project_in_an_old_ones_place_starts_afresh() {
         // The user's own tier for the path is another matter: it is theirs, and stays.
         w.session(&p).first(tier);
         assert!(has(&p, DENY_READ, "~/.ssh"), "{tier:?}");
-    }
+    });
 }
 
 #[test]
 fn a_copied_project_lets_go_of_the_original() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("copied");
         let p = w.dir("proj");
         repo(&p);
@@ -1304,12 +1304,12 @@ fn a_copied_project_lets_go_of_the_original() {
             has(&p, ALLOW_WRITE, &theirs[0]),
             "the original is as it was"
         );
-    }
+    });
 }
 
 #[test]
 fn a_newer_engines_block_is_left_alone() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("newer");
         let p = w.managed("proj", tier);
         let newer = changed_text(&p, |d| push(d, "/sandbox/filesystem/denyRead", "~/.new"));
@@ -1324,7 +1324,7 @@ fn a_newer_engines_block_is_left_alone() {
             assert_eq!(text(&local(&p)), newer, "{tier:?}/{source}: {out}");
         }
         assert_eq!(w.cli(&p, &["check"])["status"], "ok", "{tier:?}");
-    }
+    });
 }
 
 #[test]
@@ -1422,7 +1422,7 @@ fn hooks_at_the_same_time_make_one_block_and_one_request() {
 // committed with the next `git add -A`.
 #[test]
 fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for (option, below) in [("ask", false), ("ask", true), ("on", false)] {
             let w = World::new("tracked");
             let root = w.dir("repo");
@@ -1483,7 +1483,7 @@ fn a_settings_file_git_tracks_is_written_only_when_the_user_says_so() {
         assert_eq!(text(&local(&p)), "{}\n", "{tier:?}");
         assert!(message(&out).contains("git rm --cached"), "{tier:?}: {out}");
         assert!(!message(&start("two")).contains("git"), "{tier:?}: once");
-    }
+    });
 }
 
 #[cfg(unix)]
@@ -1561,7 +1561,7 @@ fn a_sandbox_turned_off_for_the_repository_or_one_package_is_not_turned_on() {
 
 #[test]
 fn a_read_only_settings_file_is_left_as_it_is() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("readonly");
         let p = w.dir("proj");
         kit(&p, tier);
@@ -1577,7 +1577,7 @@ fn a_read_only_settings_file_is_left_as_it_is() {
         w.session(&p).first(tier);
         assert_eq!(w.enforced(&p), tier.label());
         assert!(text(&local(&p)).contains("opus"), "{tier:?}");
-    }
+    });
 }
 
 /// `SANDBOX_RUNTIME` is in the environment of what Claude Code's sandbox runs.
@@ -1648,7 +1648,7 @@ fn a_session_key_that_could_not_be_made_is_an_error() {
 
 #[test]
 fn doctor_knows_a_sandbox_that_is_kept_up() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("doctor");
         let root = w.dir("repo");
         repo(&root);
@@ -1680,7 +1680,7 @@ fn doctor_knows_a_sandbox_that_is_kept_up() {
         let plain = w.dir("plain");
         put(&shared(&plain), r#"{"sandbox":{"enabled":true}}"#);
         assert!(doctor(&plain).contains("recommended globs missing"));
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1810,7 +1810,7 @@ fn a_confirmed_lower_tier_outlasts_a_branch_without_the_kits_word() {
 /// A branch without the kit's file asks for no tier: the block stays, and nothing is said about the tier.
 #[test]
 fn a_branch_without_the_kits_file_says_nothing_of_the_tier() {
-    for tier in [Tier::Medium, Tier::High] {
+    common::at_once(&[Tier::Medium, Tier::High], |tier| {
         let w = World::new("nokit");
         let p = w.managed("proj", tier);
         std::fs::remove_file(p.join(POLICY)).unwrap();
@@ -1821,7 +1821,7 @@ fn a_branch_without_the_kits_file_says_nothing_of_the_tier() {
         );
         assert_eq!(w.enforced(&p), tier.label());
         assert_eq!(w.cli(&p, &["check"])["status"], "ok", "{tier:?}");
-    }
+    });
 }
 
 #[test]
@@ -1944,7 +1944,7 @@ fn a_packs_own_denies_make_no_apply_a_lowering() {
 
 #[test]
 fn a_change_in_a_linked_pack_directory_counts() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("linkedpack");
         let p = w.managed("proj", tier);
         let store = w.dir("store");
@@ -1970,12 +1970,12 @@ fn a_change_in_a_linked_pack_directory_counts() {
         assert_eq!(watched.len(), 1, "{out}");
         w.session(&p).changed(&watched[0]);
         assert!(has(&p, DENY_READ, "~/.second"), "{tier:?}");
-    }
+    });
 }
 
 #[test]
 fn messages_say_what_is_so() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         // The sandbox stays off when a hand-set `false` is in the way, and that is said where the
         // tier would have it on.
         let w = World::new("says");
@@ -2018,7 +2018,7 @@ fn messages_say_what_is_so() {
         let out = w.session(&p).id("new").start();
         assert!(message(&out).contains("`sandbox.filesystem`"), "{out}");
         assert!(!message(&out).contains("firewall apply"), "{out}");
-    }
+    });
     // Who asked for a higher tier.
     let w = World::new("whoasks");
     let p = w.managed("proj", Tier::Relaxed);
@@ -2220,7 +2220,7 @@ fn with(dir: &Path, pointer: &str, value: &Value) -> String {
 
 #[test]
 fn a_value_claude_code_rejects_removes_the_whole_block() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("rejected");
         let p = w.managed("proj", tier);
         let s = w.session(&p);
@@ -2266,7 +2266,7 @@ fn a_value_claude_code_rejects_removes_the_whole_block() {
         );
         let script = "printf '{\"verbose\":\"yes\"}' > .claude/settings.local.json";
         assert_eq!(s.bash(script), "deny", "{tier:?}");
-    }
+    });
 }
 
 /// A setting with more rules than the engine knows may make Claude Code ignore the file. So the user
@@ -2274,7 +2274,7 @@ fn a_value_claude_code_rejects_removes_the_whole_block() {
 #[test]
 fn what_cannot_be_vouched_for_is_asked_about() {
     let masked = j!({"files": [{"path": "~/.x", "mode": "mask", "extract": "(a)"}]});
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("unclear");
         let p = w.managed("proj", tier);
         let s = w.session(&p);
@@ -2334,12 +2334,12 @@ fn what_cannot_be_vouched_for_is_asked_about() {
         // Beside a block, not in its file, it is the user's business alone.
         let shared_one = j!({"sandbox": {"credentials": masked}}).to_string();
         assert_eq!(s.write(&shared(&p), &shared_one), "none", "{tier:?}");
-    }
+    });
 }
 
 #[test]
 fn a_change_kept_out_does_not_come_in_with_the_next_one() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for (what, after) in [
             ("enabled false", r#""enabled": false"#),
             ("enabled null", r#""enabled": null"#),
@@ -2402,13 +2402,13 @@ fn a_change_kept_out_does_not_come_in_with_the_next_one() {
         assert!(s.blocks("project_settings", &shared(&p)), "{tier:?}");
         put(&user, "{}");
         assert!(!s.blocks("user_settings", &user));
-    }
+    });
 }
 
 /// Claude Code shows nobody what a `ConfigChange` hook says, so the next hook it does show says it.
 #[test]
 fn what_became_of_a_settings_change_is_told_once_in_each_session_it_concerns() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("told");
         let p = w.managed("proj", tier);
         let (one, two) = (w.session(&p), w.session(&p).id("two"));
@@ -2473,7 +2473,7 @@ fn what_became_of_a_settings_change_is_told_once_in_each_session_it_concerns() {
         assert!(!message(&told).contains("undid"), "{told}");
         assert_eq!(w.enforced(&p), "off");
         assert_eq!(one.prompt("and now"), Value::Null, "{tier:?}");
-    }
+    });
 }
 
 /// The status line stands right above the one that says what was turned on.
@@ -2749,7 +2749,7 @@ fn a_change_that_cannot_be_checked_in_time_is_kept_out() {
 
 #[test]
 fn a_session_that_began_without_the_block_hears_of_it_too() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("began");
         let p = w.dir("proj");
         repo(&p);
@@ -2765,7 +2765,7 @@ fn a_session_that_began_without_the_block_hears_of_it_too() {
             let told = s.prompt("next");
             assert!(message(&told).contains("undid"), "{tier:?}: {told}");
         }
-    }
+    });
 }
 
 #[test]
@@ -2827,7 +2827,7 @@ fn a_long_path_keeps_its_file_name_in_a_message() {
 
 #[test]
 fn a_choice_made_before_the_session_stays_the_users() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("before");
         let p = w.managed("proj", tier);
         let off = text(&local(&p)).replacen("\"enabled\": true", "\"enabled\": false", 1);
@@ -2852,7 +2852,7 @@ fn a_choice_made_before_the_session_stays_the_users() {
         assert!(s.blocks("local_settings", &local(&p)), "{tier:?}");
         assert!(has(&p, DENY_READ, "~/.ssh"));
         assert!(text(&local(&p)).contains("\"enabled\": false"), "{tier:?}");
-    }
+    });
 }
 
 #[test]
@@ -2911,7 +2911,7 @@ fn a_refused_switch_stays_refused_until_the_session_is_started_anew() {
 
 #[test]
 fn a_git_entry_in_the_start_directory_hides_nothing() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("hides");
         let root = w.dir("repo");
         repo(&root);
@@ -2942,12 +2942,12 @@ fn a_git_entry_in_the_start_directory_hides_nothing() {
         put(&local(&root), off);
         assert!(s.blocks("local_settings", &local(&root)), "{tier:?}");
         assert_eq!(settings(&text(&local(&root))), settings(&whole), "{tier:?}");
-    }
+    });
 }
 
 #[test]
 fn a_session_started_elsewhere_cannot_weaken_a_block() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("elsewhere");
         let p = w.managed("proj", tier);
         let s = w.session(&w.base);
@@ -2956,12 +2956,12 @@ fn a_session_started_elsewhere_cannot_weaken_a_block() {
         assert_eq!(s.write(&shared(&p), off), "deny", "{tier:?}");
         let whole = text(&local(&p));
         assert_eq!(s.write(&local(&p), &whole), "none", "{tier:?}");
-    }
+    });
 }
 
 #[test]
 fn a_program_beside_it_does_not_hide_a_weaker_block() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("beside");
         let p = w.managed("proj", tier);
         let s = w.session(&p);
@@ -2973,12 +2973,12 @@ fn a_program_beside_it_does_not_hide_a_weaker_block() {
         assert_eq!(s.write(&local(&p), &after), "deny", "{tier:?}");
         let script = format!("printf '%s' '{after}' > .claude/settings.local.json");
         assert_eq!(s.bash(&script), "deny", "{tier:?}");
-    }
+    });
 }
 
 #[test]
 fn another_project_in_a_temporary_folder_is_thrown_away_and_the_sessions_own_is_not() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("throwaway");
         let p = w.managed("proj", tier);
         let off = r#"{"sandbox":{"enabled":false}}"#;
@@ -2997,7 +2997,7 @@ fn another_project_in_a_temporary_folder_is_thrown_away_and_the_sessions_own_is_
         for command in ["rm -rf ../.claude", "rm ../.claude/settings.local.json"] {
             assert_eq!(s.bash(command), "deny", "{tier:?}: {command}");
         }
-    }
+    });
 }
 
 #[test]
@@ -3008,7 +3008,7 @@ fn settings_files_are_read_as_claude_code_reads_them() {
             .chain(t.encode_utf16().flat_map(u16::to_le_bytes))
             .collect()
     };
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("reads");
         let p = w.managed("proj", tier);
         let s = w.session(&p);
@@ -3068,12 +3068,12 @@ fn settings_files_are_read_as_claude_code_reads_them() {
             put(&user, "{}");
             assert!(!s.blocks("user_settings", &user), "{tier:?}");
         }
-    }
+    });
 }
 
 #[test]
 fn an_edit_claude_code_can_place_is_judged_by_its_result() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("places");
         let p = w.managed("proj", tier);
         let s = w.session(&p);
@@ -3107,13 +3107,13 @@ fn an_edit_claude_code_can_place_is_judged_by_its_result() {
             "none",
             "{tier:?}"
         );
-    }
+    });
 }
 
 #[test]
 fn settings_that_undo_the_block_count_like_switches() {
     let home_key = "~/.ssh";
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("undoes");
         let p = w.managed("proj", tier);
         let s = w.session(&p);
@@ -3166,12 +3166,12 @@ fn settings_that_undo_the_block_count_like_switches() {
                 "{tier:?}: {sandbox}"
             );
         }
-    }
+    });
 }
 
 #[test]
 fn a_dollar_sign_in_a_path_is_a_letter() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("dollar");
         let p = w.managed("my$proj", tier);
         let s = w.session(&p);
@@ -3183,12 +3183,12 @@ fn a_dollar_sign_in_a_path_is_a_letter() {
         std::os::unix::fs::symlink(".", plain.join("x$y")).unwrap();
         let odd = plain.join("x$y/.claude/settings.local.json");
         assert_eq!(w.session(&plain).write(&odd, off), "deny", "{tier:?}");
-    }
+    });
 }
 
 #[test]
 fn shell_commands_that_reach_the_block_another_way() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("shell");
         let p = w.managed("proj", tier);
         let s = w.session(&p);
@@ -3215,12 +3215,12 @@ fn shell_commands_that_reach_the_block_another_way() {
             "deny",
             "{tier:?}"
         );
-    }
+    });
 }
 
 #[test]
 fn a_lost_record_does_not_open_the_block() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for lost in ["record", "generations.json", "key"] {
             let w = World::new("lost");
             let p = w.managed("proj", tier);
@@ -3257,12 +3257,12 @@ fn a_lost_record_does_not_open_the_block() {
             assert_eq!(w.enforced(&p), tier.label(), "{tier:?}/{lost}");
             assert_eq!(w.cli(&p, &["check"])["status"], "ok", "{tier:?}/{lost}");
         }
-    }
+    });
 }
 
 #[test]
 fn what_concerns_no_block_is_left_alone() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("leftalone");
         // Without the kit, whose tier file has a guard of its own.
         let p = w.dir("proj");
@@ -3299,7 +3299,7 @@ fn what_concerns_no_block_is_left_alone() {
         assert_eq!(s.write(&user, unfenced), "deny", "{tier:?}");
         // The exceptions themselves are not.
         assert!(has(&p, EXCLUDED, "git push *"));
-    }
+    });
 }
 
 /// The block takes the Solana switch of the session's project, which holds it, not of a nested
@@ -3360,7 +3360,7 @@ fn assert_switch_of(dir: &Path, tier: Tier, on: bool, case: &str) {
 /// folders on the `PATH` and Solana's RPC hosts closed.
 #[test]
 fn with_the_switch_off_the_hooks_and_the_cli_write_no_solana_exception() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let w = World::new("switch-off");
         let started = w.dir("started");
         policy(&started, tier, false);
@@ -3378,7 +3378,7 @@ fn with_the_switch_off_the_hooks_and_the_cli_write_no_solana_exception() {
         let s = w.session_by_files(&started);
         let gate = s.tool("gate-bash", "Bash", j!({ "command": MAINNET_TRANSFER }));
         assert_eq!(gate, "none", "{tier:?}");
-    }
+    });
 }
 
 /// `solana: on` written into or taken out of the project's policy during a session, at every tier:
@@ -3387,7 +3387,7 @@ fn with_the_switch_off_the_hooks_and_the_cli_write_no_solana_exception() {
 /// follow the same switch. Until the sync, `check` reports drift.
 #[test]
 fn the_block_and_the_gates_follow_the_switch_in_the_projects_policy() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for first in [false, true] {
             let w = World::new("switch-flip");
             let p = w.dir("proj");
@@ -3426,7 +3426,7 @@ fn the_block_and_the_gates_follow_the_switch_in_the_projects_policy() {
                 assert!(codes(message(&next)).is_empty(), "{case}: {next}");
             }
         }
-    }
+    });
 }
 
 /// A lowering parked with the switch on or off and confirmed after `solana: on` was added to the

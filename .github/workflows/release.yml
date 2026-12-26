@@ -23,7 +23,10 @@
 #   3. The vX.Y.Z push runs publish: it re-checks the tagged commit (versions,
 #      twin tag, checksums, stamped shim, every binary's version, attestations
 #      made by this workflow on release/vX.Y.Z), uploads exactly those binaries
-#      to the GitHub Release, then runs the npm install e2e against it.
+#      and the tagged install.sh with its pinned twin install-pinned.sh (both
+#      default to X.Y.Z, so every release stays installable from
+#      …/releases/download/vX.Y.Z/) to the GitHub Release, then runs the npm
+#      install e2e against it.
 #
 # Targets (artifact names unchanged since 1.0.0)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -442,12 +445,35 @@ jobs:
           done
           # The stamped shim, which install.sh puts in front of the binary (Codex hooks need it).
           cp plugins/safe-ai-skill/bin/safe-ai-skill dist/safe-ai-skill-shim
+          # This release's own installers: check-versions above holds their default at ${TAG#v}.
+          # install.sh installs this release's CLI and leaves the plugin following its catalog;
+          # install-pinned.sh (the same script stamped to pin) installs this release's CLI and
+          # plugin, the catalog added at $TAG. safeai.sh/install.sh and safeai.sh/$TAG/install.sh
+          # redirect to them (site/_redirects).
+          cp install.sh dist/install.sh
+          sh scripts/stamp-pinned-install.sh install.sh dist/install-pinned.sh
+          for f in dist/install.sh dist/install-pinned.sh; do
+            grep -qxF "VERSION=\"\${SAFE_AI_SKILL_VERSION:-${TAG#v}}\"" "$f" || {
+              echo "::error::$f does not default to ${TAG#v}"
+              exit 1
+            }
+          done
+          # GitHub's latest release is what safeai.sh/install.sh installs: a patch to an older
+          # line, released after a newer one, is not made the latest.
+          latest="$(gh release view --json tagName --jq .tagName 2>/dev/null || :)"
+          make_latest=true
+          if [ -n "$latest" ] \
+            && [ "$(printf '%s\n%s\n' "${latest#v}" "${TAG#v}" | sort -V | tail -n 1)" != "${TAG#v}" ]; then
+            make_latest=false
+          fi
+          echo "latest release: ${latest:-none}; $TAG made latest: $make_latest"
           # shellcheck disable=SC2086 # one word per file
-          ( cd dist && sha256sum $BINARIES safe-ai-skill-shim > SHA256SUMS && cat SHA256SUMS )
-          set -- dist/safe-ai-skill-shim
+          ( cd dist && sha256sum $BINARIES safe-ai-skill-shim install.sh install-pinned.sh > SHA256SUMS && cat SHA256SUMS )
+          set -- dist/safe-ai-skill-shim dist/install.sh dist/install-pinned.sh
           for f in $BINARIES; do set -- "$@" "dist/$f"; done
           gh release create "$TAG" \
             --verify-tag \
+            --latest="$make_latest" \
             --title "safe-ai-skill $TAG" \
             --generate-notes \
             "$@" \

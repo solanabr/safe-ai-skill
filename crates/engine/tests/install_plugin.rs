@@ -75,6 +75,19 @@ fn this_marketplaces_copy_for_the_user_is_left_as_it_is() {
     );
 }
 
+/// `setup` asks for version 9.9.9 (`SAFE_AI_SKILL_VERSION`), and the plugin is left at another or
+/// not installed: exit status 1, after what the installer says about it. Without a version it is 0
+/// (tests/install_versions.rs).
+fn asked_for_another(out: &Out) {
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("INSTALL FAILED — 9.9.9 was asked for: the CLI is 9.9.9, but"),
+        "{}",
+        out.stderr
+    );
+}
+
 #[test]
 fn another_marketplaces_copy_for_the_user_is_left_as_it_is() {
     let Some(s) = setup("install-plugin-kit-user") else {
@@ -82,7 +95,7 @@ fn another_marketplaces_copy_for_the_user_is_left_as_it_is() {
     };
     let list = r#"[{"id":"safe-ai-skill@stbr","version":"1.3.10","scope":"user","enabled":true}]"#;
     let out = s.install(list, KIT_MARKET);
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    asked_for_another(&out);
     assert!(out.calls.is_empty(), "{:?}", out.calls);
     assert!(!out.stderr.contains("disabled"), "{}", out.stderr);
     for said in [
@@ -104,7 +117,7 @@ fn a_kit_copy_in_projects_only_is_not_doubled() {
     };
     let list = r#"[{"id":"safe-ai-skill@stbr","version":"1.3.10","scope":"project","enabled":false,"projectPath":"/work/kit app","projectEnabled":false,"userConfig":{"sandbox":"on","nested":["}",{"x":1}]}}]"#;
     let out = s.install(list, KIT_MARKET);
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    asked_for_another(&out);
     assert!(out.calls.is_empty(), "{:?}", out.calls);
     for said in [
         "NOT installed for your user",
@@ -127,7 +140,7 @@ fn this_marketplaces_copy_in_a_project_only_is_not_doubled() {
     };
     let list = r#"[{"id":"safe-ai-skill@safe-ai-skill","version":"1.3.12","scope":"local","projectPath":"/work/app"}]"#;
     let out = s.install(list, "[]");
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    asked_for_another(&out);
     assert!(out.calls.is_empty(), "{:?}", out.calls);
     for said in [
         "NOT installed for your user: it is installed in these projects only",
@@ -227,7 +240,7 @@ fn disabled_user_copy(id: &str, guidance: &str) {
             {{"id":"other@m","scope":"user","enabled":true}}]"#
     );
     let out = s.install(&list, KIT_MARKET);
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    asked_for_another(&out);
     assert!(out.calls.is_empty(), "{:?}", out.calls);
     assert!(
         out.stderr.contains("disabled, so its hooks don't run"),

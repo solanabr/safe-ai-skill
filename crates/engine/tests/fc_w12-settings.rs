@@ -735,7 +735,7 @@ fn apply_as_asked(dry_run: bool) -> Command {
 
 #[test]
 fn the_solana_exceptions_wait_for_the_code_when_only_the_environment_turns_the_switch_on() {
-    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+    common::at_once(&[Tier::Relaxed, Tier::Medium, Tier::High], |tier| {
         let e = Env::without_switch_file(&format!("switch-env-{}", tier.label()));
         let has = |path: &str, entry: &str| strings(&e.doc(), path).iter().any(|s| s == entry);
         let off = Ctx {
@@ -773,7 +773,7 @@ fn the_solana_exceptions_wait_for_the_code_when_only_the_environment_turns_the_s
         // What the block has already takes no code.
         let again = ok(firewall::run(&apply_as_asked(false), &on));
         assert_eq!(again["status"], "unchanged", "{tier:?}");
-    }
+    });
 }
 
 #[test]

@@ -1,0 +1,15 @@
+# safeai.sh install URLs. Every answer is a release asset that
+# .github/workflows/release.yml attaches to each release, so nothing here changes per release.
+#
+#   /install.sh          the latest release's install.sh: that release's CLI, and the Claude Code
+#                        plugin following its catalog's updates (GitHub's latest: no pre-release
+#                        or draft)
+#   /vX.Y.Z/install.sh   release X.Y.Z's install-pinned.sh: that release's CLI and plugin, the
+#                        catalog pinned at vX.Y.Z; from v1.3.13 on (an unknown tag is GitHub's
+#                        404, which `curl -f` turns into a failed install)
+#
+# Netlify and Cloudflare Pages read this file as it is: the first matching line wins, and a
+# placeholder (`:tag`) matches one whole path segment. 302, never 301, so no client keeps
+# /install.sh pointed at an old release.
+/install.sh        https://github.com/solanabr/safe-ai-skill/releases/latest/download/install.sh        302
+/:tag/install.sh   https://github.com/solanabr/safe-ai-skill/releases/download/:tag/install-pinned.sh   302

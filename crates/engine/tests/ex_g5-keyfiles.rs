@@ -87,7 +87,8 @@ fn write(dir: &Path, rel: &str, body: &str) {
 /// rewritten afterwards.
 fn setup(case: &Value, tag: &str) -> PathBuf {
     let dir = temp(tag);
-    git(&dir, &["init", "-q"]);
+    // Without git's sample hooks, a dozen files for each repository.
+    git(&dir, &["init", "-q", "--template="]);
     if let Some(files) = case["cwd_files"].as_object() {
         for (rel, body) in files {
             write(&dir, rel, body.as_str().unwrap_or(""));
@@ -112,6 +113,30 @@ fn run(command: &str, cwd: &Path, tier: Tier, headless_session: bool) -> Decisio
     headless::apply(decision, headless_session)
 }
 
+/// `check` on every case, some at a time, with its number; what each says, in the order of the cases.
+/// A case starts git a few times, which is most of what it takes.
+fn each<T: Send>(cases: &[Value], check: impl Fn(usize, &Value) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || {
+        let mut said = Vec::new();
+        loop {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(case) = cases.get(n) else {
+                return said;
+            };
+            said.push((n, check(n, case)));
+        }
+    };
+    let mut said: Vec<(usize, T)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..6).map(|_| s.spawn(worker)).collect();
+        let said = workers.into_iter().map(|worker| worker.join().unwrap());
+        said.flatten().collect()
+    });
+    said.sort_by_key(|(n, _)| *n);
+    assert_eq!(said.len(), cases.len());
+    said.into_iter().map(|(_, said)| said).collect()
+}
+
 fn bash_cases(text: &str) -> Vec<Value> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
@@ -122,8 +147,8 @@ fn bash_cases(text: &str) -> Vec<Value> {
 
 #[test]
 fn fixture_cases() {
-    let mut failures = Vec::new();
-    for (n, case) in bash_cases(FIXTURE).iter().enumerate() {
+    let failures = each(&bash_cases(FIXTURE), |n, case| {
+        let mut failures = Vec::new();
         let id = case["id"].as_str().unwrap();
         let command = case["tool_input"]["command"].as_str().unwrap();
         let tier = Tier::parse(case["tier"].as_str().unwrap()).unwrap();
@@ -145,15 +170,20 @@ fn fixture_cases() {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+        failures
+    });
+    assert!(
+        failures.concat().is_empty(),
+        "{}",
+        failures.concat().join("\n")
+    );
 }
 
 #[test]
 fn reasons_are_one_sentence_ending_in_a_remedy() {
-    for (n, case) in bash_cases(FIXTURE).iter().enumerate() {
+    each(&bash_cases(FIXTURE), |n, case| {
         if case["want"] == "-" || case["headless"] == true {
-            continue;
+            return;
         }
         let command = case["tool_input"]["command"].as_str().unwrap();
         let tier = Tier::parse(case["tier"].as_str().unwrap()).unwrap();
@@ -166,35 +196,39 @@ fn reasons_are_one_sentence_ending_in_a_remedy() {
             assert!(reason.contains(".gitignore"), "{reason}");
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
+    });
 }
 
 #[test]
 fn other_fixtures_wanting_none_stay_silent() {
-    let mut fired = Vec::new();
-    for (t, text) in OTHERS.iter().enumerate() {
-        for (n, case) in bash_cases(text).iter().enumerate() {
-            if case["want"] != "-" {
-                continue;
-            }
-            let command = case["tool_input"]["command"].as_str().unwrap();
-            if !keyfiles::may_concern(command) {
-                continue;
-            }
-            let tier = Tier::parse(case["tier"].as_str().unwrap_or("relaxed")).unwrap();
-            let dir = setup(case, &format!("o{t}-{n}"));
-            let got = run(
-                command,
-                &dir,
-                tier,
-                case["headless"].as_bool().unwrap_or(false),
-            );
-            if label(&got) != "-" {
-                fired.push(format!("{}: {got:?}", case["id"]));
-            }
+    // The cases that this gate looks at; those with no files of their own share one repository.
+    let concerned = |case: &Value| {
+        case["want"] == "-"
+            && keyfiles::may_concern(case["tool_input"]["command"].as_str().unwrap())
+    };
+    let cases: Vec<Value> = OTHERS.iter().flat_map(|text| bash_cases(text)).collect();
+    let cases: Vec<Value> = cases.into_iter().filter(concerned).collect();
+    println!("{} cases that want none", cases.len());
+    let empty = setup(&Value::Null, "o-empty");
+    let fired = each(&cases, |n, case| {
+        let command = case["tool_input"]["command"].as_str().unwrap();
+        let tier = Tier::parse(case["tier"].as_str().unwrap_or("relaxed")).unwrap();
+        let own = ["cwd_files", "tracked", "modify"]
+            .iter()
+            .any(|key| !case[key].is_null());
+        let dir = match own {
+            true => setup(case, &format!("o{n}")),
+            false => empty.clone(),
+        };
+        let headless = case["headless"].as_bool().unwrap_or(false);
+        let got = run(command, &dir, tier, headless);
+        if own {
             let _ = std::fs::remove_dir_all(&dir);
         }
-    }
+        (label(&got) != "-").then(|| format!("{}: {got:?}", case["id"]))
+    });
+    let _ = std::fs::remove_dir_all(&empty);
+    let fired: Vec<String> = fired.into_iter().flatten().collect();
     assert!(fired.is_empty(), "{}", fired.join("\n"));
 }
 

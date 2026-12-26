@@ -987,7 +987,7 @@ fn the_adapters_own_files_stay_guarded_at_off() {
 
 #[test]
 fn mcp_calls_cannot_reach_its_own_files_at_any_tier() {
-    for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+    common::at_once(&[Tier::Relaxed, Tier::Medium, Tier::High], |tier| {
         let w = World::new(&format!("own-mcp-{}", tier.label()));
         w.set_tier(tier, false);
         let cases = [
@@ -1021,5 +1021,5 @@ fn mcp_calls_cannot_reach_its_own_files_at_any_tier() {
         );
         let run = w.hook(&["gate-mcp"], write);
         assert_eq!(run.stdout.trim(), "", "{tier:?}: {}", run.stdout);
-    }
+    });
 }

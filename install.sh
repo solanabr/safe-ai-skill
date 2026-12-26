@@ -2,7 +2,7 @@
 # install.sh — installer for safe-ai-skill: the Claude Code plugin and the CLI
 #
 # Downloads the prebuilt safe-ai-skill binary for the current platform from the
-# GitHub Release matching $SAFE_AI_SKILL_VERSION (default: latest pinned below),
+# GitHub Release given by --version or $SAFE_AI_SKILL_VERSION (default: the release below),
 # verifies its SHA-256 against the release's published SHA256SUMS, and installs
 # it to $SAFE_AI_SKILL_BIN_DIR (default: ~/.local/bin).
 #
@@ -36,8 +36,18 @@
 #   curl -fsSL https://raw.githubusercontent.com/solanabr/safe-ai-skill/main/install.sh | sh
 #   SAFE_AI_SKILL_BIN_DIR=/usr/local/bin sh install.sh
 #   SAFE_AI_SKILL_VERSION=1.3.13 sh install.sh
+#   curl -fsSL …/install.sh | sh -s -- --version 1.3.13     # a given release
+#   curl -fsSL https://github.com/solanabr/safe-ai-skill/releases/download/v1.3.13/install.sh | sh
 #   curl -fsSL …/install.sh | SAFE_AI_SKILL_PLUGIN=0 sh     # CLI only, no hooks
 #   curl -fsSL …/install.sh | sh -s -- --solana             # with the Solana rules on
+#
+# --version X.Y.Z (or --version=X.Y.Z) wins over SAFE_AI_SKILL_VERSION; without either, this
+# script's own release is installed. A version that is not three numbers is refused before
+# anything is downloaded, and one with no release fails at the download. A given version also
+# installs the plugin at that version: its catalog is added at the tag vX.Y.Z, and the install
+# fails loudly if Claude Code installs another one. A catalog added already from elsewhere or at
+# another ref, and a copy installed at another version, are left as they are, with the commands
+# that change them: this installer never removes a catalog or uninstalls a copy.
 
 set -eu
 
@@ -47,9 +57,14 @@ MARKETPLACE_URL="https://github.com/${REPO}.git"
 PLUGIN_ID="safe-ai-skill@safe-ai-skill"
 # Default version — scripts/check-versions.sh keeps it equal to every manifest.
 VERSION="${SAFE_AI_SKILL_VERSION:-1.3.13}"
-TAG="v${VERSION}"
-RELEASE_BASE="https://github.com/${REPO}/releases/download/${TAG}"
 BIN_DIR="${SAFE_AI_SKILL_BIN_DIR:-${HOME}/.local/bin}"
+# Whether the plugin's catalog is added at this release's tag, so that the plugin installed is
+# the CLI's version: always when a version is given (--version or SAFE_AI_SKILL_VERSION), and
+# without one as PIN_BY_DEFAULT says. A catalog added at a tag stays there: Claude
+# Code's updates follow the tag, not the default branch.
+PIN_BY_DEFAULT=0
+pin="${PIN_BY_DEFAULT}"
+if [ -n "${SAFE_AI_SKILL_VERSION:-}" ]; then pin=1; fi
 
 err() {
   printf 'safe-ai-skill: %s\n' "$1" >&2
@@ -61,12 +76,35 @@ fatal() {
 }
 
 solana=0
-for arg in "$@"; do
-  case "${arg}" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --solana) solana=1 ;;
-    *) fatal "unknown option ${arg} (the only option is --solana)." ;;
+    --version)
+      [ "$#" -ge 2 ] || fatal "--version needs a release, such as --version 1.3.13."
+      VERSION="$2" pin=1
+      shift
+      ;;
+    --version=*) VERSION="${1#--version=}" pin=1 ;;
+    *) fatal "unknown option $1 (the options are --solana and --version X.Y.Z)." ;;
   esac
+  shift
 done
+
+# A release is three numbers (1.3.13): the tag is v<version>, and the version goes into URLs.
+case "${VERSION}" in
+  *[!0-9.]* | "") bad_version=1 ;;
+  *) bad_version=0 ;;
+esac
+if [ "${bad_version}" = 1 ] || ! printf '%s\n' "${VERSION}" | grep -Eq '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$'; then
+  fatal "\"${VERSION}\" is not a release version: give three numbers, such as 1.3.13."
+fi
+TAG="v${VERSION}"
+RELEASE_BASE="https://github.com/${REPO}/releases/download/${TAG}"
+# Where the plugin is installed from, and the catalog ref that goes with it (empty: its default
+# branch).
+want_ref=""
+if [ "${pin}" = 1 ]; then want_ref="${TAG}"; fi
+MARKETPLACE_SOURCE="${MARKETPLACE_URL}${want_ref:+#${want_ref}}"
 
 # Accept only a plain top-level mapping. In particular, appending a key to a
 # flow mapping, a quoted key or a whole YAML document can invalidate the file.
@@ -395,7 +433,7 @@ fi
 # ── Claude Code plugin (the hooks) ──────────────────────────────────────────
 
 plugin_commands() {
-  err "  claude plugin marketplace add ${MARKETPLACE_URL}"
+  err "  claude plugin marketplace add ${MARKETPLACE_SOURCE}"
   err "  claude plugin install ${PLUGIN_ID}"
 }
 
@@ -516,7 +554,7 @@ fi
 nl='
 '
 tab="$(printf '\t')"
-own_user="" own_version="" other_user="" projects="" other_project=""
+own_user="" own_version="" other_user="" other_version="" projects="" other_project=""
 while [ -n "${records}" ]; do
   rec="${records%%"${nl}"*}"
   case "${records}" in
@@ -535,12 +573,23 @@ while [ -n "${records}" ]; do
     if [ "${enabled}" = false ]; then
       err "${id} is disabled, so its hooks don't run. To turn it on, run claude plugin enable ${id} --scope user"
     fi
-    if [ "${id}" = "${PLUGIN_ID}" ]; then own_user=1 own_version="${ver}"; else other_user="${id}"; fi
+    if [ "${id}" = "${PLUGIN_ID}" ]; then own_user=1 own_version="${ver}"; else other_user="${id}" other_version="${ver}"; fi
   else
     projects="${projects}${nl}  ${id} (${scope} scope) in ${project:-a project}"
     if [ "${id}" != "${PLUGIN_ID}" ]; then other_project=1; fi
   fi
 done
+
+# left_as_it_is [version]: exits where the plugin is left at that version, or not installed. With a
+# version asked for (--version, install-pinned.sh) that it is not at, the exit status is 1, so that a
+# script does not take it for that release.
+left_as_it_is() {
+  if [ -n "${want_ref}" ] && [ "${1:-}" != "${VERSION}" ]; then
+    err "INSTALL FAILED — ${VERSION} was asked for: the CLI is ${VERSION}, but the Claude Code plugin is ${1:-not installed for your user}."
+    exit 1
+  fi
+  exit "${install_status}"
+}
 
 # marketplace_source <name>: where `claude plugin marketplace list` says <name> comes from.
 marketplace_source() {
@@ -561,20 +610,82 @@ marketplace_source() {
   done
 }
 
+# own_catalog: what `claude plugin marketplace list` says of the safe-ai-skill catalog: whether it
+# is added (catalog=1), where from (catalog_from), at which ref (catalog_ref, empty for its
+# default branch), and whether it is this repository (catalog_ours=1).
+own_catalog() {
+  catalog="" catalog_from="" catalog_ref="" catalog_ours=""
+  markets="$(claude plugin marketplace list --json 2>/dev/null | json_records 'name source repo url path ref')" || markets=""
+  while [ -n "${markets}" ]; do
+    rec="${markets%%"${nl}"*}"
+    case "${markets}" in
+      *"${nl}"*) markets="${markets#*"${nl}"}" ;;
+      *) markets="" ;;
+    esac
+    [ "${rec%%"${tab}"*}" = "safe-ai-skill" ] || continue
+    rest="${rec#*"${tab}"}"
+    kind="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
+    repo="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
+    url="${rest%%"${tab}"*}" rest="${rest#*"${tab}"}"
+    path="${rest%%"${tab}"*}" catalog_ref="${rest#*"${tab}"}"
+    catalog=1
+    catalog_from="${repo:-${url:-${path:-${kind}}}}"
+    case "${url}" in
+      "${MARKETPLACE_URL}" | "https://github.com/${REPO}" | "git@github.com:${REPO}.git" \
+        | "git@github.com:${REPO}" | "ssh://git@github.com/${REPO}.git") catalog_ours=1 ;;
+    esac
+    if [ "${repo}" = "${REPO}" ]; then catalog_ours=1; fi
+    return 0
+  done
+}
+
+# The ref a catalog is at, as said to the user.
+shown_ref() {
+  if [ -n "$1" ]; then printf 'at %s' "$1"; else printf 'at its default branch'; fi
+}
+
+# repoint_steps <install|update>: the commands that move the safe-ai-skill catalog to the ref this
+# installer wants, then install or update the plugin from it. Claude Code adds a catalog only from
+# the source its user settings entry lists, and a catalog added at a tag stays there, so the
+# entry's ref changes first; an update then keeps the installed copy and its data (Claude Code
+# 2.1.330). This installer leaves the user's settings to the user.
+repoint_steps() {
+  settings="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/settings.json"
+  if [ -n "${want_ref}" ]; then
+    err "  first, in ${settings}, set \"ref\": \"${want_ref}\" in extraKnownMarketplaces.safe-ai-skill.source; then"
+  else
+    err "  first, in ${settings}, delete \"ref\" from extraKnownMarketplaces.safe-ai-skill.source; then"
+  fi
+  err "  claude plugin marketplace add ${MARKETPLACE_SOURCE}"
+  err "  claude plugin $1 ${PLUGIN_ID}"
+}
+
 if [ -n "${own_user}" ]; then
   err "the Claude Code plugin is already installed for your user as ${PLUGIN_ID}${own_version:+ ${own_version}}; left as it is."
-  if [ -n "${own_version}" ] && [ "${own_version}" != "${VERSION}" ]; then
-    err "To update it to ${VERSION}, run:"
+  own_catalog
+  if [ -n "${catalog_ours}" ] && [ "${catalog_ref}" != "${want_ref}" ]; then
+    if [ -n "${want_ref}" ]; then
+      err "Its catalog is $(shown_ref "${catalog_ref}"). To move it to ${VERSION}, run:"
+    else
+      err "Its catalog is pinned at ${catalog_ref}, so it does not follow updates. To have it follow them, run:"
+    fi
+    repoint_steps update
+  elif [ -n "${own_version}" ] && [ "${own_version}" != "${VERSION}" ]; then
+    if [ -n "${want_ref}" ]; then
+      err "To update it to ${VERSION}, run:"
+    else
+      err "It follows its catalog, not this installer's ${VERSION}. To bring it to the catalog's latest release, run:"
+    fi
     err "  claude plugin marketplace update safe-ai-skill"
     err "  claude plugin update ${PLUGIN_ID}"
   fi
-  exit "${install_status}"
+  left_as_it_is "${own_version}"
 fi
 if [ -n "${other_user}" ]; then
   from="$(marketplace_source "${other_user#safe-ai-skill@}")"
   err "the Claude Code plugin is already installed for your user as ${other_user}${from:+, from ${from}}; left as it is, since with two copies installed only one copy's hooks register."
   err "To move to ${PLUGIN_ID}, read https://github.com/${REPO}/blob/main/docs/upgrading.md#moving-from-safe-ai-skillstbr first."
-  exit "${install_status}"
+  left_as_it_is "${other_version}"
 fi
 if [ -n "${projects}" ]; then
   if [ -n "${other_project}" ]; then
@@ -585,17 +696,69 @@ if [ -n "${projects}" ]; then
     err "Outside them no hooks run. Installed for your user too, Claude Code lists it twice in those projects, once per scope. To install it for your user anyway, run:"
   fi
   plugin_commands
-  exit "${install_status}"
+  left_as_it_is
 fi
 
+# A catalog added already is used as it is: Claude Code refuses to add it again from another
+# source. One from another repository fails here (nothing is installed from it, so removing it
+# takes nothing of ours away; this installer never removes it itself). This repository at another
+# ref: a given version is not installed from it, with the steps to move it; without one, the
+# plugin is installed from it, so the hooks run, with the steps that make it follow updates.
+own_catalog
+if [ -n "${catalog}" ] && [ -z "${catalog_ours}" ]; then
+  err "INSTALL FAILED — the CLI is installed, but the Claude Code plugin is not, so no hooks run: the safe-ai-skill catalog is added from ${catalog_from}, not ${REPO}. Nothing is installed from it. To install ${PLUGIN_ID} from ${REPO}, run:"
+  err "  claude plugin marketplace remove safe-ai-skill"
+  err "then run this installer again."
+  exit 1
+fi
+if [ -n "${catalog}" ] && [ -n "${want_ref}" ] && [ "${catalog_ref}" != "${want_ref}" ]; then
+  err "the Claude Code plugin was NOT installed, so no hooks run: its catalog is $(shown_ref "${catalog_ref}"), not ${want_ref}. To install ${VERSION}, run:"
+  repoint_steps install
+  left_as_it_is
+fi
+
+# A catalog added already is brought up to date first (at a tag it stays there), so that a stale
+# local copy of it cannot install an older plugin.
 log="${tmp_dir}/plugin.log"
-if claude plugin marketplace add "${MARKETPLACE_URL}" >"${log}" 2>&1 \
-  && claude plugin install "${PLUGIN_ID}" >>"${log}" 2>&1; then
-  err "installed the Claude Code plugin ${PLUGIN_ID}: the hooks run from your next Claude Code session."
+: >"${log}"
+if { if [ -n "${catalog}" ]; then
+  claude plugin marketplace update safe-ai-skill >"${log}" 2>&1
+else
+  claude plugin marketplace add "${MARKETPLACE_SOURCE}" >"${log}" 2>&1
+fi; } && claude plugin install "${PLUGIN_ID}" >>"${log}" 2>&1; then
+  :
 else
   cat "${log}" >&2
   err "INSTALL FAILED — the CLI is installed, but the Claude Code plugin is not, so no hooks run. Run:"
   plugin_commands
   exit 1
+fi
+
+# Which version Claude Code installed.
+installed=""
+if claude plugin list --json >"${tmp_dir}/after.json" 2>/dev/null; then
+  after="$(json_records 'id scope version' <"${tmp_dir}/after.json")" || after=""
+  while [ -n "${after}" ]; do
+    rec="${after%%"${nl}"*}"
+    case "${after}" in
+      *"${nl}"*) after="${after#*"${nl}"}" ;;
+      *) after="" ;;
+    esac
+    [ "${rec%%"${tab}"*}" = "${PLUGIN_ID}" ] || continue
+    rest="${rec#*"${tab}"}"
+    [ "${rest%%"${tab}"*}" = user ] || continue
+    installed="${rest#*"${tab}"}"
+  done
+fi
+if [ -n "${want_ref}" ] && [ "${installed}" != "${VERSION}" ]; then
+  err "INSTALL FAILED — the CLI is ${VERSION}, but the Claude Code plugin installed from ${MARKETPLACE_SOURCE} is ${installed:-of a version claude plugin list --json does not show}. It is left as it is; check claude plugin list."
+  exit 1
+fi
+err "installed the Claude Code plugin ${PLUGIN_ID}${installed:+ ${installed}}: the hooks run from your next Claude Code session."
+if [ -z "${want_ref}" ] && [ -n "${catalog_ref}" ]; then
+  err "Its catalog is pinned at ${catalog_ref}, so it does not follow updates. To have it follow them, run:"
+  repoint_steps update
+elif [ -z "${want_ref}" ] && [ -n "${installed}" ] && [ "${installed}" != "${VERSION}" ]; then
+  err "note: the CLI is ${VERSION}; the plugin follows its catalog's releases. To have both at one release, run this installer with --version."
 fi
 exit "${install_status}"

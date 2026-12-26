@@ -1,4 +1,8 @@
 //! Local release and fake Claude Code for the installer tests.
+//!
+//! install_plugin, install_solana and install_versions each include this module and use a
+//! different subset of it, so unused-helper warnings are suppressed here, as in `common`.
+#![allow(dead_code)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -7,7 +11,7 @@ use std::process::Command;
 use crate::common::TempDir;
 use sha2::{Digest, Sha256};
 
-const INSTALL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh");
+pub(super) const INSTALL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh");
 
 /// The version the cases install, so they don't follow the release's own.
 pub(super) const VERSION: &str = "9.9.9";
@@ -29,6 +33,16 @@ pub(super) struct Setup {
     fakebin: PathBuf,
     pub(super) solana: bool,
     pub(super) plugin: bool,
+    /// install.sh's arguments besides `--solana`.
+    pub(super) args: Vec<String>,
+    /// `SAFE_AI_SKILL_VERSION`, unset when `None`.
+    pub(super) version: Option<String>,
+    /// The version `claude plugin list --json` shows for a copy `claude plugin install` installed.
+    pub(super) plugin_version: String,
+    /// The script run: install.sh, or another one such as its pinned twin.
+    pub(super) script: PathBuf,
+    /// The tag whose assets the fake release serves.
+    pub(super) release_tag: String,
 }
 
 pub(super) fn setup(tag: &str) -> Option<Setup> {
@@ -48,10 +62,27 @@ pub(super) fn setup(tag: &str) -> Option<Setup> {
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(body.as_bytes())));
     }
     std::fs::write(release.join("SHA256SUMS"), sums).unwrap();
+    // The release is `v{VERSION}`'s: an asset of any other tag is a 404, as curl -f reports it.
     let scripts = [
         (
             "curl",
-            "#!/bin/sh\nout=; url=\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    -o) out=$2; shift 2 ;;\n    -*) shift ;;\n    *) url=$1; shift ;;\n  esac\ndone\nexec cp \"$FAKE_RELEASE/${url##*/}\" \"$out\"\n",
+            r#"#!/bin/sh
+out=; url=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o) out=$2; shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+tag=${url%/*}
+tag=${tag##*/}
+if [ "$tag" != "$FAKE_TAG" ]; then
+  echo "curl: (22) The requested URL returned error: 404" >&2
+  exit 22
+fi
+exec cp "$FAKE_RELEASE/${url##*/}" "$out"
+"#,
         ),
         (
             "claude",
@@ -63,6 +94,8 @@ case "$*" in
     printf '%s' "$FAKE_CLAUDE_LIST_ERROR" >&2
     exit "$FAKE_CLAUDE_LIST_STATUS" ;;
   'plugin marketplace list --json') cat "$FAKE_CLAUDE_MARKETPLACES" ;;
+  'plugin install '*)
+    printf '[{"id":"%s","scope":"user","version":"%s","enabled":true}]\n' "$3" "$FAKE_PLUGIN_VERSION" >"$FAKE_CLAUDE_PLUGINS" ;;
 esac
 exit 0
 "#,
@@ -79,6 +112,11 @@ exit 0
         fakebin,
         solana: false,
         plugin: true,
+        args: Vec::new(),
+        version: Some(VERSION.to_string()),
+        plugin_version: VERSION.to_string(),
+        script: PathBuf::from(INSTALL),
+        release_tag: format!("v{VERSION}"),
     })
 }
 
@@ -117,8 +155,9 @@ impl Setup {
             std::fs::create_dir(env.join(folder)).unwrap();
         }
         let mut cmd = Command::new("/bin/sh");
-        cmd.arg(INSTALL)
+        cmd.arg(&self.script)
             .args(self.solana.then_some("--solana"))
+            .args(&self.args)
             .env_clear()
             .env("CLAUDE_CONFIG_DIR", env.join("claude"))
             .env("CLAUDE_PLUGIN_DATA", env.join("data"))
@@ -127,13 +166,17 @@ impl Setup {
             .env("PATH", format!("{}:/usr/bin:/bin", self.fakebin.display()))
             .env("TMPDIR", std::env::temp_dir())
             .env("FAKE_RELEASE", &self.release)
+            .env("FAKE_TAG", &self.release_tag)
             .env("FAKE_CLAUDE_PLUGINS", &list)
             .env("FAKE_CLAUDE_LIST_STATUS", status.to_string())
             .env("FAKE_CLAUDE_LIST_ERROR", diagnostic)
             .env("FAKE_CLAUDE_MARKETPLACES", &markets)
             .env("FAKE_CLAUDE_LOG", &log)
-            .env("SAFE_AI_SKILL_BIN_DIR", home.join(".local/bin"))
-            .env("SAFE_AI_SKILL_VERSION", VERSION);
+            .env("FAKE_PLUGIN_VERSION", &self.plugin_version)
+            .env("SAFE_AI_SKILL_BIN_DIR", home.join(".local/bin"));
+        if let Some(version) = &self.version {
+            cmd.env("SAFE_AI_SKILL_VERSION", version);
+        }
         if !self.plugin {
             cmd.env("SAFE_AI_SKILL_PLUGIN", "0");
         }
@@ -152,7 +195,9 @@ impl Setup {
     }
 }
 
+/// The `claude` calls that install the plugin for a given version ([`VERSION`] by
+/// `SAFE_AI_SKILL_VERSION`): the catalog added at its tag.
 pub(super) const INSTALLS: [&str; 2] = [
-    "plugin marketplace add https://github.com/solanabr/safe-ai-skill.git",
+    "plugin marketplace add https://github.com/solanabr/safe-ai-skill.git#v9.9.9",
     "plugin install safe-ai-skill@safe-ai-skill",
 ];

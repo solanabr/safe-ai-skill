@@ -387,7 +387,7 @@ fn the_tier_a_projects_policy_names_is_read() {
 
 #[test]
 fn hooks_write_nothing_where_they_must_not() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let mut e = Env::new("untrusted");
         e.policy_tier(tier);
         e.data.trusted = false;
@@ -418,7 +418,7 @@ fn hooks_write_nothing_where_they_must_not() {
         });
         assert_eq!(out, sync::Outcome::default(), "the home directory");
         assert!(!e.home.join(".claude/settings.local.json").exists());
-    }
+    });
 }
 
 #[cfg(unix)]
@@ -637,7 +637,7 @@ fn sync_in(e: &Env, dir: &Path) -> sync::Outcome {
 #[cfg(not(windows))]
 #[test]
 fn a_worktree_starts_a_block_in_the_main_checkout_only_where_that_one_has_it() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::new("foreign");
         e.policy_tier(Tier::Off);
         let wt = worktree(&e);
@@ -657,14 +657,14 @@ fn a_worktree_starts_a_block_in_the_main_checkout_only_where_that_one_has_it() {
         assert_eq!(sync_in(&e, &here).applied, Some(tier));
         assert!(!e.project.join(".claude").exists(), "{tier:?}");
         assert!(here.join(".claude/settings.local.json").exists());
-    }
+    });
 }
 
 // A tier file in a home directory that is a repository is nobody's but the home's.
 #[cfg(not(windows))]
 #[test]
 fn a_project_below_a_home_that_is_a_repository_has_its_own_policy_or_none() {
-    for tier in [Tier::Medium, Tier::High] {
+    common::at_once(&[Tier::Medium, Tier::High], |tier| {
         let e = Env::new("homerepo");
         write(&e.home.join(".git/HEAD"), "ref: refs/heads/main\n");
         write(&e.home.join(".claude/security.json"), r#"{"tier":"high"}"#);
@@ -681,7 +681,7 @@ fn a_project_below_a_home_that_is_a_repository_has_its_own_policy_or_none() {
         write(&kit.join(POLICY), &named(tier));
         assert_eq!(sync_in(&e, &kit).applied, Some(tier));
         assert!(!e.home.join(".claude/settings.local.json").exists());
-    }
+    });
 }
 
 #[test]
@@ -699,7 +699,7 @@ fn missing_linux_packages_are_named_with_the_install_command() {
         });
         out.notes.join("\n")
     };
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         // When the block is written, once in a project: it would come back at every start until they are there.
         let e = Env::new("packages");
         e.policy_tier(tier);
@@ -725,7 +725,7 @@ fn missing_linux_packages_are_named_with_the_install_command() {
             "{tier:?}: {note}"
         );
         assert_eq!(start(&e, Event::Startup), "", "{tier:?}");
-    }
+    });
     // Nobody read it in a run without a user: the next session says it.
     let e = Env::new("packages-unread");
     e.policy_tier(Tier::Medium);
@@ -848,7 +848,7 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
         r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"#,
         r#""filesystem":{"denyRead":["~/.ssh"]}}}"#
     );
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let set_up = || {
             let e = Env::new("theirs");
             e.set_text(own);
@@ -883,7 +883,7 @@ fn settings_the_user_already_had_are_guarded_and_restored_and_stay_theirs() {
         e.user_applies(Tier::Off);
         let left: Value = serde_json::from_str(&e.text()).unwrap();
         assert_eq!(left, serde_json::from_str::<Value>(own).unwrap());
-    }
+    });
 }
 
 /// A kit project at Relaxed whose own settings turn the sandbox on gets the block, switch and all: when the kit's
@@ -1007,7 +1007,7 @@ fn a_null_where_the_block_goes_is_no_setting() {
 /// No Sandbox in `/sandbox` is the way down: the plugin leaves it alone and says nothing more of it.
 #[test]
 fn the_users_own_switch_is_kept_and_not_talked_about() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("held", tier);
         let off = e.text().replace("\"enabled\": true", "\"enabled\": false");
         e.set_text(&off);
@@ -1017,12 +1017,12 @@ fn the_users_own_switch_is_kept_and_not_talked_about() {
             assert_eq!(e.text(), off, "{tier:?}: the user's value is theirs");
             assert!(out.notes.is_empty(), "{tier:?}: {:?}", out.notes);
         }
-    }
+    });
 }
 
 #[test]
 fn an_older_rule_set_is_brought_up_to_date() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("ruleset", tier);
         let mut file: firewall::RecordFile = match statefile::load(&e.data, &e.record_file()) {
             statefile::Loaded::Valid(f) => f,
@@ -1041,7 +1041,7 @@ fn an_older_rule_set_is_brought_up_to_date() {
             e.record().map(|r| r.rule_set_version),
             Some(rules::RULE_SET_VERSION)
         );
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1061,7 +1061,7 @@ fn a_file_safe_ai_skill_creates_is_kept_out_of_git() {
             .filter(|l| *l == LINE)
             .count()
     };
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::new("exclude");
         let exclude = e.project.join(".git/info/exclude");
         write(&exclude, "# a comment\n*.log");
@@ -1090,7 +1090,7 @@ fn a_file_safe_ai_skill_creates_is_kept_out_of_git() {
         e.first();
         assert_block_of(&e, tier);
         assert_eq!(lines(&e.project.join(".git/info/exclude")), 1, "{tier:?}");
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1202,7 +1202,7 @@ fn the_option_at_on_covers_a_project_whatever_its_policy_says() {
 
 #[test]
 fn an_applied_block_is_kept_up_with_or_without_the_option_until_it_is_taken_back() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for option in [SandboxOption::Ask, SandboxOption::On, SandboxOption::Off] {
             let e = Env::new("kept-up");
             e.user_applies(tier);
@@ -1216,7 +1216,7 @@ fn an_applied_block_is_kept_up_with_or_without_the_option_until_it_is_taken_back
                 "{tier:?}/{option:?}: an applied block is kept up"
             );
         }
-    }
+    });
     let e = Env::new("taken-back");
     e.user_applies(Tier::Medium);
     e.user_applies(Tier::Off);
@@ -1291,7 +1291,7 @@ fn a_new_project_in_an_old_ones_place_is_told_anew() {
 #[test]
 fn a_sandbox_turned_off_by_hand_stays_off_where_the_project_names_a_tier() {
     let off = r#"{"sandbox":{"enabled":false}}"#;
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for file in [
             "proj/.claude/settings.local.json",
             "proj/.claude/settings.json",
@@ -1331,7 +1331,7 @@ fn a_sandbox_turned_off_by_hand_stays_off_where_the_project_names_a_tier() {
         e.user_applies(tier);
         assert_eq!(e.sync(Event::Startup).applied, None);
         assert_block_of(&e, tier);
-    }
+    });
 }
 
 #[test]
@@ -1444,13 +1444,13 @@ fn the_option_words() {
     }
     assert_eq!(sync::OPTION_ENV, "CLAUDE_PLUGIN_OPTION_SANDBOX");
     // An off in the user's plugin options stops the kit's first apply too.
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::new("option-off-kit");
         e.policy_tier(tier);
         let out = sync::run(&e.input(Event::Startup, SandboxOption::Off));
         assert_eq!((out.applied, out.offer), (None, None));
         assert!(!e.settings().exists());
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1504,7 +1504,7 @@ fn carve_outs_are_data_not_code() {
         assert_eq!(solana(entries(tier, &with)).is_empty(), tier == Tier::Off);
     }
     // The block keeps the carve-outs it had when they were code.
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("data", tier);
         let excluded = e.list("sandbox.excludedCommands");
         for c in ["surfpool start*", "anchor test*", "git push *", "gh pr *"] {
@@ -1519,14 +1519,14 @@ fn carve_outs_are_data_not_code() {
             reads.contains(&"~/.config/solana/cli/**".to_string()),
             tier == Tier::High
         );
-    }
+    });
 }
 
 /// At Relaxed and Medium `solana` and the deploys of `anchor` sign outside the sandbox, which closes the wallet (from
 /// Medium every keypair file beside it); High's fence closes it too. Writes are closed at every tier.
 #[test]
 fn the_default_wallet_is_closed_inside_and_what_signs_runs_outside() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("wallet", tier);
         let reads = e.list("sandbox.filesystem.denyRead");
         let wallet: Vec<&String> = reads
@@ -1549,13 +1549,13 @@ fn the_default_wallet_is_closed_inside_and_what_signs_runs_outside() {
                 .contains(&"~/.config/solana/id.json".to_string()),
             "{tier:?}"
         );
-    }
+    });
 }
 
 #[test]
 fn a_kit_pack_changes_the_block_within_the_baseline() {
     const KEYPAIRS: &str = "~/.config/solana/*.json";
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("pack", tier);
         let before = e.text();
         pack(&e, "medium", "relaxed ~/.ssh-agent-tools");
@@ -1585,7 +1585,7 @@ fn a_kit_pack_changes_the_block_within_the_baseline() {
         std::fs::remove_dir_all(e.project.join(".safe-ai-skill")).unwrap();
         assert_eq!(e.sync(Event::FileChanged).applied, Some(tier));
         assert_eq!(masked(&e), masked_of(&before, &e), "{tier:?}");
-    }
+    });
 }
 
 /// The settings in `text` without the project's own path in them. Where a key stands does not count.
@@ -1596,7 +1596,7 @@ fn masked_of(text: &str, e: &Env) -> Value {
 
 #[test]
 fn a_broken_pack_is_ignored_whole_and_named() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("badpack", tier);
         let before = e.text();
         pack(&e, "relaxed", "");
@@ -1612,7 +1612,7 @@ fn a_broken_pack_is_ignored_whole_and_named() {
         let note = out.notes.join("\n");
         assert!(note.contains("`solana`"), "{note}");
         assert!(!note.contains("secret-name"), "no file text: {note}");
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1636,14 +1636,14 @@ fn only_high_refuses_to_start_without_the_sandbox() {
         }
     }
     assert!(rules::SCALARS.contains(&KEY));
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("fail", tier);
         assert_eq!(
             e.doc().at(KEY).is_some(),
             tier == Tier::High && sandbox::os_has_sandbox(),
             "{tier:?}"
         );
-    }
+    });
     let e = Env::applied("fail-lower", Tier::High);
     e.user_applies(Tier::Medium);
     assert!(e.doc().at(KEY).is_none(), "it goes with high");
@@ -1675,7 +1675,7 @@ fn both_linux_packages_are_checked_and_the_install_command_fits_the_distribution
 
 #[test]
 fn file_tools_cannot_weaken_the_managed_sandbox_at_any_tier() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("tool", tier);
         let local = e.settings().to_string_lossy().into_owned();
         let whole = e.text();
@@ -1730,12 +1730,12 @@ fn file_tools_cannot_weaken_the_managed_sandbox_at_any_tier() {
         ] {
             assert_eq!(e.file_tool(&input, tier), None, "{tier:?}: {input}");
         }
-    }
+    });
 }
 
 #[test]
 fn shell_commands_cannot_weaken_the_managed_sandbox_at_any_tier() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("bash", tier);
         for command in [
             "rm .claude/settings.local.json",
@@ -1755,12 +1755,12 @@ fn shell_commands_cannot_weaken_the_managed_sandbox_at_any_tier() {
         ] {
             assert_eq!(e.bash(command, tier), None, "{tier:?}: {command}");
         }
-    }
+    });
 }
 
 #[test]
 fn a_settings_change_from_anywhere_cannot_weaken_the_managed_sandbox() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("config", tier);
         let whole = e.text();
         let (local, project) = (e.settings(), e.project.join(".claude/settings.json"));
@@ -1804,7 +1804,7 @@ fn a_settings_change_from_anywhere_cannot_weaken_the_managed_sandbox() {
             assert_eq!(e.config_change(source, file), None, "{tier:?}: {source}");
         }
         assert_eq!(e.config_change("policy_settings", &project), None);
-    }
+    });
 }
 
 /// Every tier closes the host logins and the cloud CLIs' folders, so opening one to reads takes something back at each.
@@ -1847,7 +1847,7 @@ fn a_read_opened_counts_only_over_what_the_tier_closes() {
 
 #[test]
 fn a_switch_that_was_there_before_the_session_blocks_nothing_later() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::new("baseline");
         let user = e.home.join(".claude/settings.json");
         write(&user, r#"{"sandbox":{"enabled":false}}"#);
@@ -1858,7 +1858,7 @@ fn a_switch_that_was_there_before_the_session_blocks_nothing_later() {
         assert_eq!(out.applied, Some(tier));
         write(&user, r#"{"sandbox":{"enabled":false},"model":"opus"}"#);
         assert_eq!(e.config_change("user_settings", &user), None, "{tier:?}");
-    }
+    });
 }
 
 #[test]
@@ -1873,9 +1873,9 @@ fn where_nothing_is_managed_the_sandbox_is_the_users_to_set() {
         e.set_text(off);
         assert_eq!(e.config_change("local_settings", &local), None, "{tier:?}");
     };
-    for tier in Tier::ALL {
+    common::at_once(&Tier::ALL, |tier| {
         check(&Env::new("unmanaged"), tier);
-    }
+    });
     // Turned off with the code, it is no longer managed.
     for tier in ON {
         let e = Env::new("unmanaged-off");
@@ -1887,7 +1887,7 @@ fn where_nothing_is_managed_the_sandbox_is_the_users_to_set() {
 
 #[test]
 fn a_lost_record_still_guards_the_block() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied("lost", tier);
         let whole = e.text();
         std::fs::remove_file(e.data.path.join(e.record_file())).unwrap();
@@ -1904,7 +1904,7 @@ fn a_lost_record_still_guards_the_block() {
             e.file_tool(&j!({"file_path": local, "content": whole}), tier),
             None
         );
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2295,7 +2295,7 @@ fn a_confirmed_lowering_takes_the_solana_switch_as_it_is_then() {
 /// hold the rest of the block.
 #[test]
 fn with_the_switch_off_the_block_keeps_what_the_list_closes_and_lets_nothing_out() {
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         let e = Env::applied_with("off-first", tier, false);
         assert_block_of(&e, tier);
         assert_switch_of(&e, tier, "first session");
@@ -2335,7 +2335,7 @@ fn with_the_switch_off_the_block_keeps_what_the_list_closes_and_lets_nothing_out
         }
         e.set_text(&whole);
         assert_eq!(e.config_change("local_settings", &local), None, "put back");
-    }
+    });
 }
 
 /// At Relaxed with the Solana switch on, the block a first session start and `firewall apply` write
@@ -2360,7 +2360,7 @@ fn the_providers_shared_domains_open_at_relaxed_only_with_the_switch_on() {
         "solana-mainnet.api.syndica.io",
         "solana-mainnet.rpc.extrnode.com",
     ];
-    for tier in ON {
+    common::at_once(&ON, |tier| {
         for on in [true, false] {
             let first = Env::applied_with(&format!("shared-first-{on}"), tier, on);
             let cli = Env::new(&format!("shared-apply-{on}-{}", tier.label()));
@@ -2378,7 +2378,7 @@ fn the_providers_shared_domains_open_at_relaxed_only_with_the_switch_on() {
                 }
             }
         }
-    }
+    });
 }
 
 /// The switch flipped both ways through the sync, at every tier: the block gains or loses the Solana

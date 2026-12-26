@@ -327,6 +327,23 @@ impl Drop for TempDir {
     }
 }
 
+/// `check` for each of `these` at the same time: the tiers of a test that makes a world for each one,
+/// where a run waits for the disk far longer than it works. The first that fails fails the test.
+pub fn at_once<T: Copy + Send + Sync>(these: &[T], check: impl Fn(T) + Sync) {
+    let check = &check;
+    std::thread::scope(|s| {
+        let running: Vec<_> = these
+            .iter()
+            .map(|&one| s.spawn(move || check(one)))
+            .collect();
+        for one in running {
+            if let Err(failed) = one.join() {
+                std::panic::resume_unwind(failed);
+            }
+        }
+    });
+}
+
 /// Whether the global entry of `dir`'s tier.json already says what `change` would store.
 fn stands(
     dir: &safe_ai_skill::datadir::DataDir,
