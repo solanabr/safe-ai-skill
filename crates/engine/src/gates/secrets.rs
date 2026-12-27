@@ -2806,6 +2806,18 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
             }
             None => return,
         };
+        // Where it goes. A path that starts at the root only because nothing sets its first variable is no
+        // place, and as `/` it would take in every path of the line.
+        let placed = |word: &Word| -> Vec<PathBuf> {
+            let texts = scope.texts(word).into_iter();
+            let texts = texts.filter(|text| {
+                let nothing = !text.empty.is_empty() && text.text.trim_matches('/').is_empty();
+                !text.rooted_by_nothing && !nothing
+            });
+            texts
+                .filter_map(|text| targets::absolute(&text.text, dir))
+                .collect()
+        };
         let (d, into) = match &dest {
             Some(Dest::File(d)) => (d, false),
             Some(Dest::Into(d)) => (d, true),
@@ -2831,7 +2843,7 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
                 let Some(name) = from.file_name().map(PathBuf::from) else {
                     continue;
                 };
-                for place in named(d) {
+                for place in placed(d) {
                     let into = into || place.is_dir();
                     let mut made = Vec::new();
                     if into {
