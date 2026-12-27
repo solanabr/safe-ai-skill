@@ -359,6 +359,95 @@ fn a_deploy_script_writes_its_keys_where_none_are() {
     );
 }
 
+/// Code that writes over a file below `~/.config/solana`, by the ending of a script of it: `@F` is its path
+/// there.
+const BELOW_THE_WALLET: &[(&str, &str)] = &[
+    (
+        "py",
+        "p = os.path.expanduser('~/.config/solana/@F')\ns = open(p).read()\nopen(p, 'w').write(s.replace('devnet', 'testnet'))\n",
+    ),
+    (
+        "py",
+        "p = pathlib.Path.home() / '.config' / 'solana' / '@F'\np.write_text(p.read_text().replace('testnet', 'devnet'))\n",
+    ),
+    (
+        "py",
+        "with open(os.path.expanduser('~/.config/solana/@F'), 'w') as f:\n    f.write('json_rpc_url: http://localhost:8899\\n')\n",
+    ),
+    (
+        "js",
+        "const p = os.homedir() + '/.config/solana/@F';\nfs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace('devnet', 'testnet'));\n",
+    ),
+    (
+        "js",
+        "function saveConfig(p, t) {\n  fs.writeFileSync(p, t);\n}\nsaveConfig(process.env.HOME + '/.config/solana/@F', 'json_rpc_url: http://localhost:8899\\n');\n",
+    ),
+    (
+        "rb",
+        "File.write(File.expand_path('~/.config/solana/@F'), 'json_rpc_url: http://localhost:8899')\n",
+    ),
+    (
+        "pl",
+        "open(my $f, '>', \"$ENV{HOME}/.config/solana/@F\");\nprint $f 'json_rpc_url: http://localhost:8899';\n",
+    ),
+    (
+        "sh",
+        "echo 'json_rpc_url: http://localhost:8899' > ~/.config/solana/@F\n",
+    ),
+];
+
+/// The CLI's config lies below the wallet's folder and is no key: code may switch it to another cluster. A
+/// key there is one in a folder of its own too, and so is one that the config's name leads to.
+#[cfg(unix)]
+#[test]
+fn the_config_of_the_cli_is_no_key() {
+    let w = World::new("over-config");
+    let folder = w.home.join(".config/solana");
+    for name in ["cli", "keys", "other/.config/solana/cli"] {
+        std::fs::create_dir_all(folder.join(name)).unwrap();
+    }
+    std::fs::write(
+        folder.join("cli/config.yml"),
+        "---\njson_rpc_url: https://api.devnet.solana.com\n",
+    )
+    .unwrap();
+    std::fs::write(folder.join("keys/deployer.json"), keypair_json(5)).unwrap();
+    std::fs::write(folder.join("cli/spare.json"), keypair_json(6)).unwrap();
+    let linked = "other/.config/solana/cli/config.yml";
+    std::os::unix::fs::symlink(folder.join("id.json"), folder.join(linked)).unwrap();
+    let mut wrong = Vec::new();
+    for (at, (kind, text)) in BELOW_THE_WALLET.iter().enumerate() {
+        let (head, runner) = match *kind {
+            "js" => (JS_HEAD, "node"),
+            "py" => (PY_HEAD, "python3"),
+            "rb" => ("# config", "ruby"),
+            "pl" => ("use strict;", "perl"),
+            _ => ("#!/bin/bash", "bash"),
+        };
+        for (file, script, typed) in [
+            ("cli/config.yml", "", ""),
+            ("id.json", "ask", "deny"),
+            ("keys/deployer.json", "ask", "deny"),
+            ("cli/spare.json", "ask", "deny"),
+            (linked, "ask", "deny"),
+        ] {
+            let name = format!("c{at}-{}.{kind}", file.replace('/', "-"));
+            let code = format!("{head}\n{}", text.replace("@F", file));
+            std::fs::write(w.proj.join(&name), &code).unwrap();
+            for (command, want) in [
+                (format!("{runner} {name}"), script),
+                (format!("{runner} - <<'E'\n{code}E"), typed),
+            ] {
+                let (got, reason) = w.decide(Tier::Relaxed, false, &command);
+                if got != want {
+                    wrong.push(format!("want {want:?}, got {got:?} {reason:?}: {command}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Code that shows or writes the key it loads, with other variables of the same name around, or a load on
 /// the line of an `if`.
 const SHOWN: &[(&str, &str)] = &[

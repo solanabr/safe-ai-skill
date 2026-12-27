@@ -17,7 +17,9 @@ use crate::gates::envread::calls;
 pub(super) fn is_a_key_there(path: &str, folders: &[PathBuf]) -> bool {
     // What a file holds is read only while this lives.
     let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
-    let named = super::is_keypair(path);
+    // The CLI's config lies below the wallet's folder and is no key, unless a link of its name leads to one.
+    let config = crate::gates::secretpath::is_cli_config(path);
+    let named = super::is_keypair(path) && !config;
     let mut places = places_of(path, folders).into_iter();
     places.any(|path| named || crate::gates::wipe::named_keypair(&path))
 }
