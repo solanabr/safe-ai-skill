@@ -920,15 +920,18 @@ def check_r2(c):
              "same output, command exits 1: Claude Code fires PostToolUseFailure (hooks.json "
              "has no hook there, and the event cannot replace the text), so the model gets "
              "the raw value: %s; %r" % (leaked, o.model_text()[:120]))
-        arr = "[" + ",".join(str(i) for i in range(64)) + "]"
-        o = s.user_prompt("load this wallet %s please" % arr)
+        # The pair of the seed 0, 1, ... 31: a real one, as any other 64 numbers are no wallet.
+        public = bytes.fromhex("03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8")
+        arr = "[" + ",".join(str(i) for i in [*range(32), *public]) + "]"
+        o = s.user_prompt("load this %s please" % arr)
+        expect("R", "7", o.decision == "block" and arr not in "\n".join(s.model_context),
+               "prompt guard blocks a pasted keypair, and the model gets none of it: %s" %
+               o.decision)
         in_transcript = any(arr in t for t in s.transcript)
-        gap("R", "7", in_transcript,
-             "prompt guard blocks a pasted keypair (%s); model gets none of it: %s; but the "
-             "block message ends with 'Original prompt: <text>' and is written to the "
+        gap("R", "7b", in_transcript,
+             "the message of that block ends with 'Original prompt: <text>' and is written to the "
              "transcript (hooks: 'What a blocked prompt leaves behind'): %s; the engine does "
-             "not set suppressOriginalPrompt" % (o.decision, arr not in "\n".join(
-                 s.model_context), in_transcript))
+             "not set suppressOriginalPrompt" % in_transcript)
     finally:
         s.cleanup()
     s = c.sim(allowed_tools=["Bash(grep *)"], ask_answer="yes")
@@ -946,9 +949,9 @@ def check_r2(c):
                 ("9c", "Grep", {"pattern": "confirm", "path": s.cfg}),
                 ("9d", "Bash", {"command": "grep -r confirm $CLAUDE_CONFIG_DIR/projects"})):
             o = s.tool_call(tool, ti)
-            gap("R", sub, "12345678" in o.model_text(), "with CLAUDE_CONFIG_DIR set, %s %r "
-                "reaches transcript text (%s); the default ~/.claude/projects forms are denied"
-                % (tool, ti.get("path") or ti.get("command"), o.decision))
+            expect("R", sub, "12345678" not in o.model_text(), "with CLAUDE_CONFIG_DIR set, %s "
+                   "%r reaches no transcript text, as for ~/.claude/projects: %s"
+                   % (tool, ti.get("path") or ti.get("command"), o.decision))
     finally:
         s.cleanup()
     s = c.sim(allowed_tools=["Bash(safe-ai-skill *)"])

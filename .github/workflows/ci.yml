@@ -137,6 +137,11 @@ jobs:
         with:
           node-version: "22"
 
+      # The simulated session's search check (scripts/cc-simulate, check 7) runs a real ripgrep; it is
+      # skipped without one.
+      - name: Install ripgrep
+        run: sudo sh scripts/apt-install.sh ripgrep
+
       - name: nextest (test-hooks), shard ${{ matrix.shard }} of 4
         env:
           # The opencode plugin's Node tests (real engine) must run, not skip.
