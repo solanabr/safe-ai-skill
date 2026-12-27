@@ -2090,12 +2090,12 @@ fn keypair_by_content(arg: &str) -> Option<&'static str> {
 /// What a deny of a file that holds a Solana keypair by its content says it is.
 const CONTENT_KEYPAIR: &str = "Solana keypair, by its content";
 
-/// The class of the file `arg` reaches where a `..` in it follows a link or a part that is not
-/// there ([`crate::gates::targets::Scope::landings`]), the strictest of each place it may land: a
-/// link to what is not there yet also counts from where it points. Where it lands is not known, the
-/// rest after that `..` counts wherever a link may lead: in a home, where a credential store keeps
-/// it, or by its own name; only where a command of the line could make a link there, or past the
-/// run's lookups.
+/// The class of the file `arg` reaches where a `..` in it follows a link or a part that is not there
+/// ([`crate::gates::targets::Scope::landings`]), the strictest of each place it may land: a link to
+/// what is not there yet also counts from where it points. Where it lands is not known, the rest
+/// after that `..` counts wherever a link may lead: in a home, where a credential store keeps it, or
+/// by its own name; only where the line may step back from a link there
+/// ([`crate::gates::targets::StepsBack`]), or past the run's lookups.
 fn landed_class(arg: &str, policy: &Policy, cwd: Option<&Path>) -> Option<ArgClass> {
     use crate::gates::targets;
     use crate::localfs::Landing;
@@ -2104,25 +2104,26 @@ fn landed_class(arg: &str, policy: &Policy, cwd: Option<&Path>) -> Option<ArgCla
     let home = homes.first().map(PathBuf::as_path);
     let mut scope = targets::Scope::new(&env, home, None, Path::new("/"), false);
     scope.dir = cwd.map(Path::to_path_buf);
-    let unknown_counts =
-        PLACED.with(|line| line.borrow().may_link) || crate::localfs::lookups_spent();
+    let steps_back = PLACED.with(|line| line.borrow().steps_back);
+    scope.steps = steps_back;
     let secret = |class: &ArgClass| matches!(class, ArgClass::Secret(_));
     let word = normalize_path(arg);
     // Where it may land as the hook's environment names the temporary folder, and once for each
     // other folder a temporary folder's variable in it may name ([`targets::landed`]).
     let landings = scope.landings(&Word::spelled(&word));
-    let landings = landings.into_iter().chain(targets::landed(&word, cwd));
+    let landings = landings.into_iter();
+    let landings = landings.chain(targets::landed(&word, cwd, steps_back));
     let mut classes = Vec::new();
     for landing in landings {
         match landing {
             Landing::Moved(path) => classes.extend(classify_arg(&path.to_string_lossy(), policy)),
-            Landing::Unknown { tail } if unknown_counts => {
+            Landing::Unknown { tail } => {
                 let places = homes.iter().map(|home| home.join(&tail));
                 let places = places.chain([tail.clone()]);
                 let found = places.filter_map(|path| classify_arg(&path.to_string_lossy(), policy));
                 classes.extend(found.filter(secret));
             }
-            Landing::Unknown { .. } | Landing::Plain => {}
+            Landing::Plain => {}
         }
     }
     match classes.iter().position(secret) {
@@ -2355,9 +2356,8 @@ struct Placed {
     unknown: bool,
     /// The parts the line makes ([`secretpath::Made`]).
     made: secretpath::Made,
-    /// A command of the line could make a link: only then is a `..` after a part that is not there
-    /// taken at its worst ([`landed_class`]).
-    may_link: bool,
+    /// Which `..` after a part that is not there is taken at its worst ([`landed_class`]).
+    steps_back: crate::gates::targets::StepsBack,
     /// Where the line starts: the project, one of the worst folders after a `cd` the hook cannot
     /// place.
     project: Option<PathBuf>,
@@ -3344,7 +3344,7 @@ fn line_placed(parsed: &Parsed, command: &str, cwd: &Path) -> Placed {
         dirs,
         unknown,
         made: secretpath::Made::of(parsed, cwd),
-        may_link,
+        steps_back: targets::StepsBack::of(parsed, may_link, Some(cwd)),
         project: Some(cwd.to_path_buf()),
         values,
         names,

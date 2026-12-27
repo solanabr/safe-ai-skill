@@ -931,13 +931,19 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
         };
         removed.extend(by_code.iter().map(|word| word.text.clone()));
         let removed = removed;
+        // The paths with a `..` that typed code quotes.
+        let args = read.words.iter().skip(1);
+        let code = args.filter(|_| dotdot && shell::interpreter_at(&cmd.words).is_some());
+        let coded = code.flat_map(|word| quoted_paths(&word.text));
+        let coded = coded.filter(|path| targets::names_parent(path));
+        let coded: Vec<Word> = coded.map(Word::spelled).collect();
         let scopes = || match elsewhere.is_empty() {
             true => std::slice::from_ref(scope).iter(),
             false => elsewhere.iter(),
         };
         let words = || {
             let words = read.words.iter().chain(written.iter().copied());
-            words.chain(&unnamed).chain(&by_code)
+            words.chain(&unnamed).chain(&by_code).chain(&coded)
         };
         // What a list the line does not show hands an `xargs`, with no name after it, is no folder of
         // ours by itself: all of such a one is the delete guard's, from Medium up.
@@ -993,7 +999,7 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
                 None => line.back.borrow().only_brought(),
             };
             let counts = match links {
-                Links::There => scope.links_may(),
+                Links::There => scope.steps_back_from_links(),
                 Links::All => removes && !brought,
             };
             let back = back.filter(|_| counts);
@@ -8776,9 +8782,9 @@ struct Places {
     made: secretpath::Made,
     /// The project: where the line starts.
     project: PathBuf,
-    /// A command of the line could make a link: only then is a `..` after a part that is not there
-    /// taken at its worst, or past the run's lookups.
-    may_link: bool,
+    /// Which `..` after a part that is not there is taken at its worst, beside those past the run's
+    /// lookups.
+    steps_back: targets::StepsBack,
     /// Only an archive, a clone or a checkout may ([`secretpath::Made::only_brought`]).
     brought: bool,
 }
@@ -8799,7 +8805,7 @@ impl Places {
                 };
                 // As the kernel takes a `..` after a link, and as the text folds: both count.
                 let landed = crate::localfs::landing_of(&rooted);
-                let worst = self.unknown_counts() || landed.over_cap;
+                let worst = self.unknown_counts(&landed) || landed.over_cap;
                 out.extend(landed.pointed.clone());
                 match landed.landing {
                     Landing::Moved(real) => out.push(real),
@@ -8910,8 +8916,8 @@ impl Places {
 
     /// Whether a `..` after a part that is not there counts at its worst: where a command of the
     /// line could make a link there, or once the run's lookups are spent.
-    fn unknown_counts(&self) -> bool {
-        self.may_link || crate::localfs::lookups_spent()
+    fn unknown_counts(&self, landed: &crate::localfs::Landed) -> bool {
+        self.steps_back.leaves_a_link(landed) || crate::localfs::lookups_spent()
     }
 
     /// [`Places::resolve`] and [`Places::where_now`] of `raw` for a command that runs in `folder`.
@@ -9047,7 +9053,6 @@ impl Places {
                 // As the shell's own `cd` takes it, and as `cd -P` does: where a `..` after a link
                 // lands, and where the folder's links lead.
                 let mut unplaced = false;
-                let unknown_counts = self.unknown_counts();
                 let mut next: Vec<PathBuf> = match text {
                     Some(text) => self
                         .known
@@ -9055,7 +9060,7 @@ impl Places {
                         .filter_map(|d| rooted_in(&text, d, homes))
                         .flat_map(|path| {
                             let landed = crate::localfs::landing_of(&path);
-                            let worst = unknown_counts || landed.over_cap;
+                            let worst = self.unknown_counts(&landed) || landed.over_cap;
                             unplaced |= worst && landed.landing.is_unknown();
                             let folded = lexical_path(&path);
                             let real = crate::localfs::canonicalize(&folded)
@@ -10061,7 +10066,7 @@ fn decide_line_writes(
         anywhere: false,
         names: LineNames::of(parsed),
         project: lexical_path(cwd),
-        may_link,
+        steps_back: targets::StepsBack::of(parsed, may_link, Some(cwd)),
         brought: may_link
             && command.contains("..")
             && secretpath::Made::of(parsed, cwd).only_brought(),
@@ -12577,7 +12582,7 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A folder after a `..` that cannot be placed, on a line that could make a link there: a copy
+    /// A folder after a `..` that cannot be placed, on a line that names a way to make a link there: a copy
     /// into it counts by each name it puts there (`cp -r hooks new/..` puts the plugin's `hooks`
     /// there at worst), and one a command reads or fills with all in it may be one of ours or
     /// hold one (`tar -czf x.tgz new/..`, `tar -xf a.tar -C new/..`), at Relaxed and at Off.
@@ -12601,7 +12606,7 @@ mod tests {
             ]
         };
         let mut wrong = Vec::new();
-        for line in [
+        let filled = [
             "./mk.sh && cp -r hooks new/..",
             "./mk.sh && cp -t new/.. -r hooks",
             "./mk.sh && rsync -a src/ new/..",
@@ -12611,21 +12616,25 @@ mod tests {
             "./mk.sh && grep -r token new/..",
             "./mk.sh && cp -r new/.. /tmp/copy",
             "./mk.sh && tar -czf x.tgz new/../.claude",
-        ] {
+        ];
+        for line in filled {
+            let line = &line.replacen("./mk.sh", "ln -s \"$(cat t)\" new", 1);
             for (at, verdict) in both(line) {
                 if !matches!(verdict, Decision::Deny { .. }) {
                     wrong.push(format!("{at}: {line}: {verdict:?}"));
                 }
             }
         }
-        for line in [
+        // After a script alone the folder is the one the line runs in.
+        let ordinary = [
             "mkdir -p out && cp -r src out/..",
             "cp ../*.txt .",
             "cd build/.. && ls",
             "./mk.sh && cp -r src new/..",
             "./mk.sh && tar -czf x.tgz new/../src",
             "./mk.sh && grep -r token new/../src",
-        ] {
+        ];
+        for line in ordinary.into_iter().chain(filled) {
             for (at, verdict) in both(line) {
                 if !matches!(verdict, Decision::Defer) {
                     wrong.push(format!("{at}: {line}: {verdict:?}"));
@@ -13050,12 +13059,12 @@ mod tests {
     }
 
     /// At tier Off a `..` after a folder that is not there is taken at its worst only where something
-    /// earlier on the line could make that folder (narrowing 171): a `cd` into one nothing before it
-    /// could make fails, and the line stays where it was. Lines that may run their commands out of
-    /// order (a function, a loop, a job in the background, a maker in a pipe) keep that reading, and so
-    /// does every tier above Off. A path that starts with its `..` steps back from the folder the line
-    /// went into, which a script or a build tool makes an ordinary one: silent, as after `make`
-    /// (`cd out/work && make && grep -rn TODO ..`).
+    /// earlier on the line could make that folder (narrowing 171): a `cd` into one nothing before it could
+    /// make fails, and the line stays where it was. Lines that may run their commands out of order (a
+    /// function, a loop, a job in the background, a maker in a pipe) keep that reading, and so does every
+    /// tier above Off. That is only where the line names a way to make a link: a script or a build tool
+    /// makes ordinary folders, the one the line went into (`cd out/work && make && grep -rn TODO ..`) and
+    /// one it steps out of by its name.
     #[cfg(unix)]
     #[test]
     fn at_off_a_dotdot_after_a_missing_folder_counts_only_after_what_could_make_it() {
@@ -13069,6 +13078,12 @@ mod tests {
             "cd gone && x; grep -rn foo ..".to_string(),
             format!("cd gone; ./mk.sh; tar -czf {t}/x.tgz .."),
             "grep -rn foo gone/..; ./mk.sh".to_string(),
+            // A script or a build tool makes ordinary folders.
+            "./mk.sh; grep -rn foo gone/..".to_string(),
+            "x; grep -rn foo gone/..".to_string(),
+            "grep -rn foo gone/.. | ./mk.sh".to_string(),
+            "ln -s x gone2; grep -rn foo gone/..".to_string(),
+            "grep -rn foo gone/..; ln -s \"$(cat x)\" gone".to_string(),
         ] {
             let verdict = decide_own_bash(&line, &protected);
             if verdict != Decision::Defer {
@@ -13088,13 +13103,12 @@ mod tests {
             ));
         }
         for line in [
-            "./mk.sh; grep -rn foo gone/..".to_string(),
-            "x; grep -rn foo gone/..".to_string(),
+            "ln -s \"$(cat x)\" gone; grep -rn foo gone/..".to_string(),
+            "ln -s \"$(cat x)\" \"$N\"; grep -rn foo gone/..".to_string(),
             format!("ln -sfn {home}/sub {t}/tl && rm -rf {t}/tl/../*"),
-            "grep -rn foo gone/..; f() { ./mk.sh; }".to_string(),
-            "grep -rn foo gone/..; while false; do ./mk.sh; done".to_string(),
-            "grep -rn foo gone/.. & ./mk.sh".to_string(),
-            "grep -rn foo gone/.. | ./mk.sh".to_string(),
+            "grep -rn foo gone/..; f() { ln -s \"$(cat x)\" gone; }".to_string(),
+            "grep -rn foo gone/..; while false; do ln -s \"$(cat x)\" gone; done".to_string(),
+            "grep -rn foo gone/.. & ln -s \"$(cat x)\" gone".to_string(),
         ] {
             let verdict = decide_own_bash(&line, &protected);
             if !matches!(verdict, Decision::Deny { .. }) {

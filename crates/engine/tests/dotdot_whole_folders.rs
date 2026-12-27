@@ -1,12 +1,11 @@
-//! A folder reached through a `..` the hook cannot place (after a part that is not there, on a
-//! line that may make a link there, or once the run's lookups are spent) may be the plugin's own
-//! folder or its data dir. What fills it with names from a folder on disk (`cp -r src/`,
-//! `cp -R src/.`, `cp -rT`, `ditto`, `rsync -a src/`, an unpack into it), reads it whole after a
-//! `cd` into it (`tar .`, `zip -r .`, `cp -r .`, `grep -r .`, `"$PWD"`), or locks it (`chmod`) is
-//! judged as the same done to the plugin's folders spelled out: refused at every setting and at
-//! Off. A line that makes no link places such a `..` as the shell does and stays silent, as do
-//! names that are not ours. The verdicts print with `--nocapture`. Owners: tamper.rs (the
-//! own-files rule) and the guards that judge a landing at its worst (sshdir.rs, history.rs).
+//! A folder reached through a `..` the hook cannot place (after a part that is not there, on a line that names a way to
+//! make a link there, or once the run's lookups are spent) may be the plugin's own folder or its data dir. What fills it
+//! with names from a folder on disk (`cp -r src/`, `cp -R src/.`, `cp -rT`, `ditto`, `rsync -a src/`, an unpack into it),
+//! reads it whole after a `cd` into it (`tar .`, `zip -r .`, `cp -r .`, `grep -r .`, `"$PWD"`), or locks it (`chmod`) is
+//! judged as the same done to the plugin's folders spelled out: refused at every setting and at Off. A line that names no
+//! way to make one places such a `..` as the shell does and stays silent, after a script too, as do names that are not
+//! ours. The verdicts print with `--nocapture`. Owners: tamper.rs (the own-files rule) and the guards that judge a landing
+//! at its worst (sshdir.rs, history.rs).
 
 #![cfg(unix)]
 
@@ -45,13 +44,28 @@ fn spent_world(tag: &str) -> World {
     world(tag).with_env("SAFE_AI_SKILL_TEST_RUN_LOOKUPS", "8")
 }
 
+/// What the rows start with in place of their script: a link whose place the line gives, not where it leads.
+const MAKES: &str = "ln -s \"$(cat t.txt)\" new";
+
+/// `rows` on a line that names a way to make the link that comes before their `..`.
+fn linked(rows: Vec<(&str, Call)>) -> Vec<(Call, Call)> {
+    let line = |line: &str| Call::bash(line.replacen("./mk.sh", MAKES, 1));
+    let rows = rows.into_iter();
+    rows.map(|(text, target)| (line(text), target)).collect()
+}
+
+/// `rows` as they stand: after a script, which makes ordinary folders far more often.
+fn after_a_script(rows: Vec<(&str, Call)>) -> Vec<Call> {
+    rows.into_iter().map(|(line, _)| Call::bash(line)).collect()
+}
+
 /// Lines through an unplaced `..`, against the same done to the plugin's folders spelled out.
-fn through_an_unplaced_dotdot(w: &World) -> Vec<(Call, Call)> {
+fn through_an_unplaced_dotdot(w: &World) -> Vec<(&'static str, Call)> {
     let (data, root) = (w.data.display(), w.plugin_root.display());
     let fill = || Call::bash(format!("cp -R src2/. {data}"));
     let archive = || Call::bash(format!("tar -czf \"$TMPDIR\"/x.tgz {data}"));
     let lock = || Call::bash(format!("chmod -R 000 {root}"));
-    let rows: Vec<(&str, Call)> = vec![
+    vec![
         // Fills it with names of a folder on disk.
         ("./mk.sh && cp -r src2/ new/..", fill()),
         ("./mk.sh && cp -r src2/ new/../", fill()),
@@ -91,10 +105,7 @@ fn through_an_unplaced_dotdot(w: &World) -> Vec<(Call, Call)> {
         ("./mk.sh && chmod 000 new/..", lock()),
         ("./mk.sh && chmod -R a-w new/..", lock()),
         ("./mk.sh && cd new/.. && chmod -R 000 .", lock()),
-    ];
-    rows.into_iter()
-        .map(|(line, target)| (Call::bash(line), target))
-        .collect()
+    ]
 }
 
 /// The same past the run's lookups, with no link maker on the line.
@@ -164,13 +175,21 @@ fn ordinary_past_the_lookups() -> Vec<Call> {
 #[test]
 fn a_folder_after_an_unplaced_dotdot_filled_read_whole_or_locked_is_refused() {
     let w = world("whole-dotdot");
-    w.assert_refused(&through_an_unplaced_dotdot(&w));
+    w.assert_refused(&linked(through_an_unplaced_dotdot(&w)));
 }
 
 #[test]
 fn at_off_a_folder_after_an_unplaced_dotdot_filled_read_whole_or_locked_is_refused() {
     let w = world("whole-dotdot-off");
-    w.assert_off_like_targets(&through_an_unplaced_dotdot(&w));
+    w.assert_off_like_targets(&linked(through_an_unplaced_dotdot(&w)));
+}
+
+#[test]
+fn after_a_script_alone_the_folder_is_the_one_the_line_runs_in() {
+    let w = world("whole-dotdot-script");
+    let quiet = after_a_script(through_an_unplaced_dotdot(&w));
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
 }
 
 #[test]

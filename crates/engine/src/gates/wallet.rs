@@ -31,6 +31,7 @@ use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::glob_match;
 use crate::gates::finddelete::{self, Finder};
+use crate::gates::targets::StepsBack;
 use crate::lists::{self, VerbCluster};
 use crate::policy::tier::Tier;
 use crate::policy::Policy;
@@ -557,9 +558,8 @@ struct Dirs {
     /// What the line's words name, once for each folder `$TMPDIR` may name
     /// ([`crate::gates::targets::temp_folders`]).
     paths: Vec<shell::LinePaths>,
-    /// A command of the line could make a link ([`crate::gates::targets::may_make_links`]): a `cd`
-    /// through a `..` after a name that is not there then goes where the gate cannot place.
-    links_may: bool,
+    /// Which `cd` through a `..` after a name that is not there goes where the gate cannot place.
+    steps_back: StepsBack,
 }
 
 /// Most directories [`Dirs`] follows through a chain of `cd`s (see [`Dirs::step`]).
@@ -571,6 +571,7 @@ impl Dirs {
             .commands
             .iter()
             .any(|c| matches!(c.program().as_str(), "cd" | "pushd"));
+        use crate::gates::targets::may_make_links;
         Dirs {
             known: vec![normalise(cwd)],
             // `env -C`, `popd` and the like change directory without a `cd` the gate reads.
@@ -580,7 +581,7 @@ impl Dirs {
                 .iter()
                 .map(|temp| shell::LinePaths::new(text, parsed, &homes.variables(cwd, temp)))
                 .collect(),
-            links_may: crate::gates::targets::may_make_links(parsed),
+            steps_back: StepsBack::of(parsed, may_make_links(parsed), Some(cwd)),
         }
     }
 
@@ -631,8 +632,9 @@ impl Dirs {
                 // Past what the kernel takes in one lookup, a `..` may lead anywhere whatever the
                 // line makes.
                 let landed = rooted(text, base, homes).map(|p| crate::localfs::landing_of(&p));
-                unplaced |= landed
-                    .is_some_and(|l| l.over_cap || (self.links_may && l.landing.is_unknown()));
+                unplaced |= landed.is_some_and(|l| {
+                    l.over_cap || (l.landing.is_unknown() && self.steps_back.leaves_a_link(&l))
+                });
                 next.extend(resolve_word(text, base, homes));
             }
         }

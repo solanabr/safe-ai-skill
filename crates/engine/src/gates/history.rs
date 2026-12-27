@@ -1689,10 +1689,10 @@ mod tests {
                 "ln -s {} {t}/new && cat {t}/new/../.zsh_history",
                 home.join("x").display()
             ),
-            // Only on a line that could make a link there.
-            format!("./setup.sh && cat {t}/missing/../.zsh_history"),
-            format!("python3 x.py && cat {t}/missing/../.zsh*y"),
-            "./setup.sh && cd made && cat ../.zsh_history".to_string(),
+            // Only on a line that names a way to make a link there.
+            format!("ln -s \"$X\" {t}/missing && cat {t}/missing/../.zsh_history"),
+            format!("ln -s \"$X\" {t}/missing && cat {t}/missing/../.zsh*y"),
+            "ln -s \"$X\" made && cd made && cat ../.zsh_history".to_string(),
             // After a `cd`, the folder as spelled and where the system has it.
             format!("cd {t}/link/.. && cat .zsh_history"),
         ] {
@@ -1706,6 +1706,9 @@ mod tests {
             format!("cat {t}/missing/../.zsh_history"),
             format!("cat {t}/missing/../.zsh*y"),
             "mkdir -p made && cd made && cat ../.zsh_history".to_string(),
+            format!("./setup.sh && cat {t}/missing/../.zsh_history"),
+            format!("python3 x.py && cat {t}/missing/../.zsh*y"),
+            "./setup.sh && cd made && cat ../.zsh_history".to_string(),
         ] {
             assert_eq!(found(&line), None, "{line}");
         }

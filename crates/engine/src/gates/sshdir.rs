@@ -2472,10 +2472,10 @@ mod tests {
         assert!(writes("rsync -a a/ host:l/").is_empty());
     }
 
-    /// After a `..` that steps back from a folder that is not there, typed code that names no link
-    /// makes only a name spelled out count: code that hides one could make the copy itself.
+    /// A `..` that steps back from a folder that is not there, after typed code that names no way to make a
+    /// link, is back in the folder the line runs in: code that hides one could make the copy itself.
     #[test]
-    fn a_step_back_after_typed_code_counts_by_what_is_spelled_out() {
+    fn a_step_back_after_typed_code_is_to_the_folder_it_spells() {
         let proj = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let decided = |line: &str, tier: Tier| {
             let line = format!("python3 -c 'print(1)' && {line}");
@@ -2486,7 +2486,10 @@ mod tests {
         assert!(!decided(contents, Tier::Medium));
         // On Windows a `..` steps back by the text alone, so no link leads it anywhere.
         let spelled = "cp k.txt not-there-yet/../authorized_keys";
-        assert_eq!(decided(spelled, Tier::Relaxed), !cfg!(windows));
+        assert!(!decided(spelled, Tier::Medium));
+        let link =
+            "ln -s \"$(cat t.txt)\" not-there-yet && cp k.txt not-there-yet/../authorized_keys";
+        assert_eq!(decided(link, Tier::Relaxed), !cfg!(windows));
     }
 
     /// The folder an unpacker is given is there before it unpacks: no link of its archive is on the way to it. What

@@ -7578,11 +7578,11 @@ impl Cwds {
             }
             for dir in resolve_all(&variant, &placed) {
                 opens &= is_there(&dir);
-                found.extend(cd_places(&dir, &variant));
+                found.extend(cd_places(&dir));
             }
             for dir in &placed {
                 if let Searched::In(listed) = cdpath_search(&variant, Some(dir), cdpath) {
-                    found.extend(listed.iter().flat_map(|path| cd_places(path, &variant)));
+                    found.extend(listed.iter().flat_map(|path| cd_places(path)));
                 }
             }
         }
@@ -7957,24 +7957,19 @@ fn spelled_places(word: &str, cwds: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Where a `cd` to `dir` may leave the shell: where its text folds, as the shell's own `cd` folds `..`
-/// ([`fold_text`]), and where it physically resolves, as `cd -P`, a shell set to follow links and
-/// bash's fallback when the folded place is not there take it ([`crate::localfs::landing_of`]), a link
-/// to what is not there yet from where it points. Where a `..` steps back from a name that is not
-/// there, on a line that may make a link there, or past the bounds of the walk, the place cannot be
-/// known ([`UNPLACED`]); but a `cd` `spelled` to step back first (`cd ..`) goes back as the shell
-/// spells it, unless the line's go by its links ([`crate::gates::targets::goes_by_links`]).
-fn cd_places(dir: &Path, spelled: &str) -> Vec<PathBuf> {
+/// ([`fold_text`]), and where it physically resolves, as `cd -P`, a shell set to follow links and bash's
+/// fallback when the folded place is not there take it ([`crate::localfs::landing_of`]), a link to what
+/// is not there yet from where it points. Where a `..` steps back from a name that is not there, on a
+/// line that may make a link there and goes by its links ([`LineFacts::steps_back`]), or past the bounds
+/// of the walk, the place cannot be known ([`UNPLACED`]).
+fn cd_places(dir: &Path) -> Vec<PathBuf> {
     use crate::localfs::Landing;
-    let by_links = |line: &LineFacts| {
-        line.may_link && (line.by_links || !crate::gates::targets::only_steps_back(spelled))
-    };
     let mut places = vec![fold_text(dir)];
     let landed = crate::localfs::landing_of(dir);
+    let from_a_link = landed.over_cap || line_facts(|line| line.steps_back.leaves_a_link(&landed));
     match landed.landing {
         Landing::Moved(real) => places.push(crate::localfs::canonicalize(&real).unwrap_or(real)),
-        Landing::Unknown { .. } if landed.over_cap || line_facts(by_links) => {
-            places.push(PathBuf::from(UNPLACED));
-        }
+        Landing::Unknown { .. } if from_a_link => places.push(PathBuf::from(UNPLACED)),
         Landing::Unknown { .. } => places.extend(landed.pointed),
         Landing::Plain => places.push(fold_lexical(dir)),
     }
@@ -8777,12 +8772,8 @@ fn lists_anew(path: &Path, seen: &mut Vec<PathBuf>) -> bool {
 /// What the line being judged is ([`LineFacts::enter`]).
 #[derive(Debug, Clone)]
 struct LineFacts {
-    /// A command of it could make a link ([`crate::gates::targets::may_make_links`]): only then is a
-    /// `..` after a name that is not there taken at its worst.
-    may_link: bool,
-    /// A `cd` of it may step back by a `..` to another folder than the shell spells
-    /// ([`crate::gates::targets::goes_by_links`]).
-    by_links: bool,
+    /// Which `..` after a name that is not there is taken at its worst.
+    steps_back: crate::gates::targets::StepsBack,
     /// It makes a link ([`crate::gates::targets::makes_links`]): a path through a part that is not
     /// there yet may lead anywhere ([`made_hit`]).
     links: bool,
@@ -8833,8 +8824,7 @@ thread_local! {
     /// The line being judged; outside one a `..` after a missing name is taken at its worst.
     static LINE: std::cell::RefCell<LineFacts> = const {
         std::cell::RefCell::new(LineFacts {
-            may_link: true,
-            by_links: true,
+            steps_back: crate::gates::targets::StepsBack::Any,
             links: false,
             vars: Vec::new(),
             project: None,
@@ -8965,9 +8955,9 @@ impl LineFacts {
         let home = homes.first().map(PathBuf::as_path);
         let start = crate::gates::targets::Scope::new(&env, home, None, cwd, false);
         let names = unknowns::names_of(command, parsed, &start);
+        let may_link = crate::gates::targets::may_make_links(parsed);
         let facts = LineFacts {
-            may_link: crate::gates::targets::may_make_links(parsed),
-            by_links: crate::gates::targets::goes_by_links(parsed, Some(cwd)),
+            steps_back: crate::gates::targets::StepsBack::of(parsed, may_link, Some(cwd)),
             links: crate::gates::targets::makes_links(parsed, &start),
             vars: shell::same_line_assignments(command),
             project: Some(cwd.to_path_buf()),
@@ -8977,7 +8967,7 @@ impl LineFacts {
             quiet_past_caps: false,
             asks_everyday: false,
             inner: InnerWalk::NEW,
-            copied: match crate::gates::targets::may_make_links(parsed) {
+            copied: match may_link {
                 true => secrets::copied_links(parsed, cwd),
                 false => secrets::CopiedLinks::default(),
             },
@@ -9053,18 +9043,20 @@ fn after_missing_part(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Where the system takes `path` when a `..` in it follows a link ([`crate::localfs::landing_of`]),
-/// for a file that need not be there yet; a link to what is not there yet from where it points. After
-/// a part that is not there, on a line that may make a link there ([`LineFacts::may_link`]), or past
-/// the bounds of the walk, it could be anywhere: the rest after that `..` counts at its worst, in
-/// each home and by its own name. None where the text names the place.
+/// Where the system takes `path` when a `..` in it follows a link ([`crate::localfs::landing_of`]), for
+/// a file that need not be there yet; a link to what is not there yet from where it points. After a
+/// part that is not there, on a line that may make a link there and goes by its links
+/// ([`LineFacts::steps_back`]), or past the bounds of the walk, it could be anywhere: the rest after
+/// that `..` counts at its worst, in each home and by its own name. None where the text names the
+/// place.
 fn landed_places(path: &Path) -> Vec<PathBuf> {
     use crate::localfs::Landing;
     let landed = crate::localfs::landing_of(path);
+    let from_a_link = landed.over_cap || line_facts(|line| line.steps_back.leaves_a_link(&landed));
     let mut places: Vec<PathBuf> = landed.pointed.into_iter().collect();
     match landed.landing {
         Landing::Moved(real) => places.push(real),
-        Landing::Unknown { tail } if landed.over_cap || line_facts(|line| line.may_link) => {
+        Landing::Unknown { tail } if from_a_link => {
             places.extend(credpaths::home_dirs().into_iter().map(|h| h.join(&tail)));
             places.push(tail);
         }
@@ -11480,7 +11472,7 @@ mod cd_tests {
         assert_eq!(landed_places(&path), [home.join(".vault-token")]);
         crate::localfs::spend_run_lookups(true);
         let worst = landed_places(&path);
-        let unplaced = cd_places(&root.join("temp/link/.."), "link/..");
+        let unplaced = cd_places(&root.join("temp/link/.."));
         crate::localfs::spend_run_lookups(false);
         assert_eq!(worst.last(), Some(&PathBuf::from(".vault-token")));
         for home in credpaths::home_dirs() {

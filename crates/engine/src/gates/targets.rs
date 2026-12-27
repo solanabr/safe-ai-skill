@@ -150,6 +150,12 @@ impl Text {
     /// With it, whether the path is past what the kernel takes in one lookup
     /// ([`crate::localfs::Landed::over_cap`]).
     pub(crate) fn unplaced_of(&self, dir: Option<&Path>) -> Option<(PathBuf, bool)> {
+        let (tail, landed) = self.unplaced_by(dir)?;
+        Some((tail, landed.over_cap))
+    }
+
+    /// [`Text::unplaced_of`], with what its lookup found.
+    fn unplaced_by(&self, dir: Option<&Path>) -> Option<(PathBuf, crate::localfs::Landed)> {
         let text = match self.pattern {
             true => literal_part(&self.text),
             false => self.text.as_str(),
@@ -163,11 +169,12 @@ impl Text {
         if landed.landing.is_unknown() && there_in_a_temp(&path, &landed) {
             return None;
         }
-        match landed.landing {
-            Landing::Unknown { tail } if rest.is_empty() => Some((tail, landed.over_cap)),
-            Landing::Unknown { tail } => Some((tail.join(rest), landed.over_cap)),
-            _ => None,
-        }
+        let tail = match &landed.landing {
+            Landing::Unknown { tail } if rest.is_empty() => tail.clone(),
+            Landing::Unknown { tail } => tail.join(rest),
+            _ => return None,
+        };
+        Some((tail, landed))
     }
 
     /// Every part of it, for a command running in `dir`, that is not there now (or cannot be looked
@@ -496,9 +503,9 @@ pub(crate) struct Scope<'a> {
     /// [`walk`] sets it for the line; elsewhere it stays on. With [`Scope::in_order`], for each
     /// command from what runs before it and itself.
     links_may: bool,
-    /// A `..` may step back from the folder the line is in to another than the shell spells
-    /// ([`goes_by_links`]). [`walk`] sets it for the line; elsewhere it stays on.
-    by_links: bool,
+    /// Which `..` of the line, after a name that is not there, may step back from a link ([`StepsBack`]).
+    /// [`walk`] sets it for the line; elsewhere it stays at any.
+    pub(crate) steps: StepsBack,
     /// At tier Off: what could make a link or a folder counts only from where it runs on
     /// ([`Scope::in_order`]). [`walk`] turns it off for a line that may run its commands out of the
     /// order it spells them ([`runs_in_order`]).
@@ -612,7 +619,7 @@ impl<'a> Scope<'a> {
             tested: HashSet::new(),
             open: part,
             links_may: true,
-            by_links: true,
+            steps: StepsBack::Any,
             in_order: false,
             folders_may: true,
             cds_fail: false,
@@ -801,33 +808,35 @@ impl<'a> Scope<'a> {
         let dirs = self.dirs();
         let rooted = dirs.iter().flat_map(|dir| {
             let places = texts.iter();
-            places.filter_map(|t| Some((rooted(&t.text, *dir)?, t)))
+            places.filter_map(|t| rooted(&t.text, *dir))
         });
         let mut found = Vec::new();
-        for (path, text) in rooted {
+        for path in rooted {
             let landed = crate::localfs::landing_of(&path);
             let held = landed.landing.is_unknown() && there_in_a_temp(&path, &landed);
+            let from_a_link = self.steps_back_from_a_link(&landed);
             if let Some(pointed) = landed.pointed {
                 found.push(Landing::Moved(pointed));
             }
             match landed.landing {
                 Landing::Plain => {}
                 Landing::Unknown { .. } if held => {}
-                Landing::Unknown { .. } if !self.may_lead(&text.text) && !landed.over_cap => {}
+                Landing::Unknown { .. } if !from_a_link => {}
                 landing => found.push(landing),
             }
         }
         found
     }
 
-    /// Whether a part of `text` that is not there may be a link, which a `..` after it steps back from:
-    /// on a line that could make one ([`may_make_links`]). A text that starts with its `..` steps back
-    /// from the folder the line went into, which a build tool, an unpacker or a clone makes an ordinary
-    /// one, and the shell's own `cd ..` goes back to the folder it spells: there only on a line that
-    /// goes by its links ([`goes_by_links`]). `new/..` names the folder it steps back from, at its
-    /// worst.
-    fn may_lead(&self, text: &str) -> bool {
-        self.links_may && (self.by_links || !only_steps_back(text))
+    /// Whether a name that is not there may be a link, which a `..` after it steps back from: on a line
+    /// that could make one by then ([`may_make_links`]) and that goes by its links ([`StepsBack`]).
+    pub(crate) fn steps_back_from_links(&self) -> bool {
+        self.links_may && self.steps == StepsBack::Any
+    }
+
+    /// The same for the `..` whose lookup is `landed`, also past what the kernel takes.
+    fn steps_back_from_a_link(&self, landed: &crate::localfs::Landed) -> bool {
+        landed.over_cap || (self.links_may && self.steps.leaves_a_link(landed))
     }
 
     /// [`Text::unplaced_of`] of `text` where the line could make a link there ([`may_make_links`]),
@@ -842,9 +851,10 @@ impl<'a> Scope<'a> {
     /// [`Scope::unplaced`], and whether it is past what the kernel takes in one lookup.
     pub(crate) fn unplaced_of(&self, text: &Text) -> Option<(PathBuf, bool)> {
         let dirs = self.dirs();
-        let found = dirs.into_iter().filter_map(|dir| text.unplaced_of(dir));
+        let found = dirs.into_iter().filter_map(|dir| text.unplaced_by(dir));
         found
-            .filter(|(_, over_cap)| self.links_may || *over_cap)
+            .filter(|(_, landed)| self.steps_back_from_a_link(landed))
+            .map(|(tail, landed)| (tail, landed.over_cap))
             .max_by_key(|(_, over_cap)| *over_cap)
     }
 
@@ -1153,11 +1163,12 @@ impl<'a> Scope<'a> {
     }
 
     /// `text` as `realpath` prints it here ([`resolved`]). From a folder the line made, one that steps
-    /// back first goes to where the shell was ([`Scope::may_lead`]).
+    /// back first goes to where the shell was ([`Scope::steps_back_from_links`]).
     fn resolved(&self, text: &str) -> Option<PathBuf> {
         let dir = self.dir.as_deref();
         let made = || dir.is_some_and(|dir| !crate::localfs::exists(dir));
-        match !self.may_lead(text) && made() {
+        let first = !Path::new(text).has_root() && only_steps_back(text);
+        match first && !self.steps_back_from_links() && made() {
             true => resolved(&lexical(&rooted(text, dir)?).to_string_lossy(), dir),
             false => resolved(text, dir),
         }
@@ -2320,7 +2331,7 @@ impl<'a> Scope<'a> {
         let real = match landed.landing {
             Landing::Moved(real) => real,
             Landing::Unknown { .. } if held => lexical(&path),
-            Landing::Unknown { .. } if self.may_lead(&text.text) || landed.over_cap => {
+            Landing::Unknown { .. } if self.steps_back_from_a_link(&landed) => {
                 return (logical, Physical::Unknown)
             }
             // A link to what is not there yet, from where it points.
@@ -2730,13 +2741,53 @@ pub(crate) fn only_steps_back(text: &str) -> bool {
     parts.all(|part| part != Component::ParentDir)
 }
 
+/// Which `..` of a line, after a name that is not there, may step back from where a link leads: the one
+/// question every guard asks, for the `..` of a `cd` and of a path. What a build tool, an unpacker or a clone
+/// makes is an ordinary folder, the one the line went into and the one it names (`cd new && cat ../x`,
+/// `cat new/../x`: Which narrows 171).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StepsBack {
+    /// None: the `..` is back in the folder it spells.
+    #[default]
+    Never,
+    /// One that goes on through a link that is there, to a name that the line may make a link too (`ln -s
+    /// ~/x target && rm -rf dangling/../*`, with `dangling` a link to `target`).
+    PastLinks,
+    /// Any ([`goes_by_links`]).
+    Any,
+}
+
+impl StepsBack {
+    /// That of the line `parsed`, which starts in `dir`; `may_link` says whether it could make a link at all
+    /// ([`may_make_links`]).
+    pub(crate) fn of(parsed: &Parsed, may_link: bool, dir: Option<&Path>) -> StepsBack {
+        match may_link {
+            true if goes_by_links(parsed, dir) => StepsBack::Any,
+            true if names_a_link(&parsed.source) && names_a_link(&without_said(parsed)) => {
+                StepsBack::PastLinks
+            }
+            _ => StepsBack::Never,
+        }
+    }
+
+    /// Whether the `..` whose lookup is `landed` is one of them.
+    pub(crate) fn leaves_a_link(self, landed: &crate::localfs::Landed) -> bool {
+        match self {
+            StepsBack::Never => false,
+            StepsBack::PastLinks => landed.pointed.is_some(),
+            StepsBack::Any => true,
+        }
+    }
+}
+
 /// Whether a `..` of the line `parsed`, which starts in `dir`, may step back from where a link leads, not
 /// from the folder the shell spells: with a `cd -P`, after `set -P` or zsh's `chaselinks`, or where a
 /// script that the line's own shell runs (`eval`, `source`) and the parse does not see into may set it. So
 /// too on a line that may make a link where it goes ([`enters_a_made_link`]), which a program's own `..`
 /// steps back from, and the `cd` of a shell that its user has set so. A build tool, an unpacker or a clone
-/// makes ordinary folders far more often: `cd build && cmake .. && make && cd ..` is back where it was.
-pub(crate) fn goes_by_links(parsed: &Parsed, dir: Option<&Path>) -> bool {
+/// makes ordinary folders far more often: `cd build && cmake .. && make && cd ..` is back where it was,
+/// and `make && cp -r dist/. new/..` fills the folder it runs in. Every guard asks through [`StepsBack`].
+fn goes_by_links(parsed: &Parsed, dir: Option<&Path>) -> bool {
     let by_system = |cmd: &SimpleCommand| {
         (changes_folder(cmd) && tamper::cd_is_physical(cmd)) || tamper::sets_physical(cmd)
     };
@@ -2841,10 +2892,10 @@ fn leads_to_a_plain_folder(parsed: &Parsed, cmd: &SimpleCommand, dir: &Path, ste
     homes.iter().all(plain)
 }
 
-/// Whether a folder that a `cd` of the line `parsed` names may be a link the line makes: it names a way to
-/// make one ([`names_a_link`]), and no `ln` that spells its links makes only others (`cd out && ln -s
-/// app current`), or only such as lead to a plain folder ([`leads_to_a_plain_folder`]). A `cp` or `mv` of
-/// such a link gives it its own names too.
+/// Whether a folder that a `cd` of the line `parsed` names, or a path steps back out of (`new/..`), may be a
+/// link the line makes: it names a way to make one ([`names_a_link`]), and no `ln` that spells its links
+/// makes only others (`cd out && ln -s app current`), or only such as lead to a plain folder
+/// ([`leads_to_a_plain_folder`]). A `cp` or `mv` of such a link gives it its own names too.
 fn enters_a_made_link(parsed: &Parsed, dir: Option<&Path>) -> bool {
     if !names_a_link(&parsed.source) {
         return false;
@@ -2937,14 +2988,42 @@ fn enters_a_made_link(parsed: &Parsed, dir: Option<&Path>) -> bool {
             made.extend(found);
         }
     }
+    // A part that is one of them, or that the line does not spell.
+    let goes_through = |text: &str| {
+        let open = text.contains(['$', '`', '*', '?', '[', '{']);
+        let mut parts = text.split('/').map(str::to_lowercase);
+        open || parts.any(|part| made.contains(&part))
+    };
     let mut cds = parsed.commands.iter().filter(|cmd| changes_folder(cmd));
-    cds.any(|cmd| {
-        let mut words = cmd.words.iter().skip(1);
-        words.any(|word| {
-            let parts = word.text.split('/').map(str::to_lowercase);
-            !spelled(word) || parts.into_iter().any(|part| made.contains(&part))
+    if cds.any(|cmd| {
+        cmd.words
+            .iter()
+            .skip(1)
+            .any(|w| w.dynamic || goes_through(&w.text))
+    }) {
+        return true;
+    }
+    // What stands before the last `..` of a path, in any word: `cp x new/..`, `> new/../x`, `f=new/../x`,
+    // `-v ./new/..:/w`, a path that code quotes.
+    let steps_out = |text: &str| {
+        let ends = |c: char| c.is_whitespace() || "'\"`(),;:=<>".contains(c);
+        let mut paths = text.split(ends).chain([text]);
+        paths.any(|path| {
+            let before = path.rsplit_once("/..").map(|(before, _)| before);
+            !only_steps_back(path) && before.is_some_and(goes_through)
         })
-    })
+    };
+    let words = parsed.commands.iter().flat_map(|cmd| &cmd.words);
+    let given = parsed.steps.iter().flat_map(|step| match step {
+        Step::Assign(word) => std::slice::from_ref(word),
+        Step::Prefix(words) => words.as_slice(),
+        _ => &[],
+    });
+    let files = parsed.input_files.iter().chain(&parsed.output_files);
+    let code = parsed.stdin_code.iter();
+    let texts = words.chain(given).map(|word| &word.text);
+    let mut texts = texts.chain(files).chain(code);
+    texts.any(|text| steps_out(text))
 }
 
 /// Programs that run code typed on the line, beside the interpreters.
@@ -4113,7 +4192,7 @@ pub(crate) fn walk<'a>(
         false => may_make_links(parsed),
     };
     start.in_order = start.in_order && ordered;
-    start.by_links = goes_by_links(parsed, start.dir.as_deref());
+    start.steps = StepsBack::of(parsed, true, start.dir.as_deref());
     if parsed.substitution {
         start.retooled = Rc::new(Retooled::of(parsed));
     }
@@ -4165,7 +4244,7 @@ pub(crate) fn walk_failed_cds<'a>(
     }
     let mut start = start;
     start.links_may = may_make_links(parsed);
-    start.by_links = goes_by_links(parsed, start.dir.as_deref());
+    start.steps = StepsBack::of(parsed, true, start.dir.as_deref());
     start.cds_fail = true;
     start.round = Rc::new(Round {
         pass: usize::MAX,
@@ -4982,30 +5061,6 @@ impl<'p> Walk<'p> {
         found
     }
 
-    /// Whether `cmd` copies or moves to or from a path with a `..`, and no other command of the line, which
-    /// runs as it is spelled, could make a link. Typed code that names no way to make one makes ordinary
-    /// folders, but a name spelled out after the `..` counts (`new/../authorized_keys`).
-    fn copies_alone(&self, cmd: &SimpleCommand) -> bool {
-        const COPIERS: &[&str] = &["cp", "gcp", "mv", "gmv", "rsync", "ditto", "install"];
-        // `new/..`, `../x`
-        let names_no_more = |word: &Word| {
-            let text = word.text.trim_end_matches('/');
-            !names_parent(text) || text.ends_with("/..") || only_steps_back(text)
-        };
-        COPIERS.contains(&cmd.program().as_str())
-            && cmd.words.iter().any(|word| names_parent(&word.text))
-            && runs_as_spelled(self.parsed)
-            && !may_make_links_but(self.parsed, |other| {
-                let args = other.words.get(1..).unwrap_or_default();
-                let program = other.program();
-                std::ptr::eq(other, cmd)
-                    || (is_interpreter(&program)
-                        && runs_typed_code(&program, args)
-                        && cmd.words.iter().all(names_no_more)
-                        && !names_a_link(&self.parsed.source))
-            })
-    }
-
     /// Whether `cmd`, one of [`FOLDER_MAKERS`], could make the `folder` that a `cd` names as `word`.
     fn makes_folder(&self, cmd: &SimpleCommand, word: &Word, folder: &Path, scope: &Scope) -> bool {
         let operands = cmd.words.iter().skip(1);
@@ -5214,16 +5269,9 @@ impl<'p> Walk<'p> {
                     scope.links_may = self.made_links || makes;
                     scope.folders_may = self.made_folders;
                 }
-                // A copy opens its destination before it makes anything there: nothing but another command of
-                // the line can make `new` a link for its `new/..`.
-                let links_may = scope.links_may;
-                if links_may && self.copies_alone(cmd) {
-                    scope.links_may = false;
-                }
                 let last = self.takes_last.then(|| parsed.streams_of(*index));
                 let last = last.and_then(|streams| scope.last_word(cmd, streams));
                 self.run(at, *index, cmd, scope, scripts, visit);
-                scope.links_may = links_may;
                 if let Some(last) = last {
                     scope.set("_", last, false);
                 }
@@ -6749,7 +6797,7 @@ pub(crate) fn absolute(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 /// first command sees them, those once for each folder they may name ([`walk`]). Nothing where the
 /// text names the place itself, and when it holds another expansion or stands for several paths,
 /// which the hook cannot place.
-pub(crate) fn landed(text: &str, cwd: Option<&Path>) -> Vec<Landing> {
+pub(crate) fn landed(text: &str, cwd: Option<&Path>, steps: StepsBack) -> Vec<Landing> {
     if !names_parent(text) {
         return Vec::new();
     }
@@ -6758,6 +6806,7 @@ pub(crate) fn landed(text: &str, cwd: Option<&Path>) -> Vec<Landing> {
     let home = homes.first().map(PathBuf::as_path);
     let mut scope = Scope::new(&env, home, None, Path::new("/"), false);
     scope.dir = cwd.map(Path::to_path_buf);
+    scope.steps = steps;
     let word = Word::spelled(text);
     let one = |scope: &Scope| match <[Landing; 1]>::try_from(scope.landings(&word)) {
         Ok([only]) => Some(only),
@@ -7899,7 +7948,15 @@ mod tests {
             seen
         };
         assert_eq!(seen("rm -rf missing/../b"), [(false, 0)]);
-        assert_eq!(seen("bash x.sh && rm -rf missing/../b"), [(true, 1)]);
+        assert_eq!(seen("bash x.sh && rm -rf missing/../b"), [(false, 0)]);
+        for line in [
+            "ln -s \"$X\" missing && rm -rf missing/../b",
+            "ln -s \"$X\" \"$Y\" && rm -rf missing/../b && cd \"$Y\"",
+            "set -P; bash x.sh && rm -rf missing/../b",
+        ] {
+            assert_eq!(seen(line), [(true, 1)], "{line}");
+        }
+        assert_eq!(seen("ln -s app cur && rm -rf missing/../b"), [(false, 0)]);
     }
 
     /// An archiver makes links only where it unpacks, or runs a program of the line's choosing;

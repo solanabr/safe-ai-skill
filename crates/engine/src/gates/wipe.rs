@@ -4477,14 +4477,14 @@ mod tests {
             format!("cd {t} && rm -rf link/../*"),
             format!("cd {t}/link && rm -rf ../*"),
             // Where a `..` after a name that is not there yet leads is not known on a line that
-            // could make a link there: it may point anywhere.
+            // names a way to make a link there: it may point anywhere.
             format!(
                 "ln -s {} {t}/new && rm -rf {t}/new/../*",
                 home.join("x").display()
             ),
-            format!("bash x.sh && rm -rf {t}/missing/../Documents"),
-            format!("./setup && rm {t}/missing/../id.json"),
-            format!("find {t}/missing/.. -mindepth 1 -delete"),
+            format!("ln -s \"$X\" {t}/missing && rm -rf {t}/missing/../Documents"),
+            format!("ln -s \"$X\" {t}/missing && rm {t}/missing/../id.json"),
+            format!("ln -s \"$X\" {t}/missing; find {t}/missing/.. -mindepth 1 -delete"),
             // As its text spells it, the home's entries: judged so too.
             format!("rm -rf {}/tlink/../*", home.display()),
         ];
@@ -4493,8 +4493,10 @@ mod tests {
             format!("rm -rf {t}/missing/b"),
             // Where the line runs nothing that could make a link, the `..` folds as text.
             format!("rm -rf {t}/missing/../b"),
-            // Where it does, what is spelled out after the `..` counts.
+            // So it does after a script, which makes ordinary folders.
             format!("bash x.sh && rm -rf {t}/missing/../b"),
+            format!("bash x.sh && rm -rf {t}/missing/../Documents"),
+            format!("./setup && rm {t}/missing/../id.json"),
             format!("mkdir {t}/made && cd {t}/made && rm -rf ../*"),
             format!("mkdir -p {t}/x && rm -rf {t}/x/../y"),
             format!("rm {t}/missing/../id.json"),
@@ -4574,8 +4576,8 @@ mod tests {
             format!("ln -s {h}/Documents {t}/target && rm -rf {t}/dangling/../*"),
             format!("ln -s {h} {t}/target && cd {t}/dangling && rm -rf *"),
             // Past a `cd` that cannot be placed, a relative path judged as in each worst folder.
-            format!("bash x.sh && cd {t}/m/.. && rm -rf *"),
-            format!("bash x.sh && cd {t}/m/.. && rm -rf Documents"),
+            format!("ln -s \"$X\" {t}/m && cd {t}/m/.. && rm -rf *"),
+            format!("ln -s \"$X\" {t}/m && cd {t}/m/.. && rm -rf Documents"),
         ];
         // What the hook has not read holds a link from Medium up only.
         let from_medium = [
@@ -4803,6 +4805,8 @@ mod tests {
             .chain(
                 [
                     "git clone https://h/tpl r && cd r && rm -rf .git node_modules",
+                    // Beside the project, as the line spells it.
+                    "npx degit example/t out/t && cd out/t && rm -rf ../../../Documents",
                     "tar -xzf release.tgz && rm -rf release/node_modules && mv release out/",
                     "tar -xzf a.tgz -C out && rm -rf out/*/node_modules",
                     "ln -sfn app current && rm -rf current/*",
@@ -4893,7 +4897,7 @@ mod tests {
             ),
             format!("tar -xzf release.tgz && cd release && rm -rf {h}/Documents"),
             "tar -xzf release.tgz && cd release && rm -rf ../.git ../*".to_string(),
-            "npx degit example/t out/t && cd out/t && rm -rf ../../../Documents".to_string(),
+            "ln -s \"$SAS_TEST_UNSET_TO\" out && cd out/t && rm -rf ../../../Documents".to_string(),
             "cd \"$SAS_TEST_UNSET_DIR\" && rm -rf *".to_string(),
             "cd \"$SAS_TEST_UNSET_DIR\"/sub && rm -rf Documents".to_string(),
             "rm -rf \"$(cat d.txt)/Documents\"".to_string(),

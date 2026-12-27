@@ -978,7 +978,7 @@ fn a_cd_is_followed_both_ways_whatever_its_options() {
         // path counts by name.
         format!("ln -s {h} \"$TMPDIR\"/q && docker run --rm -v \"$TMPDIR\"/q/.ssh:/m alpine true"),
         format!("ln -s {h} \"$TMPDIR\"/q && cd \"$TMPDIR\"/q && {mount}"),
-        format!("cd \"$TMPDIR\"/new/.. && {mount}"),
+        format!("ln -s \"$(cat dir.txt)\" \"$TMPDIR\"/new && cd \"$TMPDIR\"/new/.. && {mount}"),
         // After a `cd` the hook cannot place, a relative host path counts in each worst folder: the
         // homes, the project and `/`.
         format!("cd \"$(cat dir.txt)\" && {mount}"),
@@ -1043,6 +1043,8 @@ fn a_cd_is_followed_both_ways_whatever_its_options() {
         "cd src && cd .. && docker run --rm -v \"$PWD\":/w alpine true",
         "cd \"$TMPDIR\"/link/.. && docker run --rm -v \"$PWD\"/a:/w alpine true",
         "cd src/.. && docker run --rm -v \"$(pwd)\":/w alpine true",
+        // No link on the line: the folder it spells.
+        "bash x.sh && cd \"$TMPDIR\"/new/.. && docker run --rm -v ./.ssh:/m alpine true",
     ] {
         assert_eq!(w.bash(command), "", "{command}");
     }

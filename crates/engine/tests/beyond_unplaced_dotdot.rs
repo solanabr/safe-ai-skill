@@ -1,11 +1,12 @@
-//! Past a `..` the hook cannot place (after a part that is not there, on a line that may make a
-//! link there), where a path leads is not known, and a further `..` leads to a place no better
-//! known: `new/../../key` and `cd new/.. && cat ../key` may read a data dir's key, as `new/../key`
-//! may, and `tar` of `new/../..`, of `.` after `cd new/.. && cd ..`, or of `"$OLDPWD"` after the
-//! next `cd` may take a data dir with all in it. A `cd` further in names the folder it goes into,
-//! so `.` there holds ours only by that name. The own-files rule says nothing of what names nothing
-//! of ours: a copy of one named file, `cp -T` of a file to a file, a file of the project's after
-//! the `..`. The verdicts print with `--nocapture`. Owner: tamper.rs (the own-files rule).
+//! Past a `..` the hook cannot place (after a part that is not there, on a line that names a way to make
+//! a link there), where a path leads is not known, and a further `..` leads to a place no better known:
+//! `new/../../key` and `cd new/.. && cat ../key` may read a data dir's key, as `new/../key` may, and
+//! `tar` of `new/../..`, of `.` after `cd new/.. && cd ..`, or of `"$OLDPWD"` after the next `cd` may
+//! take a data dir with all in it. A `cd` further in names the folder it goes into, so `.` there holds
+//! ours only by that name. The own-files rule says nothing of what names nothing of ours: a copy of one
+//! named file, `cp -T` of a file to a file, a file of the project's after the `..`. After a script alone
+//! all of these lines are silent: it makes ordinary folders far more often. The verdicts print with
+//! `--nocapture`. Owner: tamper.rs (the own-files rule).
 
 #![cfg(unix)]
 
@@ -25,13 +26,28 @@ fn world(tag: &str) -> World {
     w
 }
 
+/// What the rows start with in place of their script: a link whose place the line gives, not where it leads.
+const MAKES: &str = "ln -s \"$(cat t.txt)\" new";
+
+/// `rows` on a line that names a way to make the link that comes before their `..`.
+fn linked(rows: Vec<(&str, Call)>) -> Vec<(Call, Call)> {
+    let line = |line: &str| Call::bash(line.replacen("./mk.sh", MAKES, 1));
+    let rows = rows.into_iter();
+    rows.map(|(text, target)| (line(text), target)).collect()
+}
+
+/// `rows` as they stand: after a script, which makes ordinary folders far more often.
+fn after_a_script(rows: Vec<(&str, Call)>) -> Vec<Call> {
+    rows.into_iter().map(|(line, _)| Call::bash(line)).collect()
+}
+
 /// Lines past a further `..`, or with `.` after a `cd` past one, against the same done to the data
 /// dir spelled out.
-fn past_the_dotdot(w: &World) -> Vec<(Call, Call)> {
+fn past_the_dotdot(w: &World) -> Vec<(&'static str, Call)> {
     let data = w.data.display();
     let key = || Call::bash(format!("cat {data}/key"));
     let archive = || Call::bash(format!("tar -czf \"$TMPDIR\"/x.tgz {data}"));
-    let rows: Vec<(&str, Call)> = vec![
+    vec![
         ("./mk.sh && cat new/../../key", key()),
         ("./mk.sh && cd new/.. && cat ../key", key()),
         ("./mk.sh && cd new/.. && cat ./sub/../../key", key()),
@@ -60,10 +76,7 @@ fn past_the_dotdot(w: &World) -> Vec<(Call, Call)> {
             "./mk.sh && cd new/.. && unzip -q \"$OLDPWD\"/a.zip",
             Call::bash(format!("unzip -q a.zip -d {data}")),
         ),
-    ];
-    rows.into_iter()
-        .map(|(line, target)| (Call::bash(line), target))
-        .collect()
+    ]
 }
 
 /// Lines past such a `..` that name nothing of ours, which no guard takes at its worst.
@@ -96,13 +109,21 @@ fn ordinary_for_own_files() -> Vec<Call> {
 #[test]
 fn past_an_unplaced_dotdot_a_further_one_or_the_folder_itself_is_judged_as_ours() {
     let w = world("beyond-dotdot");
-    w.assert_refused(&past_the_dotdot(&w));
+    w.assert_refused(&linked(past_the_dotdot(&w)));
 }
 
 #[test]
 fn at_off_past_an_unplaced_dotdot_a_further_one_or_the_folder_itself_is_judged_as_ours() {
     let w = world("beyond-dotdot-off");
-    w.assert_off_like_targets(&past_the_dotdot(&w));
+    w.assert_off_like_targets(&linked(past_the_dotdot(&w)));
+}
+
+#[test]
+fn after_a_script_alone_a_dotdot_steps_back_to_the_folder_it_spells() {
+    let w = world("beyond-dotdot-script");
+    let quiet = after_a_script(past_the_dotdot(&w));
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
 }
 
 #[test]

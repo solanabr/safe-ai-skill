@@ -352,9 +352,10 @@ fn a_link_and_dotdot_reach_what_the_place_spelled_out_reaches() {
     assert_same_verdicts(&w, &pairs);
 }
 
-/// Where a `..` after a name the line makes first leads is not known when the hook runs: a link
-/// made there may point anywhere. Each guard takes it as the worst place it could be, at least as
-/// strictly as the place the link in each line points to, spelled out.
+/// Where a `..` after a name the line makes a link of first leads is not known when the hook runs: the
+/// link may point anywhere. Each guard takes it as the worst place it could be, at least as strictly as
+/// the place the link in each line points to, spelled out. A name that only a script could make is a
+/// folder's, and the `..` is back where the line spells it.
 #[test]
 fn a_dotdot_after_a_name_the_line_makes_counts_wherever_it_may_lead() {
     let w = World::new("dotdot-made");
@@ -371,7 +372,7 @@ fn a_dotdot_after_a_name_the_line_makes_counts_wherever_it_may_lead() {
             bash(&format!("rm -rf {home}/*")),
         ),
         (
-            bash("bash x.sh && cd \"$TMPDIR\"/m && rm -rf ../*"),
+            bash("ln -s \"$(cat d.txt)\" \"$TMPDIR\"/m && cd \"$TMPDIR\"/m && rm -rf ../*"),
             bash(&format!("rm -rf {home}/*")),
         ),
         (

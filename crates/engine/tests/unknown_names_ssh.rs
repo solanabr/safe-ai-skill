@@ -236,8 +236,9 @@ fn what_follows_typed_code_is_judged_by_what_is_spelled_out() {
             "......",
         ),
         (
+            // It steps back to the folder the line runs in, and so names a file there.
             format!("{python} && cp k.txt new/../authorized_keys"),
-            "DDDDD.",
+            "......",
         ),
         (
             format!("{python} && cp k.txt site/public/authorized_keys"),

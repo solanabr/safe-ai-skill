@@ -252,7 +252,7 @@ pub fn decide(command: &str, cwd: &Path, policy: &Policy, tier: Tier) -> Option<
         seen: None,
         read: &read,
         links,
-        links_may,
+        steps_back: targets::StepsBack::of(&parsed, links_may, Some(cwd)),
         own: &own,
         steps_may,
         worst: &worst,
@@ -1117,6 +1117,7 @@ fn cd_dirs<'a>(
             let landed = crate::localfs::landing_of(&path);
             let unknown = landed.landing.is_unknown();
             let over_cap = landed.over_cap;
+            let from_a_link = here.steps_back.leaves_a_link(&landed);
             let physical = crate::localfs::canonicalize(&path)
                 .ok()
                 .or_else(|| landed.into_place());
@@ -1132,7 +1133,7 @@ fn cd_dirs<'a>(
             let steps = Path::new(&spelled).components().next() == Some(Component::ParentDir);
             let (links, may) = match steps {
                 true => (here.own, here.steps_may),
-                false => (here.links, here.links_may),
+                false => (here.links, from_a_link),
             };
             let through_a_link = text.made_part(Some(dir), links).is_some() || (may && unknown);
             // A link the line makes and says where to is followed there.
@@ -1317,8 +1318,8 @@ struct Here<'a> {
     read: &'a LineLinks,
     /// The links the line makes or re-points ([`targets::line_links`]).
     links: &'a LineLinks,
-    /// A command of the line may make a link ([`targets::may_make_links`]).
-    links_may: bool,
+    /// Which `..` after a name that is not there may step back from a link.
+    steps_back: targets::StepsBack,
     /// The links it makes itself, not those that what it unpacks, clones or runs may make
     /// ([`sshdir::own_links`]).
     own: &'a LineLinks,
@@ -1349,7 +1350,7 @@ impl<'a> Here<'a> {
             seen: self.seen.clone(),
             read: self.read,
             links: self.links,
-            links_may: self.links_may,
+            steps_back: self.steps_back,
             own: self.own,
             steps_may: self.steps_may,
             worst: self.worst,
@@ -1444,13 +1445,14 @@ fn host_path_risk(raw: &str, here: &Here) -> Option<Mount> {
         if let Some(pointed) = &landed.pointed {
             risk = stricter(risk, place_risk(raw, &pointed.to_string_lossy()));
         }
+        let from_a_link = landed.over_cap || here.steps_back.leaves_a_link(&landed);
         match landed.landing {
             Landing::Moved(real) => {
                 risk = stricter(risk, place_risk(raw, &real.to_string_lossy()));
             }
             // Only where the line may make a link there, else the `..` folds as text, as read
             // above; and past the walk's bounds or the run's, always.
-            Landing::Unknown { .. } if here.links_may || landed.over_cap => {
+            Landing::Unknown { .. } if from_a_link => {
                 return Some(Mount {
                     what: format!(
                         "{}, where a `..` steps back from a name that is not there yet",

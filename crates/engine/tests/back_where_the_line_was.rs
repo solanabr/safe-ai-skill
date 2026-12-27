@@ -1,9 +1,9 @@
-//! For a `cd` back: a plain `cd ..` takes a shell to the folder it spells, the one the line left, also
-//! out of a link. So `cd build && cmake .. && make && cd ..` is back in the project, and a search or an
-//! archive of it there is an everyday line, whatever `build` is by then: a build tool, an unpacker or a
-//! clone makes ordinary folders. So does a path that steps back from inside such a folder
-//! (`grep -rn TODO ..`). Where the system steps back instead (`cd -P`, `set -P`), or the line names a
-//! way to make a link, the place is taken at its worst as before. The verdicts print with `--nocapture`.
+//! For a `cd` back: a plain `cd ..` takes a shell to the folder it spells, the one the line left, also out of a
+//! link. So `cd build && cmake .. && make && cd ..` is back in the project, and a search or an archive of it
+//! there is an everyday line, whatever `build` is by then: a build tool, an unpacker or a clone makes ordinary
+//! folders. So does a path that steps back from inside such a folder (`grep -rn TODO ..`), or out of one by its
+//! name (`cp -r dist/. new/..`). Where the system steps back instead (`cd -P`, `set -P`), or the line names a
+//! way to make a link there, the place is taken at its worst as before. The verdicts print with `--nocapture`.
 //! Owner: targets.rs.
 
 #![cfg(unix)]
@@ -62,10 +62,17 @@ const FROM_INSIDE: &[&str] = &[
     "mkdir -p out/work && cd out/work && make && tar -czf \"$TMPDIR\"/w.tgz ..",
     "mkdir -p out/work && cd out/work && make && rm -rf ../dist",
     "git clone https://example.org/x.git r && cd r && npm ci && cat ../package.json",
-    // A copy makes no link of the folder it names itself.
+    // So is the folder a path steps back out of by its name.
     "cp -r dist/. new/..",
     "mkdir new && cp -r dist/. new/..",
     "python3 -c \"import os; os.makedirs('out', exist_ok=True)\" && cp -r dist/. new/..",
+    "npm run build; cp -r dist/. new/..",
+    "make && cat new/../key",
+    "make && rm -rf new/../dist && echo x > new/../notes.txt",
+    "git clone https://example.org/x.git r && cat r/../package.json",
+    "tar -xzf r.tgz && tar -czf \"$TMPDIR\"/w.tgz r/..",
+    "ln -s app current && make && cp -r dist/. new/..",
+    "make && docker run --rm -v ./new/..:/w alpine true",
     // A link the line makes elsewhere is no folder it goes into.
     "mkdir -p out/work && cd out/work && ln -sfn app current && grep -rn TODO ..",
     "mkdir -p out/work && cd out/work && ln -sfn \"$PWD\"/app current && grep -rn TODO ..",
@@ -89,6 +96,15 @@ fn a_step_back_by_the_system_or_beside_a_made_link_is_taken_at_its_worst() {
         "tar -xzf r.tgz && cd -P r/.. && rm -rf .claude",
         "set -P; tar -xzf r.tgz; cd r; cd ..; rm -rf .claude",
         "ln -s \"$(cat t.txt)\" nl && cd nl/.. && rm -rf .claude",
+        // The same for a path that steps back out of the name.
+        "ln -s \"$(cat t.txt)\" nl && rm -rf nl/../.claude",
+        "ln -s \"$(cat t.txt)\" nl && cp -r dist/. nl/..",
+        "ln -s \"$(cat t.txt)\" \"$N\" && cat nl/../key",
+        "N=nl; ln -s \"$(cat t.txt)\" $N && cat $N/../key",
+        "ln -s \"$(cat t.txt)\" nl && echo x > nl/../tier.json",
+        "ln -s \"$(cat t.txt)\" nl && python3 -c \"print(open('nl/../key').read())\"",
+        "python3 -c \"import os; os.symlink(open('t.txt').read(), 'nl')\" && cat nl/../key",
+        "set -P; make; cat nl/../key",
     ]
     .iter()
     .map(|line| (Call::bash(line.to_string()), spelled()))
