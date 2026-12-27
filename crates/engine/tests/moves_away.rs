@@ -80,6 +80,7 @@ fn a_move_away_of_a_protected_folder_is_refused_and_everyday_moves_stay_silent()
         format!("find {h}/Documents -exec mv {{}} /tmp/d/ \\;"),
         format!("find . -maxdepth 1 -name src | xargs mv {h}/Documents"),
         "mv \"$(cat d.txt)\" \"$TMPDIR\"/gone".to_string(),
+        "D=\"$SAS_TEST_UNSET_DIR/$SAS_TEST_UNSET_N\"; rm -rf \"$D\"".to_string(),
         format!("rm -rf {h}/.s$SAS_TEST_UNSET_N"),
         format!("mv {h}/Doc$SAS_TEST_UNSET_N /tmp/d"),
     ];
@@ -92,6 +93,7 @@ fn a_move_away_of_a_protected_folder_is_refused_and_everyday_moves_stay_silent()
         "tar --remove-files -czf logs.tgz logs".to_string(),
         "rm -rf build$SAS_TEST_UNSET_SUFFIX".to_string(),
         "rm -rf \"$SAS_TEST_UNSET_DIR/v$SAS_TEST_UNSET_N\"".to_string(),
+        "D=\"$SAS_TEST_UNSET_DIR/v$SAS_TEST_UNSET_N\"; rm -rf \"$D\"".to_string(),
         "OUT=dist; rm -rf \"$OUT\"/x".to_string(),
     ];
     let mut wrong = Vec::new();

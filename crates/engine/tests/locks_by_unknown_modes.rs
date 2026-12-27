@@ -79,6 +79,30 @@ fn a_mode_or_an_owner_that_nothing_sets_is_no_lock() {
     ]));
 }
 
+/// Where a path starts at `/` only because nothing sets its first variable, a later one is empty too:
+/// `v$VERSION` is not the `/var` that holds the home here (on macOS).
+#[test]
+fn a_path_that_nothing_roots_is_no_folder_of_the_systems() {
+    let w = world("locks-unrooted");
+    let lines = calls(&[
+        "chmod -R 000 \"$PREFIX/v$VERSION\"",
+        "chmod 000 \"${PREFIX}/v${VERSION}\"",
+        "chown -R nobody \"$PREFIX/v$VERSION\"",
+        "find \"$PREFIX/v$VERSION\" -exec chmod 000 {} +",
+        "D=\"$PREFIX/v$VERSION\"; chmod -R 000 \"$D\"",
+    ]);
+    w.assert_silent(&lines);
+    w.assert_off_silent(&lines);
+    refused(
+        &w,
+        &[
+            "chmod -R 000 \"$A/$B\"",
+            "D=\"$A/$B\"; chmod -R 000 \"$D\"",
+            "chmod -R 000 ~/D$X",
+        ],
+    );
+}
+
 #[test]
 fn a_mode_or_an_owner_the_line_shows_or_a_file_gives_counts() {
     let w = world("locks-shown-modes");

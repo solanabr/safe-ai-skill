@@ -52,7 +52,7 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
                 if path.contains(['$', '`']) {
                     return None;
                 }
-                let full = cwd.join(secrets::expand_tilde(path));
+                let full = cwd.join(secrets::expand_tilde(&targets::native(path)));
                 let host = &sent.host;
                 match secret_in(&full, &sent.left_out, &sent.copies, policy) {
                     Below::Nothing => None,

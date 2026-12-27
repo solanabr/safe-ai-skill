@@ -1287,8 +1287,11 @@ impl Places {
             read.is_some_and(|read| read.iter().all(|text| text.starts_with(UNSET)))
         };
         if !(quiet && unseen()) {
-            for path in scope.paths(word) {
-                add(path, false);
+            let texts = wipe::readings_of(word, scope);
+            for dir in scope.dirs() {
+                for path in texts.iter().flat_map(|text| text.paths(dir)) {
+                    add(path, false);
+                }
             }
         }
         for landing in scope.landings(word) {

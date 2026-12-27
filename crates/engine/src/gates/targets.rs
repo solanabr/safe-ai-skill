@@ -104,6 +104,9 @@ pub(crate) struct Text {
     pub(crate) empty: Vec<String>,
     /// The variables in it that nothing sets read as any name there ([`Scope::filled`]).
     pub(crate) any: Vec<String>,
+    /// It starts at `/` only because the variable before that is empty, nothing in sight setting it
+    /// (`"$PREFIX/v$VERSION"`), also as the value of another one.
+    pub(crate) rooted_by_nothing: bool,
 }
 
 impl Text {
@@ -120,16 +123,12 @@ impl Text {
             pattern: self.pattern || next.pattern,
             empty: [&self.empty[..], &next.empty[..]].concat(),
             any: [&self.any[..], &next.any[..]].concat(),
+            rooted_by_nothing: match self.text.is_empty() {
+                true if self.empty.is_empty() => next.rooted_by_nothing,
+                true => next.text.starts_with('/'),
+                false => self.rooted_by_nothing,
+            },
         }
-    }
-
-    /// Whether this reading of `word` starts at `/` only because the variable that the word starts with is
-    /// empty, nothing in sight setting it (`"$PREFIX/v$VERSION"`).
-    pub(crate) fn rooted_by_nothing(&self, word: &Word) -> bool {
-        let bare = word.text.trim_start_matches(['"', '\'']);
-        let name = bare.strip_prefix("${").or_else(|| bare.strip_prefix('$'));
-        let name = name.map(leading_name).unwrap_or_default();
-        self.text.starts_with('/') && self.empty.iter().any(|empty| empty == name)
     }
 
     /// The paths it names for a command running in `dir`: as its text folds and, where a `..`
@@ -6869,7 +6868,7 @@ fn form_matches_within(
 
 /// `text` as the filesystem spells it: what Git Bash calls `/c/x` and `/tmp/x` is elsewhere on
 /// Windows. Unchanged on other systems.
-fn native(text: &str) -> Cow<'_, str> {
+pub(crate) fn native(text: &str) -> Cow<'_, str> {
     if cfg!(windows) {
         let temp = std::env::temp_dir();
         if let Some(path) = windows_path(text, &temp.to_string_lossy()) {

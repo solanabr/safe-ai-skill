@@ -2430,9 +2430,9 @@ fn mover(cmd: &SimpleCommand) -> Option<(How, Vec<Word>)> {
 /// What `word` reads as in `scope`, one guess at a time: where the path starts at `/` only because the
 /// variable it starts with is empty, a later one that nothing sets either is empty too, and no name of
 /// the system's (`"$PREFIX/v$VERSION"` is not `/var`).
-fn readings_of(word: &Word, scope: &Scope) -> Vec<Text> {
+pub(crate) fn readings_of(word: &Word, scope: &Scope) -> Vec<Text> {
     let mut texts = scope.texts(word);
-    texts.retain(|text| text.any.is_empty() || !text.rooted_by_nothing(word));
+    texts.retain(|text| text.any.is_empty() || !text.rooted_by_nothing);
     texts
 }
 

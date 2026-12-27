@@ -6610,7 +6610,8 @@ impl Line {
             if [from, file].iter().any(|path| path.contains(['$', '`'])) {
                 return Some(unknown());
             }
-            let path = dir.join(expand_tilde(from)).join(expand_tilde(file));
+            let place = |text: &String| expand_tilde(&crate::gates::targets::native(text));
+            let path = dir.join(place(from)).join(place(file));
             let copies = self.copies.get_or_init(|| {
                 let (line, cwd) = &self.start;
                 exfil::folders::copies_of(&crate::context::shell::parse(line), cwd)
@@ -7536,7 +7537,8 @@ fn archived_keypair(
             if [&from, &at].iter().any(|path| path.contains(['$', '`'])) {
                 return None;
             }
-            let path = dir.join(expand_tilde(&from)).join(expand_tilde(&at));
+            let place = |text: &String| expand_tilde(&crate::gates::targets::native(text));
+            let path = dir.join(place(&from)).join(place(&at));
             if !crate::localfs::is_dir(&path) {
                 return None;
             }
