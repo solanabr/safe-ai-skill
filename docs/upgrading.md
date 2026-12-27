@@ -50,11 +50,12 @@ The product is now called SafeAI. The command, the plugin id, the packages, your
    - **A new or changed script with a line that nothing brings back,** such as one that deletes a personal folder, or shows or writes over a keypair. It asks at Relaxed and Medium and is refused at High. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed. What is committed is not read for this ([scripts the line runs](tiers.md#scripts-the-line-runs)).
    - **A file in the place of a program such as `git` or `ssh`,** in a folder that comes before the system's in `PATH` (`cp x.sh ~/.cargo/bin/git`). From Medium, that is refused for any system program ([more](tiers.md#files-named-like-a-system-program)).
    - **Deleting or moving away a Claude Code settings file** that holds a hook or a deny or ask rule, also when a finder takes it (`find . -name '*.json' -delete`).
+   - **Uploading a folder that holds an env or key file to a cloud store** (`aws s3 sync`, `gsutil`, `gcloud storage`, `rclone copy`), as `scp -r` does.
    - **Sending a folder that holds a Solana keypair,** and from Medium archiving one. An Anchor project has them in `target/deploy`: leave it out with `tar czf ../p.tgz --exclude=target .` or `zip -r ../p.zip . -x 'target/*'`.
    - **A Solana command on a local cluster,** when the same line forwards that port to mainnet: it is judged as on mainnet.
    - **At Medium and High, reading from an archive** that the same line downloads.
 3. **Passes now.**
-   - Deploying a build folder when the env file lies elsewhere in the project (`cd dist && rsync -av ./ host:/srv/app/`).
+   - Deploying a build folder when the env file lies elsewhere in the project (`cd dist && rsync -av ./ host:/srv/app/`), and fetching an env file from your own server (`scp host:/srv/.env .env`).
    - Commands that only list env files (`git ls-files '.env*'`, `git check-ignore .env`), `git rm --cached .env`, and scripts that write text about keys.
    - Signing with the default wallet: a login message whose signature alone is sent, a devnet transaction in typed code, `solana balance --keypair <wallet>` in a script, a check that the file exists.
    - `spl-token create-token`, `create-account` and `mint` on a test cluster at Medium.
