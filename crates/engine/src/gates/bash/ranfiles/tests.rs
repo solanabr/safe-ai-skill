@@ -467,6 +467,35 @@ fn a_file_run_as_a_program_runs_as_its_first_line_says() {
     assert_eq!(kind("./x.rb", "puts 1\n"), None);
 }
 
+/// The path of a script's own folder is one of the system's: with a drive on Windows, and with any character a
+/// folder's name may have.
+#[test]
+fn a_path_may_name_a_file_wherever_it_lies() {
+    for path in [
+        "keys/deployer.json",
+        "deployer.json",
+        "/Users/x/My App (v2)/keys/a.json",
+        "/Users/x/Library/Mobile Documents/com~apple~CloudDocs/k.json",
+        "C:/Users/RUNNER~1/AppData/Local/Temp/p/keys/deployer.json",
+        r"C:\Users\x\keys\deployer.json",
+        "$HOME/app/[id]/k.json",
+    ] {
+        assert!(super::may_name_a_file(path), "{path}");
+    }
+    for path in [
+        "",
+        "status",
+        "--file=a.json",
+        "keys/",
+        "keys/*.json",
+        "$DIR/k.json",
+        "https://api.example.com/a.json",
+        "a.json\nb",
+    ] {
+        assert!(!super::may_name_a_file(path), "{path}");
+    }
+}
+
 #[test]
 fn solana_keypairs_are_told_from_other_key_files() {
     for path in [

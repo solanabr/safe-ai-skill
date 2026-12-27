@@ -2266,16 +2266,26 @@ fn is_key_file(word: &str, dir: &Path) -> bool {
     names_keypair_file(word) || holds_a_key(word, dir)
 }
 
-/// Whether the file that `word` names from the folder `dir` holds a Solana keypair.
-fn holds_a_key(word: &str, dir: &Path) -> bool {
-    let path = word.trim_matches(['"', '\'', ')', ';', '`']);
+/// Whether `path` may name a file: a cheap check before one is looked for. The folders above it may have any
+/// name (`C:/Users/RUNNER~1/app`, `~/My App (v2)`); a pattern, a variable or a URL is none.
+fn may_name_a_file(path: &str) -> bool {
     let below = ["$HOME/", "${HOME}/", "~/"]
         .iter()
         .find_map(|home| path.strip_prefix(home))
         .unwrap_or(path);
-    let part = |c: char| c.is_alphanumeric() || "_-./+ ".contains(c);
-    let file = below.contains(['/', '.']) && !below.starts_with('-') && below.len() < 256;
-    if !(file && below.chars().all(part)) || below.ends_with('/') {
+    let other = |c: char| c.is_control() || "$*?{}<>|\"".contains(c);
+    below.contains(['/', '\\', '.'])
+        && !below.starts_with('-')
+        && !below.ends_with(['/', '\\'])
+        && below.len() < 1024
+        && !below.contains("://")
+        && !below.contains(other)
+}
+
+/// Whether the file that `word` names from the folder `dir` holds a Solana keypair.
+fn holds_a_key(word: &str, dir: &Path) -> bool {
+    let path = word.trim_matches(['"', '\'', ')', ';', '`']);
+    if !may_name_a_file(path) {
         return false;
     }
     let key = (dir.to_path_buf(), path.to_string());
@@ -2346,8 +2356,7 @@ fn may_ruin(line: &str) -> bool {
 /// [`MOST_LINES_JUDGED`] lines in one call.
 fn ruinous(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     use crate::gates::{locks, tamper, wallet, wipe};
-    let ends = |c: char| c.is_whitespace() || KEY_ENDS.contains(c);
-    if !may_ruin(line) && !line.split(ends).any(|word| holds_a_key(word, dir)) {
+    if !may_ruin(line) && !holds_a_key_on(line, dir) {
         return None;
     }
     let judged = RUINOUS_JUDGED.get();
@@ -2372,11 +2381,30 @@ fn ruinous(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
 /// What a path may stand between on a shell line, beside blanks: `@k.json`, `f=@k.json`, `$(<k.json)`.
 const KEY_ENDS: &str = "()<>`\"'=@;|&,";
 
+/// Whether shell `line` names a file that holds a Solana keypair ([`holds_a_key`]), also in quotes with blanks
+/// in its path (`cat '/x/My App/k.json'`, `-F "f=@/x/My App/k.json"`).
+fn holds_a_key_on(line: &str, dir: &Path) -> bool {
+    let ends = |c: char| c.is_whitespace() || KEY_ENDS.contains(c);
+    if line.split(ends).any(|word| holds_a_key(word, dir)) {
+        return true;
+    }
+    let mut quoted = line.split(['"', '\'']).skip(1);
+    quoted.any(|text| {
+        let given = [
+            Some(text),
+            text.strip_prefix('@'),
+            text.split_once("=@").map(|(_, path)| path),
+            text.split_once('=').map(|(_, path)| path),
+        ];
+        let mut given = given.into_iter().flatten();
+        text.contains(' ') && given.any(|path| holds_a_key(path, dir))
+    })
+}
+
 /// The part of [`ruinous`] that the secrets gate and the credential-path rule have.
 fn secret_refusal(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    let ends = |c: char| c.is_whitespace() || KEY_ENDS.contains(c);
-    let held = line.split(ends).any(|word| holds_a_key(word, dir));
+    let held = holds_a_key_on(line, dir);
     let names = [
         ".claude",
         "claude_config",

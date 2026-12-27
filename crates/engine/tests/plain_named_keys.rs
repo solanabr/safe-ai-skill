@@ -270,10 +270,20 @@ const USES: &[(&str, &str, &str)] = &[
 /// written over, and silent where code only signs with it, however it makes the path.
 #[test]
 fn a_path_made_of_parts_is_the_path_spelled() {
-    let w = World::new("plain-made");
+    made_of_parts(&World::new("plain-made"), PATHS);
+}
+
+/// The script's own folder may have any name.
+#[test]
+fn a_path_from_a_folder_with_another_name_is_too() {
+    let some: Vec<(&str, &str)> = PATHS.iter().step_by(3).copied().collect();
+    made_of_parts(&World::new("My App (v2)~1 @x"), &some);
+}
+
+fn made_of_parts(w: &World, paths: &[(&str, &str)]) {
     let mut wrong = Vec::new();
     let mut at = 0;
-    for (kind, path) in PATHS {
+    for (kind, path) in paths {
         for (_, text, script) in USES.iter().filter(|(of, ..)| of == kind) {
             let (head, runner) = match *kind {
                 "py" => (PY_HEAD, "python3"),
