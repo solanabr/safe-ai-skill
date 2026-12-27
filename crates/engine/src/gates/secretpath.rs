@@ -1081,11 +1081,22 @@ fn looked_up(path: &Path) -> Option<std::path::PathBuf> {
     (!same_spelled(&real, path)).then_some(real)
 }
 
-/// Whether `a` and `b` name one place: the same text, or on macOS the same but for the system's
-/// own links `/var`, `/tmp` and `/etc` into `/private` (`/private/var/folders/x` is
+/// Whether `a` and `b` name one place: the same text, on Windows but for the prefix that
+/// `canonicalize` puts before a drive (`\\?\C:\x` is `C:\x`), or on macOS the same but for the
+/// system's own links `/var`, `/tmp` and `/etc` into `/private` (`/private/var/folders/x` is
 /// `/var/folders/x`), which only the system makes. Reading a path through them learns nothing, and
 /// costs a second listing of each folder a pattern lists.
 pub(crate) fn same_spelled(a: &Path, b: &Path) -> bool {
+    same_spelled_on(a, b, cfg!(windows))
+}
+
+/// [`same_spelled`] as it reads on Windows (`windows`) or elsewhere, so a test on any system reaches both.
+fn same_spelled_on(a: &Path, b: &Path, windows: bool) -> bool {
+    let plain = |path: &Path| {
+        let text = path.to_string_lossy();
+        std::path::PathBuf::from(crate::localfs::without_verbatim_on(&text, windows).as_ref())
+    };
+    let (a, b) = (&plain(a), &plain(b));
     let unaliased = |path: &Path| -> Option<std::path::PathBuf> {
         if !cfg!(target_os = "macos") {
             return None;
@@ -1094,7 +1105,7 @@ pub(crate) fn same_spelled(a: &Path, b: &Path) -> bool {
         let first = rest.components().next()?.as_os_str();
         (first == "var" || first == "tmp" || first == "etc").then(|| Path::new("/").join(rest))
     };
-    a == b || unaliased(a).as_deref() == Some(b) || unaliased(b).as_deref() == Some(a)
+    a == b || unaliased(a).as_ref() == Some(b) || unaliased(b).as_ref() == Some(a)
 }
 
 /// `scope` with its directory not known: after a `cd` the hook cannot place.
@@ -1880,6 +1891,10 @@ mod tests {
         ] {
             assert!(!same(a, b), "{a} {b}");
         }
+        let verbatim = (Path::new(r"\\?\C:\x\p*"), Path::new(r"C:\x\p*"));
+        assert!(same_spelled_on(verbatim.0, verbatim.1, true));
+        assert!(!same_spelled_on(verbatim.0, verbatim.1, false));
+        assert!(!same_spelled_on(verbatim.0, Path::new(r"C:\y\p*"), true));
         // A temporary folder without a link in it reads as spelled: no second reading.
         let temp = std::env::temp_dir().join(format!("spelled-{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();

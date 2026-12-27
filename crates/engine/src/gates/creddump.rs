@@ -8620,7 +8620,11 @@ fn literal_hit(path: &Path, exempt: Exempt) -> Option<Matched> {
             .zip(path.file_name())
             .and_then(|(folder, name)| class(&folder.join(name)));
     }
-    let resolved = match crate::localfs::canonicalize(path) {
+    // With a slash after a link to a file (`l/`), macOS goes to the file; Linux finds none there, though a program
+    // may drop the slash (GNU tar).
+    let unslashed = || path.components().collect::<PathBuf>();
+    let real = crate::localfs::canonicalize(path);
+    let resolved = match real.or_else(|_| crate::localfs::canonicalize(unslashed())) {
         Ok(real) => class(&real),
         Err(_) => {
             let landed = landed_places(path).into_iter();

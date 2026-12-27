@@ -671,27 +671,36 @@ fn read_keys(
     };
     // What the file prints (a bare `export` lists the variables) goes nowhere: the keys' values
     // are this script's only output.
-    let script = format!(
-        r#"set -a
-. ./{name} >/dev/null
-for k in {keys}; do
+    let shown = format!(
+        r#"for k in {keys}; do
   if eval "[ -n \"\${{$k+x}}\" ]"; then eval "printf 'set\\0%s\\0' \"\${{$k}}\""; else printf 'unset\0\0'; fi
 done
 "#,
         keys = keys.join(" ")
     );
     let path = format!("{}:/usr/bin:/bin", trip.bin.display());
-    let out = Command::new(program)
-        .args(flags)
-        .arg("-c")
-        .arg(&script)
-        .current_dir(dir)
-        .env_clear()
-        .env("PATH", path)
-        .env("HOME", dir)
-        .env("MARKS", &trip.marks)
-        .output()
-        .ok()?;
+    let run = |script: String| {
+        Command::new(program)
+            .args(flags)
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", dir)
+            .env("MARKS", &trip.marks)
+            .output()
+            .ok()
+    };
+    let mut out = run(format!("set -a\n. ./{name} >/dev/null\n{shown}"))?;
+    // bash 5.2 leaves a script at a syntax error in a `$(…)` of a file it sources, with what it read of the file
+    // by then: asked again, it shows that as it leaves. Only then, since a job in the background that fails leaves
+    // bash 3.2 by the same trap.
+    if reader == Reader::Bash && out.stdout.is_empty() {
+        out = run(format!(
+            "show() {{\n{shown}}}\ntrap show EXIT\nset -a\n. ./{name} >/dev/null\n"
+        ))?;
+    }
     let mut fields = out.stdout.split(|b| *b == 0);
     Some(
         keys.iter()

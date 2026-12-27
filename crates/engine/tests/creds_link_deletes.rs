@@ -105,9 +105,18 @@ fn through_the_link(w: &World) -> Vec<(Call, Call)> {
             format!("mv README.md {t}/sshl/id_ed25519"),
             format!("mv README.md {h}/.ssh/id_ed25519"),
         ),
+        // A slash after a link to a file: `mv l/ x` takes the file itself on macOS.
         (
             format!("mv README.md {t}/awsl/"),
             format!("mv README.md {h}/.aws/credentials"),
+        ),
+        (
+            format!("mv {t}/awsl/ d/x"),
+            format!("mv {h}/.aws/credentials d/x"),
+        ),
+        (
+            format!("cat {t}/awsl/"),
+            format!("cat {h}/.aws/credentials"),
         ),
         (
             format!("cp {t}/keyl d/x"),

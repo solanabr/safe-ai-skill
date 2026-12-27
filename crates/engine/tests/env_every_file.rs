@@ -120,6 +120,21 @@ fn a_file_written_after_one_that_may_be_gets_its_own_verdict() {
     ));
 }
 
+/// A copy of what a pattern matches is one of a `.env.production` only where there is one.
+#[test]
+fn a_copy_of_a_pattern_is_judged_by_what_is_there() {
+    let w = world("env-every-copied");
+    let copied = [Call::bash("cp .env.* backup/")];
+    let target = Call::bash("cp .env.production backup/");
+    for name in [".env.keyed", ".env.production"] {
+        w.assert_refused(&[(copied[0].clone(), target.clone())]);
+        std::fs::remove_file(w.proj.join(name)).unwrap();
+    }
+    w.assert_like(&[(copied[0].clone(), Call::bash("cp .env.local backup/"))]);
+    let relaxed = w.verdict(linkworld::DECIDING[0], &copied[0]);
+    assert_eq!(relaxed, "", "at Relaxed");
+}
+
 /// The project's own files are judged as its `.env` is alone: open at Relaxed.
 #[test]
 fn the_projects_own_files_together_are_decided_as_one() {

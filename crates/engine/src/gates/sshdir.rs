@@ -282,6 +282,7 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         files.find_map(|file| judge(shown, file, change, &homes, tier))
     };
     let mut found: Option<Verdict> = None;
+    let mut asked_again = 0;
     let root = crate::gates::envread::session_root(cwd);
     let start = Scope::new(&env, home, root.as_deref(), cwd, true);
     let parsed = with_sourced(command, parsed, &start, &|value| {
@@ -308,6 +309,7 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         own: own.as_ref(),
         read: &read,
     };
+    let first = start.clone();
     let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
         if found.is_some() {
             return;
@@ -322,7 +324,24 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
                     Target::Key(word) if answered => Target::Path(word),
                     target => target,
                 };
-                judged(&target.shown(), target.all_files(scope, &line), change)
+                let verdict = judged(&target.shown(), target.all_files(scope, &line), change)?;
+                let unpacks = matches!(target, Target::Contents(_))
+                    && UNPACKERS.contains(&cmd.program().as_str())
+                    && asked_again < MAX_ASKED_AGAIN;
+                let Some(at) = streams.map(|s| s.command).filter(|_| unpacks) else {
+                    return Some(verdict);
+                };
+                // The folder is there before the archive is unpacked into it: only what the others make can be a
+                // link on the way to it (`mkdir -p a/b && tar -xzf x.tgz -C a/b`).
+                asked_again += 1;
+                let links = targets::line_links(&without_command(&parsed, at), &first);
+                let made = secretpath::Made::with_links(&parsed, links.clone());
+                let others = Line {
+                    links: &links,
+                    made: &made,
+                    ..line
+                };
+                judged(&target.shown(), target.all_files(scope, &others), change)
             })
             .or_else(|| {
                 redirected.find_map(|w| {
@@ -349,7 +368,20 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         })
 }
 
+/// Most unpackers of a line whose folder is asked about without the links they unpack themselves.
+const MAX_ASKED_AGAIN: usize = 8;
+
+/// The line `parsed` with command `at` doing nothing.
+fn without_command(parsed: &shell::Parsed, at: usize) -> shell::Parsed {
+    let mut others = parsed.clone();
+    if let Some(cmd) = others.commands.get_mut(at) {
+        cmd.words = vec![Word::spelled("true")];
+    }
+    others
+}
+
 /// What [`decide_bash`] knows of a line beside what each of its commands sees.
+#[derive(Clone, Copy)]
 struct Line<'l> {
     homes: &'l [PathBuf],
     /// Where a relative path may be after a `cd` the hook cannot place.
@@ -2218,7 +2250,8 @@ mod tests {
         let places = unknown_places(word, kind, &scope, &homes(), &worst, &line);
         let mut there: Vec<String> = places
             .iter()
-            .map(|p| p.to_string_lossy().trim_end_matches('/').to_string())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .map(|p| p.trim_end_matches('/').to_string())
             .filter(|p| p.starts_with("/home/u/.ssh"))
             .collect();
         there.sort();
@@ -2451,8 +2484,34 @@ mod tests {
         let contents = "cp -r dist/. not-there-yet/..";
         assert!(!decided(contents, Tier::Relaxed));
         assert!(!decided(contents, Tier::Medium));
+        // On Windows a `..` steps back by the text alone, so no link leads it anywhere.
         let spelled = "cp k.txt not-there-yet/../authorized_keys";
-        assert!(decided(spelled, Tier::Relaxed));
+        assert_eq!(decided(spelled, Tier::Relaxed), !cfg!(windows));
+    }
+
+    /// The folder an unpacker is given is there before it unpacks: no link of its archive is on the way to it. What
+    /// another command of the line unpacks or links may be.
+    #[test]
+    fn an_unpackers_own_folder_is_no_link_it_unpacks() {
+        let proj = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let decided =
+            |line: &str| decide_bash(line, &proj, &Policy::default(), Tier::Medium).is_some();
+        for line in [
+            "mkdir -p not-there/a/b && tar -xzf x.tgz -C not-there/a/b",
+            "tar -C /not-there/local -xzf go.tgz",
+            "rm -rf /not-there/local/go && tar -C /not-there/local -xzf go.tgz",
+            "mkdir -p not-there/a/b && unzip -q x.zip -d not-there/a/b",
+            "for f in *.tgz; do tar -xzf $f -C not-there/a/b; done",
+        ] {
+            assert!(!decided(line), "{line}");
+        }
+        for line in [
+            "tar -xzf x.tgz && tar -xzf y.tgz -C not-there/a/b",
+            "ln -s ~/.ssh not-there && tar -xzf x.tgz -C not-there/a",
+            "tar -xzf x.tgz -C ~/.ssh",
+        ] {
+            assert!(decided(line), "{line}");
+        }
     }
 
     /// A delete or a move of a link takes the link, not the file in `~/.ssh` it leads to; through a
