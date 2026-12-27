@@ -8473,8 +8473,10 @@ fn ends_web_scheme(word: &str, i: usize) -> bool {
 
 /// Where the piece of `word` after the `=` or `:` at `i` starts. After the scheme of an address other than
 /// `file` comes a host, or a path from the root of one (`s3://bucket/x`, `box://srv/x`), and never a network
-/// share of this machine, which is how Windows would read its `//`: the piece keeps one `/`. A `file`
-/// address is its path ([`crate::localfs::file_address_path`]), and its rest as spelled counts too ([`pieces`]).
+/// share of this machine, which is how Windows would read its `//`: the piece keeps one `/`. With an
+/// expansion in the host (`s3://$BUCKET/x`) it starts there: after a `/` an unknown name may be a drive in
+/// Git Bash (`/c/x`). A `file` address is its path ([`crate::localfs::file_address_path`]); its rest as
+/// spelled counts too ([`pieces`]).
 fn piece_start(word: &str, i: usize) -> usize {
     let rest = &word[i + 1..];
     if !word[i..].starts_with("://") {
@@ -8485,8 +8487,14 @@ fn piece_start(word: &str, i: usize) -> usize {
     if scheme.eq_ignore_ascii_case("file") {
         return word.len() - crate::localfs::file_address_path(rest).len();
     }
-    let address = !rest.starts_with("///") && scheme.len() > 1 && !before.ends_with(['/', '\\']);
-    i + 1 + usize::from(address)
+    if rest.starts_with("///") || scheme.len() < 2 || before.ends_with(['/', '\\']) {
+        return i + 1;
+    }
+    let host = rest[2..].split('/').next().unwrap_or_default();
+    match host.contains(['$', '`']) {
+        true => i + 3,
+        false => i + 2,
+    }
 }
 
 /// The path pieces of a word: the whole word and what follows `=` or `:` in it ([`piece_start`]), or
@@ -8515,7 +8523,9 @@ fn pieces(word: &str) -> Vec<&str> {
         for i in marks('=').chain(marks(':')) {
             out.push(&word[start(i)..]);
             // `file://localhost/x` is `/x`, and as spelled what it was read as before.
-            if start(i) > i + 2 {
+            let scheme = i.checked_sub(4).and_then(|at| word.get(at..i));
+            let file = scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("file"));
+            if file && start(i) > i + 1 {
                 out.push(&word[i + 1..]);
             }
         }
@@ -11388,10 +11398,11 @@ mod tests {
         assert_eq!(pieces("https:///x"), ["https:///x", "///x"]);
         // Nor is it one after any other scheme, in a long word either; a path on another machine stays one.
         for (word, after) in [
-            ("s3://$BUCKET", "/$BUCKET"),
+            ("s3://$BUCKET", "$BUCKET"),
             ("s3://bucket/$KEY", "/bucket/$KEY"),
-            ("--db=postgres://$HOST/app", "/$HOST/app"),
-            ("git+ssh://$HOST/x.git", "/$HOST/x.git"),
+            ("--db=postgres://$HOST/app", "$HOST/app"),
+            ("git+ssh://$HOST/x.git", "$HOST/x.git"),
+            ("gs://my-$ENV/app.zip", "my-$ENV/app.zip"),
             ("box://srv/x", "/srv/x"),
             ("box:/srv/x", "/srv/x"),
             ("/a://server/x", "//server/x"),
@@ -11405,7 +11416,7 @@ mod tests {
         );
         assert!(pieces("--url=FILE://[::1]/x").contains(&"/x"));
         let long = "https://$HOST/?a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9";
-        assert_eq!(pieces(long)[1..4], ["https", "/$HOST/?a", "1&b"]);
+        assert_eq!(pieces(long)[1..4], ["https", "$HOST/?a", "1&b"]);
         assert!(credpaths::is_credential_pattern(Path::new("//*")));
         let list: Vec<String> = (0..500).map(|i| format!("/opt/{i}/bin")).collect();
         let items = pieces(&list.join(":")).len();
