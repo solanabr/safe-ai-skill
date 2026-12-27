@@ -7064,8 +7064,8 @@ fn filled_folders(cmd: &SimpleCommand) -> Vec<String> {
         return named;
     }
     let unpacked = unpack_targets(cmd).into_iter();
-    let patched = crate::gates::unpack::patch_line(cmd).map(|patch| patch.into);
-    unpacked.chain(patched).map(|word| word.text).collect()
+    let read = crate::gates::secrets::unpacks_into(cmd);
+    unpacked.chain(read).map(|word| word.text).collect()
 }
 
 /// Whether filling the folder `path` may replace the installed plugin, its data, or what an install copies it
@@ -7122,8 +7122,8 @@ fn installed_places(homes: &ConfigHomes) -> Vec<PathBuf> {
 fn copies_over_reason(shown: &str) -> String {
     format!(
         "safe-ai-skill tamper tripwire: this copies over `{shown}`, where the installed safe-ai-skill plugin or \
-         its data is, and may replace it; leave safe-ai-skill's folders out of the copy, or ask the user to \
-         make the change themselves."
+         its data is, and may replace it; leave safe-ai-skill's folders out of the copy. If this restores a \
+         backup of the user's, it is theirs to run, in their own terminal."
     )
 }
 

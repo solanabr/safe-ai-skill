@@ -1477,9 +1477,17 @@ pub(crate) fn unzip_line(args: &[shell::Word]) -> Unzip {
 
 /// The archive and the folder of `python3 -m tarfile -e a.tar [d]`, whose arguments are `args`.
 pub(crate) fn tarfile_line(args: &[shell::Word]) -> Option<(shell::Word, shell::Word)> {
+    module_line(args, "tarfile")
+}
+
+/// The same for Python's archive module `module`: `tarfile` or `zipfile`.
+pub(crate) fn module_line(
+    args: &[shell::Word],
+    module: &str,
+) -> Option<(shell::Word, shell::Word)> {
     let module = args.windows(2).position(|pair| {
         let [option, name] = pair else { return false };
-        option.text == "-m" && name.text == "tarfile"
+        option.text == "-m" && name.text == module
     })?;
     let mut rest = args[module + 2..].iter();
     rest.find(|w| matches!(w.text.as_str(), "-e" | "--extract"))?;
@@ -1551,6 +1559,14 @@ pub(crate) fn cpio_line(args: &[shell::Word]) -> Option<(Option<shell::Word>, sh
 /// `ditto -x -k a.zip d`, the flags also in one word (`-xk`). `None` for a copy, for `-c`, and
 /// without `-k`, where it reads cpio, which the hook does not (issue #100).
 pub(crate) fn ditto_zips(args: &[shell::Word]) -> Option<(Vec<&shell::Word>, &shell::Word)> {
+    let (line, zip) = ditto_unpacks(args)?;
+    zip.then_some(line)
+}
+
+/// The archives a `ditto -x` with the arguments `args` unpacks, and where to; and whether they are zips.
+pub(crate) fn ditto_unpacks(
+    args: &[shell::Word],
+) -> Option<((Vec<&shell::Word>, &shell::Word), bool)> {
     /// ditto's options with a value in the next word.
     const VALUED: &[&str] = &["arch", "bom", "lang", "zlibCompressionLevel"];
     let (mut unpacks, mut zip) = (false, false);
@@ -1570,7 +1586,7 @@ pub(crate) fn ditto_zips(args: &[shell::Word]) -> Option<(Vec<&shell::Word>, &sh
         }
     }
     let into = operands.pop()?;
-    (unpacks && zip && !operands.is_empty()).then_some((operands, into))
+    (unpacks && !operands.is_empty()).then_some(((operands, into), zip))
 }
 
 /// The file unzip opens for the archive `path`: `path`, or `path.zip` when only that is there.

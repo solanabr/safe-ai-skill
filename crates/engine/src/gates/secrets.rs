@@ -3154,6 +3154,22 @@ fn unpackings(
     out
 }
 
+/// The folder that `cmd` unpacks an archive or applies a patch in, for any program [`unpacking`] reads, a
+/// `ditto -x` without `-k` and `python3 -m zipfile -e`.
+pub(crate) fn unpacks_into(cmd: &SimpleCommand) -> Option<Word> {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let others = || match cmd.program().as_str() {
+        "ditto" => unpack::ditto_unpacks(args).map(|((_, into), _)| into.clone()),
+        python if python.starts_with("python") => {
+            unpack::module_line(args, "zipfile").map(|(_, into)| into)
+        }
+        _ => None,
+    };
+    unpacking(cmd)
+        .map(|unpacking| unpacking.into)
+        .or_else(others)
+}
+
 /// What `cmd` unpacks: a tar, a pax, a cpio, an unzip, a `ditto -x -k`, `python3 -m tarfile -e`, or a
 /// patch it applies.
 fn unpacking(cmd: &SimpleCommand) -> Option<Unpacking> {

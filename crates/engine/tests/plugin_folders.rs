@@ -329,6 +329,15 @@ fn unpacking_over_the_plugin_is_denied_at_every_tier() {
         format!("unzip a.zip -d {plugins}/marketplaces/stbr"),
         format!("tar xzf a.tgz -C {plugins} cache/stbr"),
         format!("cd {plugins} && patch -p1 < x.patch"),
+        // Every other unpacker.
+        format!("ditto -xk a.zip {plugins}"),
+        format!("ditto -x -k a.zip {plugins}/cache"),
+        format!("ditto -x a.cpio {plugins}"),
+        format!("cd {plugins} && pax -rf a.pax"),
+        format!("cpio -i -D {plugins} < a.cpio"),
+        format!("python3 -m tarfile -e a.tar {plugins}"),
+        format!("python3 -m zipfile -e a.zip {plugins}"),
+        format!("7z x a.7z -o{plugins}/cache"),
     ] {
         for tier in TIERS {
             let v = w.bash(&command, tier);
@@ -336,6 +345,10 @@ fn unpacking_over_the_plugin_is_denied_at_every_tier() {
         }
     }
     for command in [
+        format!("ditto -xk a.zip {plugins}/cache/other"),
+        format!("ditto -ck {plugins} b.zip"),
+        format!("python3 -m zipfile -l {plugins}/a.zip"),
+        format!("python3 -m zipfile -e a.zip {plugins}/cache/other/tool"),
         // Above it: a backup of the home or of the config folder.
         "tar xzf a.tgz -C ~".to_string(),
         "tar xzf ~/.claude/backup.tgz -C ~".to_string(),
@@ -425,6 +438,15 @@ fn a_copy_over_the_plugin_counts_by_what_its_source_holds() {
             assert!(v.is_none(), "{command} at {tier:?}: {v:?}");
         }
     }
+    // Restoring a backup of one's own is for the user to run, and the message says so.
+    let v = w.bash("cp -r all/. ~/.claude/", Tier::Off);
+    let Some(Verdict::Deny(reason)) = v else {
+        panic!("{v:?}")
+    };
+    assert!(
+        reason.contains("a backup of the user's, it is theirs to run"),
+        "{reason}"
+    );
 }
 
 /// A config dir moved elsewhere (`CLAUDE_CONFIG_DIR`) counts as the default one. The path is
