@@ -349,10 +349,16 @@ pub fn rewrite_retired_env_read(dir: &DataDir) -> Result<bool, EngineError> {
     Ok(true)
 }
 
+/// The project key `root` ([`root_key`]) as the user spells the folder: without the prefix a resolved
+/// Windows path has (`\\?\C:\x`).
+pub fn shown_root(root: &str) -> std::borrow::Cow<'_, str> {
+    crate::localfs::without_verbatim(root)
+}
+
 /// A one-line description of `change` for the pending summary and the confirmation echo.
 pub fn summary(change: &Change) -> String {
     let scope = match &change.project {
-        Some(root) => format!("project {root}"),
+        Some(root) => format!("project {}", shown_root(root)),
         None => "all projects".to_string(),
     };
     if change.clear {

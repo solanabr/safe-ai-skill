@@ -99,6 +99,11 @@ fn live_checks_pass_in_the_simulated_session() {
         assert!(ok, "check {check} failed in the simulator:\n{text}");
         let summary = text.lines().last().unwrap_or_default();
         println!("check {check}: {summary}");
+        // The search check needs a ripgrep (Claude Code's own, or one on the `PATH`).
+        if text.contains("no ripgrep") {
+            eprintln!("skip: check {check}: ripgrep missing");
+            continue;
+        }
         assert!(
             summary.contains("PASS"),
             "check {check}: none passed: {summary}"

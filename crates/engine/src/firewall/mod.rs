@@ -423,7 +423,7 @@ fn store_tier(
 fn scope_key(change: &tierstate::Change) -> String {
     match &change.project {
         None => "all projects".to_string(),
-        Some(root) => root.clone(),
+        Some(root) => tierstate::shown_root(root).into_owned(),
     }
 }
 
@@ -431,7 +431,7 @@ fn scope_key(change: &tierstate::Change) -> String {
 fn scope_phrase(change: &tierstate::Change) -> String {
     match &change.project {
         None => "all projects".to_string(),
-        Some(root) => format!("the project at {root}"),
+        Some(root) => format!("the project at {}", tierstate::shown_root(root)),
     }
 }
 

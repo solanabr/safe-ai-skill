@@ -1930,7 +1930,8 @@ mod tests {
             let _ = fs::remove_dir_all(&base);
             fs::create_dir_all(base.join("repo")).unwrap();
             fs::create_dir_all(base.join("home")).unwrap();
-            let base = base.canonicalize().unwrap();
+            // Git opens no path below a resolved Windows one (`\\?\C:\…\home/.gitconfig`).
+            let base = crate::firewall::target::simplified(base.canonicalize().unwrap());
             let fixture = Fixture {
                 root: base.join("repo"),
                 base,

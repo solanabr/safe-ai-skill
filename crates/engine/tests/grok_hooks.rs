@@ -738,7 +738,9 @@ fn captured(name: &str, cwd: &Path, fields: Value) -> Value {
         env!("CARGO_MANIFEST_DIR")
     );
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let cwd = cwd.to_str().unwrap();
+    // As it reads inside a JSON string (`\\` for a `\` of a Windows path).
+    let cwd = serde_json::to_string(cwd).unwrap();
+    let cwd = cwd.trim_matches('"');
     let mut v: Value = serde_json::from_str(&text.replace("<cwd>", cwd)).unwrap();
     for (key, value) in fields.as_object().unwrap() {
         v[key] = value.clone();

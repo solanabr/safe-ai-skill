@@ -34,7 +34,9 @@ impl Env {
         let root = TempDir::outside_home(&format!("fwp-{tag}"));
         // Spelled as the firewall spells it (no Windows verbatim prefix).
         let base = firewall::target::simplified(std::fs::canonicalize(root.path()).unwrap());
+        // A repository of its own: on Windows the folder lies in the checkout the tests are built in.
         let project = base.join("proj");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
         std::fs::create_dir_all(project.join(".claude")).unwrap();
         let data = base.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -175,12 +177,12 @@ fn a_project_raise_names_the_projects_it_was_recorded_for() {
     std::fs::write(e.settings(), "[1]\n").unwrap();
     let v = partial("--project", e.apply(Some(Tier::High), true, 1_000));
     assert_eq!(v["tier_recorded"], "high", "{v}");
-    let scopes = v["tier_scopes"].as_array().cloned().unwrap_or_default();
+    // Spelled as the user spells it (no Windows verbatim prefix), in the list and in the sentence.
+    let project = e.project.to_str().unwrap();
+    assert_eq!(v["tier_scopes"], json!([project]), "{v}");
+    let message = v["message"].as_str().unwrap_or_default();
     assert!(
-        !scopes.is_empty()
-            && scopes
-                .iter()
-                .all(|s| s.as_str().is_some_and(|s| s.contains("proj"))),
+        message.contains(&format!("for the project at {project},")),
         "{v}"
     );
     assert_eq!(e.global(), None, "nothing for all projects");

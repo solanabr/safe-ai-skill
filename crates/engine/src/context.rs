@@ -1948,10 +1948,16 @@ mod tests {
     /// unknown and its keypair unread, as for a file that does not parse.
     #[test]
     fn a_cli_config_nested_too_deep_is_not_parsed() {
+        // An absolute path on the system the test runs on.
+        let key = if cfg!(windows) {
+            "C:/k.json"
+        } else {
+            "/k.json"
+        };
         let nested = |depth: usize| {
             format!(
                 "json_rpc_url: https://api.devnet.solana.com\nwebsocket_url: ''\n\
-                 keypair_path: /k.json\nextra: {{x: {}1{}}}\n",
+                 keypair_path: {key}\nextra: {{x: {}1{}}}\n",
                 "[".repeat(depth - 1),
                 "]".repeat(depth - 1)
             )
@@ -1979,7 +1985,7 @@ mod tests {
         ];
         let argv = Argv::parse(&words);
         fs::write(&file, nested(4)).unwrap();
-        assert_eq!(cli_keypair(&argv, None), Some(PathBuf::from("/k.json")));
+        assert_eq!(cli_keypair(&argv, None), Some(PathBuf::from(key)));
         fs::write(&file, nested(MAX_FLOW_DEPTH + 1)).unwrap();
         assert_eq!(cli_keypair(&argv, None), None);
         let _ = fs::remove_dir_all(&dir);

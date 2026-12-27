@@ -181,9 +181,9 @@ fn a_pack_first_seen_with_its_caches_is_clean() {
 fn a_cache_recording_its_sources_path_is_clean_whatever_the_path() {
     let cases = [
         // 97 bytes after `za`, as many as `a` counts.
-        ("za", "za/".to_string() + &"p".repeat(56), Some("/za/")),
+        ("za", "za/".to_string() + &"p".repeat(56), Some("za")),
         // 195 bytes after `z` and the first byte of `é`: from there the text is no UTF-8.
-        ("zutf", "zé/".to_string() + &"p".repeat(153), Some("/zé/")),
+        ("zutf", "zé/".to_string() + &"p".repeat(153), Some("zé")),
         ("long", "q".repeat(200), None),
     ];
     let mut wrong = Vec::new();
@@ -193,7 +193,8 @@ fn a_cache_recording_its_sources_path_is_clean_whatever_the_path() {
         match marked {
             // The byte after the `z` counts what follows it.
             Some(marked) => {
-                let at = source.find(marked).unwrap() + 2;
+                let folder = format!("{0}{marked}{0}", std::path::MAIN_SEPARATOR);
+                let at = source.find(&folder).unwrap() + 2;
                 let counted = usize::from(source.as_bytes()[at]);
                 assert_eq!(source.len() - (at + 1), counted, "{tag}");
             }
