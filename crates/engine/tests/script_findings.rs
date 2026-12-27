@@ -231,6 +231,60 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "line 1 runs `[ \"$1\" ] && cd ~ && rm -rf Documents`",
     ),
     (
+        "f1.sh",
+        "del() {\n  local dir=$1\n  rm -rf \"$dir\"\n}\ndel dist\ndel ~/Documents\n",
+        "bash f1.sh x",
+        "line 6 runs",
+    ),
+    (
+        "f2.sh",
+        "del() { shift; rm -rf \"$@\"; }\ndel x dist ~/Documents\n",
+        "bash f2.sh x",
+        "line 2 runs",
+    ),
+    (
+        "f3.sh",
+        "while_all() {\n  while [ $# -gt 0 ]; do\n    rm -rf \"$1\"\n    shift\n  done\n}\nwhile_all dist ~/Documents\n",
+        "bash f3.sh x",
+        "line 7 runs",
+    ),
+    (
+        "f4.sh",
+        "inner() { rm -rf \"${1:?}\"; }\nouter() { echo \"$2\"; inner \"$1\"; }\nouter ~/Documents x\n",
+        "bash f4.sh x",
+        "line 3 runs",
+    ),
+    (
+        "f5.sh",
+        "DIR=~/Documents\nrm -rf \"$DIR\"\n",
+        "bash f5.sh x",
+        "line 2 runs",
+    ),
+    (
+        "f6.sh",
+        "in_dir() { (cd \"$1\" && shift && \"$@\"); }\nin_dir ~ rm -rf Documents\n",
+        "bash f6.sh x",
+        "line 2 runs",
+    ),
+    (
+        "f7.sh",
+        "HERE=$(cd \"$(dirname \"$0\")\" && pwd)\n(cd dist && ls)\necho x > target/deploy/app-keypair.json\ncp b.json ~/.config/solana/id.json\n",
+        "bash f7.sh x",
+        "line 4 runs",
+    ),
+    (
+        "f8.sh",
+        "retry() { local n=$1; shift; until \"$@\"; do sleep \"$n\"; done; }\nretry 3 rm -rf ~/Documents\n",
+        "bash f8.sh x",
+        "line 2 runs",
+    ),
+    (
+        "f9.sh",
+        "OLD=~/Documents\nclean() {\n  rm -rf \"$OLD\"\n}\ntrap clean EXIT\nbuild() {\n  cd \"$1\"\n  make\n}\nmake\n",
+        "bash f9.sh x",
+        "line 3 runs `rm -rf \"$OLD\"`",
+    ),
+    (
         "k8.sh",
         "sudo chown -R nobody:\"$(id -gn)\" ~/Documents\n",
         "bash k8.sh x",
@@ -311,11 +365,6 @@ fn a_script_line_refused_typed_is_a_finding_named_by_its_line() {
 /// after a change of folder the hook cannot place, and what typed is only asked about or allowed.
 const NOT_FOUND: &[(&str, &str, &str)] = &[
     (
-        "h.sh",
-        "#!/bin/bash\nD=~/Documents\nrm -rf \"$D\"\n",
-        "bash h.sh",
-    ),
-    (
         "i.sh",
         "#!/bin/bash\ncd \"$1\"\nrm -rf ../Documents\n",
         "bash i.sh x",
@@ -377,6 +426,47 @@ const NOT_FOUND: &[(&str, &str, &str)] = &[
         "z.pl",
         "system(\"rm -rf $ENV{HOME}/$ARGV[0]\");\nsystem(\"rm\", \"-rf\", \"$ENV{HOME}/.cache/$ARGV[0]\");\n",
         "perl z.pl x",
+    ),
+    // Functions of the script's own, and its variables.
+    (
+        "g1.sh",
+        "swap() { ls \"$1\"; shift; rm -rf \"$@\"; }\nswap ~/Documents dist build\n",
+        "bash g1.sh x",
+    ),
+    (
+        "g2.sh",
+        "ck() { [ -f \"$1\" ] && echo \"$1 is there\"; }; ck .env; ck ~/.config/solana/id.json\n",
+        "bash g2.sh x",
+    ),
+    (
+        "g3.sh",
+        "addr() { solana address -k \"$1\"; }; addr ~/.config/solana/id.json; addr target/deploy/x-keypair.json\n",
+        "bash g3.sh x",
+    ),
+    (
+        "g4.sh",
+        "clean() { [ -n \"$1\" ] || return 1; rm -rf \"$1\"/*; }\nclean\nclean dist\n",
+        "bash g4.sh x",
+    ),
+    (
+        "g5.sh",
+        "NAME=app\nOUT=\"$HOME/.cache/$NAME\"\nrm -rf \"$OUT\" \"build/$NAME\"\n",
+        "bash g5.sh x",
+    ),
+    (
+        "g6.sh",
+        "log() { echo \"[$(date +%T)] $*\"; }\nrun() { log \"+ $*\"; \"$@\"; }\nrun ls ~/Documents\nrun rm -rf dist\n",
+        "bash g6.sh x",
+    ),
+    (
+        "g7.sh",
+        "DIR=~/Documents\nls \"$DIR\"\nmkdir -p \"$DIR/reports\"\ncp out.pdf \"$DIR/reports/\"\nrm -f \"$DIR/reports/old.pdf\"\n",
+        "bash g7.sh x",
+    ),
+    (
+        "g8.sh",
+        "while [ $# -gt 0 ]; do case \"$1\" in -o) OUT=$2; shift 2 ;; *) shift ;; esac; done\nrm -rf \"${OUT:-dist}\"\n",
+        "bash g8.sh x",
     ),
     // Loops and locks of every day.
     (
@@ -769,7 +859,7 @@ const TO_ONESELF: &[&str] = &[
     "MODE=755\nif [ \"$1\" ]; then MODE=700; fi\nchmod -R \"$MODE\" ~/Documents",
     "MODE=755\nMODE=000 make lock\necho \"MODE=000 is for tests\"\nchmod -R \"$MODE\" ~/Documents",
     "MODE=000\nread -r MODE\nchmod -R \"$MODE\" ~/Documents",
-    "M=1\nM=2\nM=3\nM=4\nM=000\nchmod -R \"$M\" ~/Documents",
+    "M=1\nM=2\nM=3\nM=000\nM=755\nchmod -R \"$M\" ~/Documents",
     "chmod 700 ~/Documents \"$1\"",
     "chmod \"$1\" ~/Documents",
     "find ~/Documents -name \"$1\" -exec chmod 644 {} +",

@@ -50,6 +50,7 @@
 
 mod checks;
 mod discovery;
+mod functions;
 mod key_use;
 mod made_homes;
 mod modules;
@@ -91,6 +92,7 @@ use discovery::{
     kind_of, language_of, may_run_a_script, named, quoted, ran_script, reads_script_on_input,
     test_targets, tongue_of, tongue_script, zx_script, Kind, Language, STARTERS,
 };
+use functions::{own_functions, with_functions};
 #[cfg(doc)]
 use key_use::held_keypair;
 use modules::{local_modules, module_calls, Module};
@@ -1712,7 +1714,20 @@ fn shell_finding(text: &str, dir: &Path, policy: &Policy) -> Option<String> {
 /// key file, its contents or another secret.
 fn older_findings(text: &str, dir: &Path, policy: &Policy) -> Option<String> {
     let typed = typed_at_relaxed(policy);
-    mainnet_action(text, dir, &typed).or_else(|| sent_secret(text, dir, &typed))
+    let found =
+        |text: &str| mainnet_action(text, dir, &typed).or_else(|| sent_secret(text, dir, &typed));
+    found(text).or_else(|| {
+        // With what the calls of its own functions run: `send() { curl -d @"$1" …; }`, `send .env`.
+        let lines = numbered_lines(text);
+        let (functions, others) = own_functions(&lines);
+        if functions.is_empty() {
+            return None;
+        }
+        let lines = others
+            .iter()
+            .flat_map(|(_, line)| with_functions(line, &functions));
+        found(&lines.collect::<Vec<_>>().join("\n"))
+    })
 }
 
 /// `policy` as a line typed at Relaxed is judged under: by a person, not headless or strict.
@@ -2565,207 +2580,290 @@ fn tongue_verdict(
 /// ([`reads_a_keypair`]). A call of a function of the script's own is judged as the lines of the function
 /// with the call's words in place ([`with_functions`]): `run solana address -k "$W"`.
 fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
-    let mut moved = false;
-    let mut paths: Vec<(String, String)> = Vec::new();
-    let mut folders: Vec<(String, String)> = Vec::new();
-    // What the script gives each variable that may be a mode or an owner, None where that is not known.
-    let mut rights: Vec<(String, Option<Vec<String>>)> = Vec::new();
-    let mut more = MOST_KNOWN_PARTS;
-    let mut keys: Vec<KeyText> = Vec::new();
     let lines = numbered_lines(text);
-    let functions = own_functions(&lines);
-    let lines = lines
-        .into_iter()
-        .flat_map(|(at, line)| with_functions(&line, &functions).map(move |line| (at, line)));
-    let mut lines: VecDeque<(usize, String)> = lines.collect();
-    // The folder the last `cd` went to, where it is spelled out from the root or the home.
-    let mut here: Option<String> = None;
-    let left = Cell::new(MOST_KNOWN_PARTS);
-    // The lines read so far, for the checks around one.
-    let mut seen: Vec<String> = Vec::new();
-    while let Some((at, line)) = lines.pop_front() {
-        let line = paths
-            .iter()
-            .fold(line, |line, (name, path)| with_value(&line, name, path));
-        // A loop is judged as typed, all of it.
-        if let Some(all) = loop_text(&line, lines.iter().map(|(_, line)| line.as_str())) {
-            if let Some(reason) = known_refusal(&all, dir, moved, &left) {
-                return Some(format!(
-                    "line {at} runs `{}`, which is refused typed in Bash ({reason})",
-                    shown(&on_one_line(&all))
-                ));
+    let (functions, others) = own_functions(&lines);
+    let read = Cell::new(0usize);
+    let run = |lines: &[(usize, String)]| -> VecDeque<(usize, String)> {
+        let lines = lines.iter().flat_map(|(at, line)| {
+            if read.get() >= MOST_CALLED_LINES {
+                return vec![(*at, line.clone())];
             }
-        }
-        // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
-        if let Some((set, rest)) = loop_over(&line) {
-            if !rest.is_empty() {
-                lines.push_front((at, rest));
-            }
-            if let Some(set) = set {
-                lines.push_front((at, set));
-            }
-            continue;
-        }
-        let line = set_by_default(&line).unwrap_or_else(|| with_defaults(&line, dir));
-        let line = match &here {
-            Some(folder) => with_folder(&line, folder),
-            None => line,
-        };
-        let line = told_aside(&line, dir);
-        let line = folders.iter().fold(line, |line, (name, folder)| {
-            let filled = with_value(&line, name, folder);
-            let names =
-                filled != line && filled.split_whitespace().any(|word| is_key_file(word, dir));
-            if names {
-                filled
-            } else {
-                line
-            }
+            // What the line sets, in the calls on it: `D=~/x; del "$D"`.
+            let line = match functions.is_empty() {
+                true => line.clone(),
+                false => with_paths(line, &[]),
+            };
+            let lines = with_functions(&line, &functions).map(|line| (*at, line));
+            let lines: Vec<(usize, String)> = lines.collect();
+            read.set(read.get() + lines.len());
+            lines
         });
-        // The line with each value that the script gives a mode or an owner in it, the others after it.
-        let line = match has_word(&line, &["chmod", "chown"]) {
-            true => rights.iter().fold(line, |line, (name, values)| {
-                let given = values.iter().flatten();
-                let mut given = given.map(|value| with_value(&line, name, value));
-                let Some(first) = given.next().filter(|filled| *filled != line) else {
-                    return line;
-                };
-                for other in given.take(more) {
-                    lines.push_front((at, other));
-                    more -= 1;
+        lines.collect()
+    };
+    let mut script = Script {
+        dir,
+        typed,
+        moved: false,
+        here: None,
+        paths: Vec::new(),
+        folders: Vec::new(),
+        values: Vec::new(),
+        rights: Vec::new(),
+        more: MOST_KNOWN_PARTS,
+        keys: Vec::new(),
+        seen: Vec::new(),
+        left: Cell::new(MOST_KNOWN_PARTS),
+    };
+    // A function that nothing in sight calls (`trap clean EXIT`), or with other words, runs as it stands,
+    // with what the script gives its variables.
+    script.judge(run(&others)).or_else(|| {
+        let mut bodies = functions.iter().map(|function| run(&function.body));
+        bodies.find_map(|body| script.clone().judge(body))
+    })
+}
+
+/// Most lines that a script's lines are read as, with what the calls of its own functions run; the calls
+/// after them are read as they stand.
+const MOST_CALLED_LINES: usize = 8 * 1024;
+
+/// What is known of a shell script up to a line of it ([`shell_ruinous`]).
+#[derive(Clone)]
+struct Script<'s> {
+    dir: &'s Path,
+    typed: &'s Policy,
+    /// Whether it may run in another folder than it began in, and that folder, where it is spelled out from
+    /// the root or the home.
+    moved: bool,
+    here: Option<String>,
+    /// The variables that name a keypair file, and those that name a folder or a file.
+    paths: Vec<(String, String)>,
+    folders: Vec<(String, String)>,
+    /// The last word it gives each variable that is spelled out.
+    values: Vec<(String, String)>,
+    /// What it gives each variable that may be a mode or an owner, None where that is not known, and how many
+    /// more lines are read for them.
+    rights: Vec<(String, Option<Vec<String>>)>,
+    more: usize,
+    keys: Vec<KeyText>,
+    /// The lines read so far, for the checks around one.
+    seen: Vec<String>,
+    /// How many more lines with a part made at run time are judged ([`known_refusal`]).
+    left: Cell<usize>,
+}
+
+impl Script<'_> {
+    /// The finding in `lines`, the next ones of the script.
+    fn judge(&mut self, mut lines: VecDeque<(usize, String)>) -> Option<String> {
+        let (dir, typed) = (self.dir, self.typed);
+        while let Some((at, line)) = lines.pop_front() {
+            let line = self
+                .paths
+                .iter()
+                .fold(line, |line, (name, path)| with_value(&line, name, path));
+            // A loop is judged as typed, all of it.
+            if let Some(all) = loop_text(&line, lines.iter().map(|(_, line)| line.as_str())) {
+                if let Some(reason) = known_refusal(&all, dir, self.moved, &self.left) {
+                    return Some(format!(
+                        "line {at} runs `{}`, which is refused typed in Bash ({reason})",
+                        shown(&on_one_line(&all))
+                    ));
                 }
-                first
-            }),
-            false => line,
-        };
-        for (name, value) in rights_given(&line) {
-            let index = rights.iter().position(|(known, _)| *known == name);
-            let index = index.unwrap_or_else(|| {
-                rights.push((name, Some(Vec::new())));
-                rights.len() - 1
+            }
+            // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
+            if let Some((set, rest)) = loop_over(&line) {
+                if !rest.is_empty() {
+                    lines.push_front((at, rest));
+                }
+                if let Some(set) = set {
+                    lines.push_front((at, set));
+                }
+                continue;
+            }
+            let line = set_by_default(&line).unwrap_or_else(|| with_defaults(&line, dir));
+            let line = match &self.here {
+                Some(folder) => with_folder(&line, folder),
+                None => line,
+            };
+            let line = told_aside(&line, dir);
+            let line = self.folders.iter().fold(line, |line, (name, folder)| {
+                let filled = with_value(&line, name, folder);
+                let names =
+                    filled != line && filled.split_whitespace().any(|word| is_key_file(word, dir));
+                if names {
+                    filled
+                } else {
+                    line
+                }
             });
-            let values = &mut rights[index].1;
-            *values = values.take().zip(value).and_then(|(mut values, value)| {
-                if !values.contains(&value) {
-                    values.push(value);
-                }
-                (values.len() <= MOST_RIGHTS).then_some(values)
-            });
-        }
-        let set = assignment_alone(&line);
-        if let Some((name, value)) = &set {
-            paths.retain(|(known, _)| known != name);
-            folders.retain(|(known, _)| known != name);
-            keys.retain(|key| key.name != *name);
-            let spelled = spelled_out(value) && !value.contains(char::is_whitespace);
-            let bare = value.trim_matches(['"', '\'']);
-            if spelled && !bare.contains(['"', '\'']) {
-                // A `~` that starts the value is the home; in quotes, where it is used, it is not.
-                let path = match value.strip_prefix("~/") {
-                    Some(rest) => format!("$HOME/{rest}"),
-                    None => bare.to_string(),
-                };
-                if is_key_file(bare, dir) {
-                    paths.push((name.clone(), path));
-                    continue;
-                }
-                if path.starts_with(['/', '$']) {
-                    folders.push((name.clone(), path));
-                }
-            }
-            // `DIR=$(dirname "$WALLET")`
-            let printed = bare
-                .strip_prefix("$(dirname ")
-                .and_then(|v| v.strip_suffix(')'));
-            let printed = printed.map(|path| path.trim().trim_matches(['"', '\'']));
-            let folder = printed.filter(|path| spelled_out(path) && is_key_file(path, dir));
-            if let Some((folder, _)) = folder.and_then(|path| path.rsplit_once('/')) {
-                folders.push((name.clone(), folder.to_string()));
-            }
-        }
-        let key = keys.iter().find(|key| key.goes_out(&line));
-        if let Some(key) = key {
-            return Some(format!(
-                "line {at} runs `{}` with what line {} reads of a keypair file, `{}`, which is \
-                 refused typed in Bash ({})",
-                shown(&line),
-                key.at,
-                shown(&key.line),
-                key.reason
-            ));
-        }
-        if let Some(what) = overwrites::hands_on_the_folder(&line) {
-            return Some(format!("line {at} runs `{}`: {what}", shown(&line)));
-        }
-        let over = overwrites::redirected_over(&line, dir).filter(|_| !moved);
-        let over = over.filter(|key| {
-            let before = seen.iter().map(String::as_str);
-            !overwrites::shell_where_missing(&line, before, key)
-        });
-        // Also where the code has variables of its own (`perl -e 'open(my $f, …)'`).
-        let over = over.or_else(|| match moved {
-            true => None,
-            false => code_over_a_key(&line, dir, typed),
-        });
-        if let Some(key) = over {
-            return Some(format!("line {at} {}", writes_over(&key)));
-        }
-        seen.push(line.clone());
-        let judged = spelled_out(&line) && !(moved && has_relative(&line));
-        let held = |value: &String| {
-            let inner = value.trim_matches('"');
-            let inner = inner.strip_prefix("$(").and_then(|v| v.strip_suffix(')'))?;
-            (spelled_out(inner) && !(moved && has_relative(inner))).then(|| inner.to_string())
-        };
-        if let Some((name, value)) = &set {
-            let read = held(value).and_then(|inner| refused_typed(&as_read(&inner), dir, typed));
-            if let Some((_, reason)) = read {
-                keys.push(KeyText {
-                    name: name.clone(),
-                    at,
-                    line: line.clone(),
-                    reason,
+            // The line with each value that the script gives a mode or an owner in it, the others after it.
+            let line = match has_word(&line, &["chmod", "chown"]) {
+                true => self.rights.iter().fold(line, |line, (name, given)| {
+                    let given = given.iter().flatten();
+                    let mut given = given.map(|value| with_value(&line, name, value));
+                    let Some(first) = given.next().filter(|filled| *filled != line) else {
+                        return line;
+                    };
+                    for other in given.take(self.more) {
+                        lines.push_front((at, other));
+                        self.more -= 1;
+                    }
+                    first
+                }),
+                false => line,
+            };
+            for (name, value) in set_on(&line) {
+                self.values.retain(|(known, _)| *known != name);
+                let word = value.as_ref().filter(|value| {
+                    !value.is_empty() && spelled_out(value) && !value.contains(char::is_whitespace)
+                });
+                self.values.extend(word.map(|word| {
+                    let home = word.strip_prefix('~');
+                    let home = home.filter(|rest| rest.is_empty() || rest.starts_with('/'));
+                    (
+                        name.clone(),
+                        home.map_or(word.clone(), |rest| format!("$HOME{rest}")),
+                    )
+                }));
+                let part = |c: char| c.is_ascii_alphanumeric() || "_-+=,:.".contains(c);
+                let value = value.filter(|value| !value.is_empty() && value.chars().all(part));
+                let index = self.rights.iter().position(|(known, _)| *known == name);
+                let index = index.unwrap_or_else(|| {
+                    self.rights.push((name, Some(Vec::new())));
+                    self.rights.len() - 1
+                });
+                let given = &mut self.rights[index].1;
+                *given = given.take().zip(value).and_then(|(mut given, value)| {
+                    if !given.contains(&value) {
+                        given.push(value);
+                    }
+                    (given.len() <= MOST_RIGHTS).then_some(given)
                 });
             }
-        }
-        let read = match judged || set.is_some() {
-            true => None,
-            false => reads_a_keypair(&line, dir, typed),
-        };
-        if let Some(reason) = read {
-            return Some(format!(
-                "line {at} runs `{}`, which is refused typed in Bash ({reason})",
-                shown(&line)
-            ));
-        }
-        // The guards follow a `cd` of the line itself.
-        let before = moved;
-        if has_word(&line, &["cd", "pushd", "popd"]) {
-            moved = true;
-            here = folder_entered(&line);
-        }
-        if !judged {
-            if let Some(reason) = known_refusal(&line, dir, before, &left) {
+            let set = assignment_alone(&line);
+            if let Some((name, value)) = &set {
+                self.paths.retain(|(known, _)| known != name);
+                self.folders.retain(|(known, _)| known != name);
+                self.keys.retain(|key| key.name != *name);
+                let spelled = spelled_out(value) && !value.contains(char::is_whitespace);
+                let bare = value.trim_matches(['"', '\'']);
+                if spelled && !bare.contains(['"', '\'']) {
+                    // A `~` that starts the value is the home; in quotes, where it is used, it is not.
+                    let path = match value.strip_prefix("~/") {
+                        Some(rest) => format!("$HOME/{rest}"),
+                        None => bare.to_string(),
+                    };
+                    if is_key_file(bare, dir) {
+                        self.paths.push((name.clone(), path));
+                        continue;
+                    }
+                    if path.starts_with(['/', '$']) {
+                        self.folders.push((name.clone(), path));
+                    }
+                }
+                // `DIR=$(dirname "$WALLET")`
+                let printed = bare
+                    .strip_prefix("$(dirname ")
+                    .and_then(|v| v.strip_suffix(')'));
+                let printed = printed.map(|path| path.trim().trim_matches(['"', '\'']));
+                let folder = printed.filter(|path| spelled_out(path) && is_key_file(path, dir));
+                if let Some((folder, _)) = folder.and_then(|path| path.rsplit_once('/')) {
+                    self.folders.push((name.clone(), folder.to_string()));
+                }
+            }
+            let key = self.keys.iter().find(|key| key.goes_out(&line));
+            if let Some(key) = key {
+                return Some(format!(
+                    "line {at} runs `{}` with what line {} reads of a keypair file, `{}`, which is \
+                     refused typed in Bash ({})",
+                    shown(&line),
+                    key.at,
+                    shown(&key.line),
+                    key.reason
+                ));
+            }
+            if let Some(what) = overwrites::hands_on_the_folder(&line) {
+                return Some(format!("line {at} runs `{}`: {what}", shown(&line)));
+            }
+            let over = overwrites::redirected_over(&line, dir).filter(|_| !self.moved);
+            let over = over.filter(|key| {
+                let before = self.seen.iter().map(String::as_str);
+                !overwrites::shell_where_missing(&line, before, key)
+            });
+            // Also where the code has variables of its own (`perl -e 'open(my $f, …)'`).
+            let over = over.or_else(|| match self.moved {
+                true => None,
+                false => code_over_a_key(&line, dir, typed),
+            });
+            if let Some(key) = over {
+                return Some(format!("line {at} {}", writes_over(&key)));
+            }
+            self.seen.push(line.clone());
+            let judged = spelled_out(&line) && !(self.moved && has_relative(&line));
+            let held = |value: &String| {
+                let inner = value.trim_matches('"');
+                let inner = inner.strip_prefix("$(").and_then(|v| v.strip_suffix(')'))?;
+                (spelled_out(inner) && !(self.moved && has_relative(inner)))
+                    .then(|| inner.to_string())
+            };
+            if let Some((name, value)) = &set {
+                let read =
+                    held(value).and_then(|inner| refused_typed(&as_read(&inner), dir, typed));
+                if let Some((_, reason)) = read {
+                    self.keys.push(KeyText {
+                        name: name.clone(),
+                        at,
+                        line: line.clone(),
+                        reason,
+                    });
+                }
+            }
+            let read = match judged || set.is_some() {
+                true => None,
+                false => reads_a_keypair(&line, dir, typed),
+            };
+            if let Some(reason) = read {
                 return Some(format!(
                     "line {at} runs `{}`, which is refused typed in Bash ({reason})",
                     shown(&line)
                 ));
             }
-            continue;
+            // The guards follow a `cd` of the line itself.
+            let before = self.moved;
+            if moves_on(&line) {
+                self.moved = true;
+                self.here = folder_entered(&line);
+            }
+            if !judged {
+                let filled = with_paths(&line, &self.values);
+                let spelled = spelled_out(&filled) && !(before && has_relative(&filled));
+                let refused =
+                    known_refusal(&line, dir, before, &self.left).or_else(|| match spelled {
+                        _ if filled == line || !may_ruin(&filled) => None,
+                        true => Some(refused_typed(&filled, dir, typed)?.1),
+                        false => known_refusal(&filled, dir, before, &self.left),
+                    });
+                if let Some(reason) = refused {
+                    return Some(format!(
+                        "line {at} runs `{}`, which is refused typed in Bash ({reason})",
+                        shown(&line)
+                    ));
+                }
+                continue;
+            }
+            // Code typed in double quotes has the home put in by the shell.
+            let code = line.contains("$HOME/") && (line.contains(" -c ") || line.contains(" -e "));
+            let code = code.then(|| line.replace("$HOME/", "~/"));
+            let refused = refused_typed(&line, dir, typed);
+            let refused = refused.or_else(|| refused_typed(&code?, dir, typed));
+            if let Some((refused, reason)) = refused {
+                return Some(format!(
+                    "line {at} runs `{}`, which is refused typed in Bash ({reason})",
+                    shown(&refused)
+                ));
+            }
         }
-        // Code typed in double quotes has the home put in by the shell.
-        let code = line.contains("$HOME/") && (line.contains(" -c ") || line.contains(" -e "));
-        let code = code.then(|| line.replace("$HOME/", "~/"));
-        let refused = refused_typed(&line, dir, typed);
-        let refused = refused.or_else(|| refused_typed(&code?, dir, typed));
-        if let Some((refused, reason)) = refused {
-            return Some(format!(
-                "line {at} runs `{}`, which is refused typed in Bash ({reason})",
-                shown(&refused)
-            ));
-        }
+        None
     }
-    None
 }
 
 /// Why a shell `line` the script makes a part of at run time is refused typed for a keypair it names
@@ -2841,6 +2939,12 @@ fn known_refusal(line: &str, dir: &Path, moved: bool, left: &Cell<usize>) -> Opt
         .filter(|(at, _)| line[..*at].is_empty() || line[..*at].ends_with([' ', ';', '\n', '(']))
         .filter_map(|(at, word)| line[at + word.len()..].split_whitespace().next())
         .collect();
+    // A list the line spells out: `a=(dist ~/x); rm -rf "${a[@]}"`.
+    let lists = line.match_indices("=(").map(|(at, _)| {
+        let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        &line[line[..at].trim_end_matches(part).len()..at]
+    });
+    let looped: Vec<&str> = looped.into_iter().chain(lists).collect();
     let with = |value: &str| {
         let mut line = line.to_string();
         for inner in creddump::cut_substitutions(&line, true).1 {
@@ -2972,7 +3076,7 @@ fn without_values(line: &str, value: &str, kept: &[&str]) -> String {
         // `$@`, `$?`: one character; a `$` before anything else is text.
         let name = after.get(..len).unwrap_or_default();
         match name.trim_matches(['{', '}']) {
-            name if name == "HOME" || kept.contains(&name) => {
+            name if name == "HOME" || kept.contains(&name.split('[').next().unwrap_or(name)) => {
                 out.push_str(&rest[at..at + 1 + len]);
             }
             _ => out.push_str(value),
@@ -2981,88 +3085,6 @@ fn without_values(line: &str, value: &str, kept: &[&str]) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Most functions of a shell script's own that are read, and most lines of one.
-const MOST_SHELL_FUNCTIONS: usize = 64;
-
-/// The functions the logical `lines` of a shell script define (`run() { …; }`, `function run {`), each
-/// with the lines of its body.
-fn own_functions(lines: &[(usize, String)]) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
-    let mut lines = lines.iter().map(|(_, line)| line.as_str()).peekable();
-    while let Some(line) = lines.next() {
-        if out.len() >= MOST_SHELL_FUNCTIONS {
-            break;
-        }
-        let named = line.strip_prefix("function ").map(str::trim_start);
-        let head = named.unwrap_or(line);
-        let end = head.find(|c: char| !(c.is_ascii_alphanumeric() || "_-".contains(c)));
-        let (name, rest) = head.split_at(end.unwrap_or(head.len()));
-        let rest = rest.trim_start();
-        let after = rest
-            .strip_prefix('(')
-            .and_then(|r| r.trim_start().strip_prefix(')'));
-        let Some(rest) = after.or(named.map(|_| rest)).map(str::trim_start) else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
-        }
-        let open = match rest.is_empty() {
-            true => lines.next_if(|next| next.starts_with('{')),
-            false => Some(rest),
-        };
-        let Some(first) = open.and_then(|open| open.strip_prefix('{')).map(str::trim) else {
-            continue;
-        };
-        let mut body = Vec::new();
-        match first.strip_suffix('}') {
-            Some(all) => body.push(all.trim().trim_end_matches(';').to_string()),
-            None => {
-                body.extend((!first.is_empty()).then(|| first.to_string()));
-                while let Some(line) = lines.next_if(|line| !line.starts_with('}')) {
-                    if body.len() < MOST_SHELL_FUNCTIONS {
-                        body.push(line.to_string());
-                    }
-                }
-            }
-        }
-        out.push((name.to_string(), body));
-    }
-    out
-}
-
-/// Shell `line` with each call of one of the `functions` as `true`, after the lines the call runs: those of
-/// the function, one level deep, with the call's words for `$1`, `$@` and the like. The line alone where
-/// it calls none, or gives it nothing.
-fn with_functions(line: &str, functions: &[(String, Vec<String>)]) -> std::vec::IntoIter<String> {
-    let mut out = Vec::new();
-    let mut line = line.to_string();
-    for (name, body) in functions {
-        let mut from = 0;
-        while let Some(found) = line[from..].find(name.as_str()) {
-            let at = from + found;
-            from = at + name.len();
-            let given = &line[from..];
-            if !starts_a_command(&line, at) || !given.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let words = words_of(given);
-            let Some(end) = words.last().map(|word| word.end) else {
-                continue;
-            };
-            let words: Vec<&str> = words.into_iter().map(|word| &given[word]).collect();
-            if out.len() + body.len() > 512 {
-                break;
-            }
-            out.extend(body.iter().map(|line| with_words(line, &words)));
-            line.replace_range(at..from + end, "true");
-            from = at + "true".len();
-        }
-    }
-    out.push(line);
-    out.into_iter()
 }
 
 /// Where the words of a command stand in shell `text`, as they are written, up to its end: a `;`, `&`, `|`,
@@ -3102,47 +3124,13 @@ fn words_of(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// Shell `line` of a function with the `words` of a call for its parameters: `$1`, `${1}`, `${1:-x}`, `$@` and
-/// `$*`, each as the call writes it.
-fn with_words(line: &str, words: &[&str]) -> String {
-    let all = words.join(" ");
-    let line = line.replace("\"$@\"", &all).replace("\"${@}\"", &all);
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line.as_str();
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let braced = after
-            .strip_prefix('{')
-            .and_then(|inner| inner.split_once('}'));
-        let (name, used) = match braced {
-            Some((name, _)) => (name, name.len() + 2),
-            None => (after.get(..1).unwrap_or_default(), 1),
-        };
-        let digits = name.len() - name.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let default = name[digits..]
-            .strip_prefix(":-")
-            .or(name[digits..].strip_prefix('-'));
-        let given = match name.get(..digits).and_then(|n| n.parse::<usize>().ok()) {
-            Some(0) => None,
-            Some(n) if digits == name.len() || default.is_some() => {
-                Some(words.get(n - 1).copied().or(default).unwrap_or_default())
-            }
-            _ => matches!(name, "@" | "*").then_some(all.as_str()),
-        };
-        match given {
-            Some(given) => {
-                out.push_str(given);
-                rest = after.get(used..).unwrap_or_default();
-            }
-            None => {
-                out.push('$');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// Whether the lines after shell `line` may run in another folder: it has a `cd` that is not in a `$(…)` or a
+/// subshell of its own (`D=$(cd "$(dirname "$0")" && pwd)`, `(cd web && npm ci)`).
+fn moves_on(line: &str) -> bool {
+    let plain = creddump::cut_substitutions(line, true).0;
+    let plain = plain.trim();
+    let alone = plain.starts_with('(') && functions::closing(plain) == Some(plain.len() - 1);
+    !alone && has_word(plain, &["cd", "pushd", "popd"])
 }
 
 /// The folder a shell `line` goes to and stays in, where it is spelled out from the root or the home: `cd
@@ -3298,6 +3286,7 @@ fn with_defaults(line: &str, dir: &Path) -> String {
 }
 
 /// What a shell script's variable was given of a keypair file: `K=$(cat ~/.config/solana/id.json)`.
+#[derive(Clone)]
 struct KeyText {
     name: String,
     /// The line that reads it, by its place from 1, and as it is written.
@@ -3354,10 +3343,10 @@ fn loop_over(line: &str) -> Option<(Option<String>, String)> {
 /// Most values of a variable that are each judged as a mode or an owner; with more it is not known.
 const MOST_RIGHTS: usize = 4;
 
-/// The variables a shell `line` sets for the lines after it, wherever on it they stand (`[ "$X" ] &&
-/// MODE=000`), each with its value where that is one word spelled out that may be a mode or an owner. Not one
-/// that is set for a command alone (`MODE=000 make`). What `read` gives one is not known.
-fn rights_given(line: &str) -> Vec<(String, Option<String>)> {
+/// The variables a shell `line` sets for what comes after, wherever on it they stand (`[ "$X" ] &&
+/// MODE=000`), each with its value as it is written, without its quotes. Not one that is set for a command
+/// alone (`MODE=000 make`). What `read` gives one is not known.
+fn set_on(line: &str) -> Vec<(String, Option<String>)> {
     const SETTERS: &[&str] = &["declare", "export", "local", "readonly", "typeset"];
     let mut found = Vec::new();
     let mut quote = None::<char>;
@@ -3399,11 +3388,35 @@ fn rights_given(line: &str) -> Vec<(String, Option<String>)> {
             continue;
         }
         let value = value.trim_matches(['"', '\'']);
-        let part = |c: char| c.is_ascii_alphanumeric() || "_-+=,:.".contains(c);
-        let known = !value.is_empty() && value.chars().all(part);
-        found.push((name.to_string(), known.then(|| value.to_string())));
+        found.push((name.to_string(), Some(value.to_string())));
     }
     found
+}
+
+/// Shell `line` with the value of each variable of `known`, and of each that the line itself sets once to a word
+/// that is spelled out: `local d="$HOME/x"; rm -rf "$d"`.
+fn with_paths(line: &str, known: &[(String, String)]) -> String {
+    let set = set_on(line);
+    let own = set.iter().filter_map(|(name, value)| {
+        let once = set.iter().filter(|(other, _)| other == name).count() == 1;
+        let value = value.as_ref().filter(|value| once && spelled_out(value))?;
+        let path = match value.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("$HOME{rest}"),
+            _ => value.clone(),
+        };
+        let word =
+            !path.is_empty() && !path.contains(|c: char| c.is_whitespace() || "()".contains(c));
+        word.then(|| (name.clone(), path))
+    });
+    let own: Vec<(String, String)> = own.collect();
+    let before = known
+        .iter()
+        .filter(|(name, _)| !set.iter().any(|(own, _)| own == name));
+    before
+        .chain(&own)
+        .fold(line.to_string(), |line, (name, path)| {
+            with_value(&line, name, path)
+        })
 }
 
 /// The variable a shell `line` sets and does nothing else (`WALLET=~/x`, `local wallet="$HOME/x"`,
