@@ -90,6 +90,11 @@ fn a_move_away_of_a_protected_folder_is_refused_and_everyday_moves_stay_silent()
         format!("rm -rf {h}/.s$SAS_TEST_UNSET_N"),
         format!("rm -rf {h}/Doc$1"),
         "rm -rf \"$SAS_TEST_UNSET_DIR/$1\"".to_string(),
+        "rm -rf \"/dev$1\"".to_string(),
+        "rm -rf \"/home/$1\"".to_string(),
+        "rm -rf \"$HOME/$1\"".to_string(),
+        "OUT=; rm -rf \"$OUT/usr$1\"".to_string(),
+        "OUT=; F=\"$OUT/usr$1\"; rm -rf \"$F\"".to_string(),
         format!("mv {h}/Doc$SAS_TEST_UNSET_N /tmp/d"),
     ];
     let silent = [
@@ -107,6 +112,14 @@ fn a_move_away_of_a_protected_folder_is_refused_and_everyday_moves_stay_silent()
         "D=\"$SAS_TEST_UNSET_DIR/v$SAS_TEST_UNSET_N\"; rm -rf \"$D\"".to_string(),
         "OUT=dist; rm -rf \"$OUT\"/x".to_string(),
     ];
+    // The name of a system folder with an argument after it is a build folder's own.
+    let named = ["dev", "home", "usr", "var"].into_iter().flat_map(|name| {
+        [
+            format!("rm -rf \"$SAS_TEST_UNSET_DIR/{name}$1\""),
+            format!("F=\"$SAS_TEST_UNSET_DIR/{name}$1\"; rm -rf \"$F\""),
+        ]
+    });
+    let silent: Vec<String> = silent.into_iter().chain(named).collect();
     let mut wrong = Vec::new();
     for (tier, headless) in settings() {
         for command in &refused {

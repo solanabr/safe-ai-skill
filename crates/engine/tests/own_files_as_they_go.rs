@@ -20,6 +20,8 @@ fn world(tag: &str) -> World {
     std::fs::write(claude.join("plugins/app.js.map"), "x\n").unwrap();
     for (link, to) in [
         ("pp", "plugins/data"),
+        ("pg", "plugins"),
+        ("small/pg", "plugins"),
         ("small/p1/k", "plugins/data"),
         ("config", ""),
     ] {
@@ -115,6 +117,10 @@ const TAKES: &[&str] = &[
     "for d in $(fd -H -d 1 plugins ~/.claude); do (cd \"$d\" && rm -rf data); done",
     "for d in $(find -L . -name plugins); do (cd \"$d\" && rm -rf data); done",
     "cd \"$(find ~/.claude -maxdepth 1 -name plugins)\" && rm -rf data",
+    // Through a link of another name: `pg` leads to the plugins' folder.
+    "for d in $(find . -name pg); do (cd \"$d\" && rm -rf data); done",
+    "find . -maxdepth 1 -type l | while read -r d; do (cd \"$d\" && rm -rf data); done",
+    "for d in $(find -L small -maxdepth 1); do (cd \"$d\" && rm -rf data); done",
     "D=$(find ~/.claude -maxdepth 1 -name plugins); cd \"$D\" && rm -rf data",
 ];
 

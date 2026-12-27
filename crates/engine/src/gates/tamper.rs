@@ -2267,8 +2267,10 @@ fn find_deletes_own(
         .map(|(root, kind)| finddelete::Target {
             root: root.clone(),
             whole: true,
-            // The files the folder holds, whether they are there yet or not.
+            // The files the folder holds, whether they are there yet or not. In a project those that are
+            // there: a `find . -name '*.json' -delete` is about the project's own.
             files: match kind {
+                Kind::ProjectState => Vec::new(),
                 Kind::Plugin => [
                     "hooks/hooks.json",
                     ".claude-plugin/plugin.json",
@@ -2291,7 +2293,12 @@ fn find_deletes_own(
     let only_ours = |path: &Path| finddelete::renamed(path, &only_ours);
     let ours = finddelete::once_a_name(|name| names_ours(name, Below::Link, protected));
     let ours = |path: &Path| finddelete::renamed(path, &ours);
+    // A project's `policy.yaml` is judged by what it says ([`decide_bash_writes`]).
+    let project = roots.iter().filter(|(_, kind)| *kind == Kind::ProjectState);
+    let policies: Vec<PathBuf> = project.map(|(dir, _)| dir.join("policy.yaml")).collect();
+    let counts = |_: usize, entry: &Path| !policies.iter().any(|policy| policy == entry);
     let reading = finddelete::Reading {
+        counts: &counts,
         unset_anywhere: false,
         holds: &holds,
         spelled: &|tail| finddelete::names_home_folder(tail, true),
@@ -2325,6 +2332,24 @@ fn find_deletes_own(
             whole: false,
             files: files.collect(),
         });
+    }
+    // At tier Off a project's folder as such does not count: every project may have one ([`own_below`]).
+    if links == Links::There {
+        let goes = |at: &usize| {
+            let (root, kind) = &roots[*at];
+            let folder = [finddelete::Target {
+                root: root.clone(),
+                whole: false,
+                files: Vec::new(),
+            }];
+            let takes = |(line, dir): &(String, Option<PathBuf>)| {
+                finddelete::line_could_delete(line, dir.as_deref(), home, &folder, &reading)
+                    .is_some()
+            };
+            *kind == Kind::ProjectState && lines.iter().any(takes)
+        };
+        let kept = kinds.into_iter().zip(all).filter(|(at, _)| !goes(at));
+        (kinds, all) = kept.unzip();
     }
     let deletes = lines.iter().find_map(|(line, dir)| {
         finddelete::line_could_delete(line, dir.as_deref(), home, &all, &reading)
@@ -2457,6 +2482,14 @@ fn own_and_above(protected: &Protected) -> Vec<PathBuf> {
 /// safe-ai-skill's own `kind` of files.
 fn find_reason(start: &str, kind: Kind, does: &str) -> String {
     let shown: String = start.chars().take(160).collect();
+    if kind == Kind::ProjectState && does == "deletes" {
+        return format!(
+            "safe-ai-skill tamper tripwire: this `find` from `{shown}` deletes or moves the project's own \
+             `.safe-ai-skill` folder, or what is in it, along with the rest: it holds the project's \
+             safe-ai-skill settings, which an agent may not take away. Leave it out with `-not -path \
+             '*/.safe-ai-skill*'`, or ask the user to run the command themselves in their own terminal."
+        );
+    }
     format!(
         "safe-ai-skill tamper tripwire: a `find` from `{shown}` {does} what its name or path \
          filters match, and they could match {}, which an agent may not read or modify. If the \
@@ -5623,20 +5656,68 @@ fn matches_none_there(comps: &[&str], protected: &Protected, names: Names) -> bo
     if !last.contains(GLOB) || !spelled || !folder.is_absolute() || near_own(&folder, protected) {
         return false;
     }
-    let Ok(entries) = crate::localfs::read_dir(&folder) else {
-        return false;
+    let holds_none = |folder: &PathBuf| {
+        let Ok(entries) = crate::localfs::read_dir(folder) else {
+            return false;
+        };
+        let mut entries = entries.take(MAX_BESIDE + 1);
+        let mut seen = 0;
+        let none = entries.all(|entry| {
+            seen += 1;
+            entry.is_ok_and(|entry| {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                let link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+                !could_be(last, &name) || !(link || data_dir(&name))
+            })
+        });
+        none && seen <= MAX_BESIDE
     };
-    let mut entries = entries.take(MAX_BESIDE + 1);
-    let mut seen = 0;
-    let none = entries.all(|entry| {
-        seen += 1;
-        entry.is_ok_and(|entry| {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            let link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-            !could_be(last, &name) || !(link || data_dir(&name))
-        })
+    let on_disk = match cfg!(unix) {
+        true => in_any_case(&folder, protected),
+        false => vec![folder],
+    };
+    !on_disk.is_empty() && on_disk.iter().all(holds_none)
+}
+
+/// The folders on disk that `folder`, a path in lower case, spells: on Linux `~/Dev` and `~/dev` are two. None
+/// where one of them is in a folder with too many entries to look at. The home, the session's folder and the
+/// projects are known as they are spelled, so it looks below the nearest of them.
+fn in_any_case(folder: &Path, protected: &Protected) -> Vec<PathBuf> {
+    let known = protected.home.iter().chain(&protected.session_cwd);
+    let known = known.chain(&protected.projects).filter_map(|from| {
+        let lower = PathBuf::from(from.to_string_lossy().to_lowercase());
+        let below = folder.strip_prefix(lower).ok()?.to_path_buf();
+        Some((from.clone(), below))
     });
-    none && seen <= MAX_BESIDE
+    let from = known.min_by_key(|(_, below)| below.components().count());
+    let (from, below) = from.unwrap_or_else(|| (PathBuf::from("/"), folder.to_path_buf()));
+    let mut found = vec![from];
+    let parts = below.components().filter_map(|part| match part {
+        Component::Normal(name) => Some(name.to_string_lossy()),
+        _ => None,
+    });
+    for part in parts {
+        let mut next = Vec::new();
+        for above in found {
+            let Ok(entries) = crate::localfs::read_dir(&above) else {
+                // One that can be entered but not listed.
+                next.extend(Some(above.join(&*part)).filter(|path| crate::localfs::is_dir(path)));
+                continue;
+            };
+            let names: Vec<_> = entries.flatten().take(MAX_BESIDE + 1).collect();
+            if names.len() > MAX_BESIDE {
+                return Vec::new();
+            }
+            let same = names.iter().map(|entry| entry.file_name());
+            let same = same.filter(|name| name.to_string_lossy().to_lowercase() == part);
+            next.extend(
+                same.map(|name| above.join(name))
+                    .filter(|path| crate::localfs::is_dir(path)),
+            );
+        }
+        found = next;
+    }
+    found
 }
 
 /// Most entries of a folder that a pattern is compared with ([`matches_none_there`]).
@@ -7014,13 +7095,14 @@ fn expands_to(pattern: &str, path: &str, dots: bool) -> bool {
 }
 
 /// The surfaces `touch` reaches: its own paths, glob matches against `known`, and for a delete
-/// the existing surfaces below it.
+/// the existing surfaces below it, but for those that a finder `leaves` ([`found::leaves`]).
 fn surface_targets(
     touch: &Touch,
     known: &[PathBuf],
     cwd: &Path,
     homes: &ConfigHomes,
     dots: bool,
+    leaves: &dyn Fn(&Path) -> bool,
 ) -> Vec<Surface> {
     let mut out = Vec::new();
     let delete = matches!(touch.op, Op::Delete | Op::Find(_));
@@ -7067,7 +7149,8 @@ fn surface_targets(
             for k in known {
                 let kk = normalize_path(&k.to_string_lossy());
                 let below = kk.strip_prefix(&prefix).filter(|below| named(below));
-                if below.is_some() && crate::localfs::exists(k) {
+                let left = || matches!(touch.op, Op::Find(_)) && leaves(k);
+                if below.is_some() && crate::localfs::exists(k) && !left() {
                     out.extend(surface(&kk, cwd, homes));
                 }
             }
@@ -10008,10 +10091,10 @@ pub fn decide_bash_writes_with(
             None => verdict,
         };
     }
-    if own_only() || matches!(verdict, Some(Verdict::Deny(_))) {
+    if matches!(verdict, Some(Verdict::Deny(_))) {
         return verdict;
     }
-    // A finder takes a settings file the line need not name.
+    // A finder takes a settings file or a project's policy the line need not name.
     match found::rules_go(command, cwd, homes) {
         Some(goes) => stricter(verdict, goes),
         None => verdict,
@@ -10440,6 +10523,7 @@ fn decide_line_writes(
         });
     }
     touches.retain(|touch| !touch.paths.is_empty());
+    let leaves = |path: &Path| found::leaves(command, cwd, homes.home.as_deref(), path);
     for touch in &touches {
         let rc = || rc_line_write(touch, command, cwd, homes, tier);
         if let Some(v) = (!own).then(rc).flatten() {
@@ -10449,7 +10533,7 @@ fn decide_line_writes(
             strictest = stricter(strictest, v);
             continue;
         }
-        let targets = surface_targets(touch, &surfaces, cwd, homes, dots);
+        let targets = surface_targets(touch, &surfaces, cwd, homes, dots, &leaves);
         for s in targets.into_iter().filter(|s| !own || s.is_own()) {
             if let Some(v) = surface_verdict(s, touch, tier) {
                 if matches!(v, Verdict::Deny(_)) {
@@ -10500,7 +10584,7 @@ fn decide_line_writes(
             written: &written,
             elsewhere: &elsewhere,
         };
-        for (path, kind) in touch_targets(touch, &guarded, homes, dots) {
+        for (path, kind) in touch_targets(touch, &guarded, homes, dots, &leaves) {
             if switching && turns_switch_on(kind, &path, touch, &line) {
                 let reason = switch_on_reason(&shown_path(&path, homes), tier);
                 strictest = stricter(strictest, Verdict::Ask(reason));
@@ -11818,12 +11902,14 @@ fn guarded_paths(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
 }
 
 /// The guarded files `touch` reaches: its own paths when they classify, glob matches against
-/// [`guarded_paths`], and for a delete the existing guarded files below it.
+/// [`guarded_paths`], and for a delete the existing guarded files below it, but for those that a finder
+/// `leaves` ([`found::leaves`]).
 fn touch_targets(
     touch: &Touch,
     guarded: &[PathBuf],
     homes: &ConfigHomes,
     dots: bool,
+    leaves: &dyn Fn(&Path) -> bool,
 ) -> Vec<(PathBuf, Guarded)> {
     let mut out = Vec::new();
     let delete = matches!(touch.op, Op::Delete | Op::Find(_));
@@ -11870,7 +11956,8 @@ fn touch_targets(
             for g in guarded {
                 let gk = normalize_path(&g.to_string_lossy());
                 let below = gk.strip_prefix(&prefix);
-                if below.is_some_and(named) && crate::localfs::exists(g) {
+                let left = || matches!(touch.op, Op::Find(_)) && leaves(g);
+                if below.is_some_and(named) && crate::localfs::exists(g) && !left() {
                     if let Some(kind) = classify(&gk, homes) {
                         out.push((g.clone(), kind));
                     }
@@ -12426,6 +12513,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
         }
+    }
+
+    /// The refusal of a finder that takes a project's folder along says how to leave it out.
+    #[test]
+    fn a_finder_that_takes_the_projects_folder_is_told_how_to_leave_it() {
+        let reason = find_reason(".", Kind::ProjectState, "deletes");
+        for part in ["`.safe-ai-skill` folder", "-not -path '*/.safe-ai-skill*'"] {
+            assert!(reason.contains(part), "{reason}");
+        }
+    }
+
+    /// On Linux two folders may differ in their case alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_found_in_the_case_the_disk_has() {
+        let dir = std::env::temp_dir().join(format!("sas-case-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Work/My-Skill")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let lower = |path: &str| {
+            let path = dir.join(path);
+            PathBuf::from(path.to_string_lossy().to_lowercase())
+        };
+        let protected = Protected {
+            home: Some(dir.clone()),
+            ..Protected::from_env()
+        };
+        let found = |path: &str| in_any_case(&lower(path), &protected);
+        assert_eq!(found("Work/My-Skill"), [dir.join("Work/My-Skill")]);
+        assert_eq!(found("Work/gone"), Vec::<PathBuf>::new());
+        assert_eq!(found(""), std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A `find` that deletes what its name or path filters match at or above safe-ai-skill's own

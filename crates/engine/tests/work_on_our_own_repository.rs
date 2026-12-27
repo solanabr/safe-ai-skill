@@ -101,17 +101,27 @@ fn work_on_our_own_repository_is_silent() {
 #[test]
 fn a_pattern_with_our_name_counts_by_what_the_folder_holds() {
     let w = World::new("own-pattern");
-    for folder in ["dev/safe-skill/bin", "dev/safe-ai-skill/src", "dev/links"] {
+    for folder in [
+        "dev/safe-skill/bin",
+        "dev/safe-ai-skill/src",
+        "dev/links",
+        "Work/My-Skill/safe-ai-skill",
+        "Work/Links",
+    ] {
         std::fs::create_dir_all(w.home.join(folder)).unwrap();
     }
     std::fs::write(w.home.join("dev/safe-skill/bin/safe-ai-skill"), "x\n").unwrap();
     std::os::unix::fs::symlink(&w.data, w.home.join("dev/links/safe-ai-skill-l")).unwrap();
+    std::os::unix::fs::symlink(&w.data, w.home.join("Work/Links/safe-ai-skill-l")).unwrap();
     let quiet = [
         "ls ~/dev/safe-skill/*safe-ai-skill*",
         "ls -d ~/dev/*safe-ai-skill*",
         "find ~/dev/safe-skill -maxdepth 4 -name '*safe-ai-skill*'",
         "cd ~/dev/safe-skill && find . -maxdepth 4 -type f -name '*safe-ai-skill*'",
         "cd ~/dev/safe-skill && ls -la *safe-ai-skill*",
+        // Linux keeps the case of a folder's name.
+        "ls ~/Work/My-Skill/*safe-ai-skill*",
+        "cd ~/Work/My-Skill && ls -la *safe-ai-skill*",
     ]
     .map(Call::bash);
     w.assert_silent(&quiet);
@@ -122,6 +132,7 @@ fn a_pattern_with_our_name_counts_by_what_the_folder_holds() {
         "cp -r ~/.claude/plugins/data/*safe-ai-skill* out",
         "cat ~/dev/links/*safe-ai-skill*/key",
         "cp -RL ~/dev/links/*safe-ai-skill* out",
+        "cp -RL ~/Work/Links/*safe-ai-skill* out",
     ]
     .map(|line| (Call::bash(line), key()));
     w.assert_refused(&rows);

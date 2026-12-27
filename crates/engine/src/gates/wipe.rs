@@ -1145,7 +1145,8 @@ impl Places {
     }
 
     /// [`any_name_texts`], but for a path that starts at `/` only because nothing sets its first variable:
-    /// there a later one is empty too, as in [`readings_of`]. `"$OUT/b$1"` is not `/bin`.
+    /// there a later one is empty too, as in [`readings_of`]. `"$OUT/b$1"` is not `/bin`, and a name with
+    /// such a part in it (`"$OUT/dev$1"`) is one of a folder the line does not show, not `/dev`.
     fn any_names(&self, word: &Word, scope: &Scope) -> Vec<Text> {
         let mut texts = any_name_texts(word, scope);
         if !texts.iter().any(|text| text.rooted_by_nothing) {
@@ -1156,7 +1157,12 @@ impl Places {
             return texts;
         };
         texts.retain(|text| !text.rooted_by_nothing || !starts_a_name(&text.text));
-        texts.extend(read.iter().map(|read| {
+        let named = |part: &str| {
+            let rest = part.replace(UNSET, "");
+            rest != part && rest.contains(char::is_alphanumeric)
+        };
+        let read = read.iter().filter(|read| !read.split('/').any(named));
+        texts.extend(read.map(|read| {
             let text = read.replace(UNSET, "");
             Text {
                 pattern: word.splits && targets::is_pattern(&text),

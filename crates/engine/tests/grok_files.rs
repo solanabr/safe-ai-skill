@@ -52,6 +52,18 @@ impl World {
 
     /// The label `gate` gives a PreToolUse call at `tier`, sent by Grok (`grok`) or Claude Code.
     fn label(&self, gate: &str, tier: Tier, grok: bool, tool: &str, input: Value) -> String {
+        self.told(gate, tier, grok, tool, input).0
+    }
+
+    /// [`Self::label`] with what the gate prints.
+    fn told(
+        &self,
+        gate: &str,
+        tier: Tier,
+        grok: bool,
+        tool: &str,
+        input: Value,
+    ) -> (String, String) {
         let body = if grok {
             json!({
                 "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
@@ -75,7 +87,8 @@ impl World {
             Tier::Relaxed => run,
             tier => run.tier(tier),
         };
-        decision_label(&run.run())
+        let ran = run.run();
+        (decision_label(&ran), ran.stdout)
     }
 
     fn write(&self, tier: Tier, grok: bool, path: &str, content: &str) -> String {
@@ -387,8 +400,9 @@ fn a_relative_write_past_the_followed_cd_depth_is_asked_about() {
             assert_eq!(w.bash(tier, host, &cmd), "ask", "{case} {tail}");
         }
         for tail in ["cat config.toml", "echo y > /tmp/grok-deep-abs.txt"] {
-            let cmd = format!("{deep}{tail}");
-            assert_eq!(w.bash(tier, host, &cmd), "", "{case} {tail}");
+            let input = json!({ "command": format!("{deep}{tail}") });
+            let (label, why) = w.told("gate-bash-secrets", tier, host, "Bash", input);
+            assert_eq!(label, "", "{case} {tail}: {why}");
         }
         let shallow = format!("{}echo y > config.toml", "cd x && ".repeat(20));
         assert_eq!(w.bash(tier, host, &shallow), "", "{case} shallow");

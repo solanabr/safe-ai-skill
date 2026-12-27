@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{
-    ended_words, guarded_paths, holds_rules, lexical_path, line_assignments, read_old,
-    removed_words, rules_go_reason, shown_path, ConfigHomes, Old,
+    ended_words, guarded_paths, holds_rules, judge_content, lexical_path, line_assignments,
+    own_only, read_old, removed_words, rules_go_reason, shown_path, ConfigHomes, Guarded, Old,
 };
 use crate::context::shell::{self, Parsed, SimpleCommand, Word};
 use crate::gate::Verdict;
@@ -24,13 +24,14 @@ use crate::gates::secretpath;
 use crate::gates::targets::{self, Scope};
 use crate::policy::tier::project_root;
 
-/// The ask for a finder of the line `command` that could take a settings file with rules: by its own action,
-/// through an `xargs`, or as the list a loop or a command goes over.
+/// The verdict on a finder of the line `command` that could take a settings file with rules, or a project's
+/// `policy.yaml` that tightens something: by its own action, through an `xargs`, or as the list a loop or a
+/// command goes over.
 pub(super) fn rules_go(command: &str, cwd: &Path, homes: &ConfigHomes) -> Option<Verdict> {
     if !may_list(command) || !may_take(command) {
         return None;
     }
-    let (files, targets) = with_rules(cwd, homes);
+    let (verdicts, targets) = with_rules(cwd, homes);
     if targets.is_empty() {
         return None;
     }
@@ -50,8 +51,67 @@ pub(super) fn rules_go(command: &str, cwd: &Path, homes: &ConfigHomes) -> Option
             .find_map(|(line, dir)| taken(line, dir.as_deref()))
     };
     let found = taken(command, Some(cwd)).or_else(on_lists)?;
-    let reason = rules_go_reason(&shown_path(files.get(found)?, homes));
-    Some(Verdict::Ask(reason))
+    verdicts.get(found).cloned()
+}
+
+/// Whether the finders of the line `command` that delete or move leave `path`, which is there, where it is with
+/// all in it: each picks by name or path, and none could take it (`find . -maxdepth 1 ! -name '.*' -exec mv {} old/
+/// \\;`). What the hook does not know of one counts as taking it.
+pub(super) fn leaves(command: &str, cwd: &Path, home: Option<&Path>, path: &Path) -> bool {
+    let parsed = shell::parse(command);
+    let lists = runs_on_lists(command, cwd, home);
+    let own = |line: &str| {
+        let parsed = shell::parse(line);
+        let mut commands = parsed.commands.iter().enumerate();
+        commands.all(|(at, cmd)| {
+            let finder = Finder::read(cmd);
+            let takes =
+                |finder: &Finder| finder.deletes() || finddelete::feeds_deleter(&parsed, at);
+            finder.filter(takes).is_none_or(|finder| finder.named())
+        })
+    };
+    let handed = |(at, cmd): (usize, &SimpleCommand)| {
+        let looped = loops::loops(&parsed);
+        run_on_lists(&parsed, at, cmd, &looped).len()
+    };
+    let runs: usize = parsed.commands.iter().enumerate().map(handed).sum();
+    // One it could not spell again is not asked about.
+    if runs > lists.len() || !own(command) || !lists.iter().all(|(line, _)| own(line)) {
+        return false;
+    }
+    let Ok(real) = crate::localfs::canonicalize(path) else {
+        return false;
+    };
+    let target = match (
+        crate::localfs::is_dir(&real),
+        real.parent(),
+        real.file_name(),
+    ) {
+        (true, ..) => Target {
+            root: real,
+            whole: true,
+            files: Vec::new(),
+        },
+        (false, Some(folder), Some(name)) => Target {
+            root: folder.to_path_buf(),
+            whole: false,
+            files: vec![name.to_string_lossy().into_owned()],
+        },
+        _ => return false,
+    };
+    // A project's `policy.yaml` is judged by what it says, wherever else its folder is asked about.
+    let policy = target.root.join("policy.yaml");
+    let counts = |_: usize, entry: &Path| !path.ends_with(".safe-ai-skill") || entry != policy;
+    let reading = Reading {
+        counts: &counts,
+        ..Reading::worst()
+    };
+    let taken = |line: &str, dir: Option<&Path>| {
+        let targets = std::slice::from_ref(&target);
+        finddelete::line_could_delete(line, dir, home, targets, &reading).is_some()
+    };
+    let mut lists = lists.iter();
+    !taken(command, Some(cwd)) && !lists.any(|(line, dir)| taken(line, dir.as_deref()))
 }
 
 /// Whether the line may run a finder at all, by its text.
@@ -72,20 +132,26 @@ fn may_take(command: &str) -> bool {
     .any(|name| lower.contains(name))
 }
 
-/// The settings files with rules that a session in `cwd` has: the project's, where the session is and at the
-/// top of its repository, and the user's; and each as a finder's reader takes it.
-fn with_rules(cwd: &Path, homes: &ConfigHomes) -> (Vec<PathBuf>, Vec<Target>) {
+/// The verdict on taking away each settings file with rules that a session in `cwd` has: the project's, where the
+/// session is and at the top of its repository, and the user's; and on the project's `policy.yaml` where it
+/// tightens something. Each with the file as a finder's reader takes it. Of the settings none where only
+/// safe-ai-skill's own files are judged.
+fn with_rules(cwd: &Path, homes: &ConfigHomes) -> (Vec<Verdict>, Vec<Target>) {
     let names = ["settings.json", "settings.local.json"];
-    let top = project_root(cwd).join(".claude");
-    let all = guarded_paths(cwd, homes).into_iter();
-    let all = all.chain(names.map(|name| top.join(name)));
-    let mut files = Vec::new();
+    let top = project_root(cwd);
+    let tops = names.map(|name| top.join(".claude").join(name));
+    let all = guarded_paths(cwd, homes).into_iter().chain(tops);
+    let all = all.chain([top.join(".safe-ai-skill/policy.yaml")]);
+    let mut verdicts = Vec::new();
     let mut targets: Vec<Target> = Vec::new();
     for file in all {
-        let name = file.file_name().and_then(|name| name.to_str());
-        let Some(name) = name.filter(|name| names.contains(name)) else {
+        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
+        let policy = file.ends_with(".safe-ai-skill/policy.yaml");
+        if !policy && (own_only() || !names.contains(&name)) {
+            continue;
+        }
         let folder = file.parent().map(crate::localfs::canonicalize);
         let Some(Ok(root)) = folder else {
             continue;
@@ -95,13 +161,23 @@ fn with_rules(cwd: &Path, homes: &ConfigHomes) -> (Vec<PathBuf>, Vec<Target>) {
             whole: false,
             files: vec![name.to_string()],
         };
-        let rules = || matches!(read_old(Some(&file)), Old::Text(text) if holds_rules(&text));
-        if !targets.contains(&target) && rules() {
+        if targets.contains(&target) {
+            continue;
+        }
+        let Old::Text(text) = read_old(Some(&file)) else {
+            continue;
+        };
+        let shown = shown_path(&file, homes);
+        let verdict = match policy {
+            true => judge_content(Guarded::ProjectPolicy, &shown, &text, "", true),
+            false => holds_rules(&text).then(|| Verdict::Ask(rules_go_reason(&shown))),
+        };
+        if let Some(verdict) = verdict {
             targets.push(target);
-            files.push(file);
+            verdicts.push(verdict);
         }
     }
-    (files, targets)
+    (verdicts, targets)
 }
 
 /// The commands of the line `command` that run on what a finder lists (`rm $(find …)`, a loop over it), each as
@@ -134,7 +210,7 @@ pub(super) fn runs_on_lists(
         places.insert(at, (dir, moved.clone()));
         for (head, run) in run_on_lists(&parsed, at, cmd, &looped) {
             let place = places.get(&head.unwrap_or(at)).cloned();
-            let Some(line) = run.spelled() else {
+            let Some(line) = as_arguments(&run).spelled() else {
                 continue;
             };
             let line = match place.unwrap_or_default() {
@@ -150,6 +226,18 @@ pub(super) fn runs_on_lists(
         }
     });
     found
+}
+
+/// `cmd` with its arguments in quotes where they would read as a word of the shell's own (`find . ! -name x`).
+fn as_arguments(cmd: &SimpleCommand) -> SimpleCommand {
+    let mut words = cmd.words.clone();
+    for word in words.iter_mut().skip(1) {
+        word.quoted |= !word.dynamic && !word.text.contains(['*', '?', '[', '{']);
+    }
+    SimpleCommand {
+        words,
+        ..cmd.clone()
+    }
 }
 
 /// Which of the commands of `parsed` `cmd` is; none for one of a script inside the line.
@@ -366,10 +454,17 @@ fn entered<'s>(
         if !starts.is_some_and(|starts| starts.iter().all(known)) {
             continue;
         }
+        // Links it lists may lead to one under any name.
+        let links = finddelete::links::handings(&finder, &scope, &[], &|_| true).into_iter();
+        let links = links.flat_map(|handing| handing.paths);
+        let led: Vec<PathBuf> = links
+            .filter_map(|link| crate::localfs::canonicalize(link.path).ok())
+            .collect();
         let lists = |(folder, _): &&(PathBuf, PathBuf)| {
             let name = folder.file_name().map(|name| name.to_string_lossy());
             let one = name.map(|name| called(&finder, &name));
-            one.is_some_and(|one| finddelete::takes_folder(&one, &scope, folder, None))
+            led.contains(folder)
+                || one.is_some_and(|one| finddelete::takes_folder(&one, &scope, folder, None))
         };
         let rest = rest.trim_start_matches('/');
         out.extend(
