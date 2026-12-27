@@ -10240,6 +10240,16 @@ fn cp_keeps_given(words: &[&str]) -> bool {
     })
 }
 
+/// Whether a `cp` that keeps a link it is given ([`cp_keeps_given`]) says so on every system: with -a, -P, -d
+/// or -R, not with -r alone.
+pub(crate) fn cp_says_it_keeps(words: &[&str]) -> bool {
+    let options = words.iter().take_while(|w| **w != "--");
+    options.into_iter().any(|word| {
+        matches!(*word, "--archive" | "--no-dereference")
+            || option_letters(word, "St").contains(['a', 'P', 'd', 'R'])
+    })
+}
+
 /// Whether the archiver or copier `program`, with `words` after it, takes what the links inside a
 /// folder it is given lead to: tar with -h, --dereference or -L (not -H, which follows only the
 /// links it is given), also in the old style's first word; zip with -r unless -y or --symlinks. Cp

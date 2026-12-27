@@ -172,6 +172,12 @@ fn a_link_copied_as_the_link_takes_nothing_along() {
         "ln -s ~/.claude app/nl && rsync -a app/nl b/",
         "ln -s ~/.claude app/nl && tar czf b.tgz app/nl",
         "ln -s ~ app/h && cp -a app/h b/",
+        // One that is there before the line.
+        "cp -a hh b/",
+        "cp -R hh b/",
+        "rsync -a hh b/",
+        "tar -czf b.tgz hh",
+        "zip -ry b.zip hh",
     ];
     w.assert_silent(&quiet.map(Call::bash));
     let row = |(line, spelled): (&str, &str)| (Call::bash(line), Call::bash(spelled));
@@ -203,6 +209,11 @@ fn a_link_copied_as_the_link_takes_nothing_along() {
         ),
         ("cp -a hh/ b/", "cp -r ~ b/"),
         ("cp -RL hh b/", "cp -r ~ b/"),
+        ("cp -r hh b/", "cp -r ~ b/"),
+        ("rsync -aL hh b/", "cp -r ~ b/"),
+        ("tar -czhf b.tgz hh", "cp -r ~ b/"),
+        ("tar -czf b.tgz hh/", "cp -r ~ b/"),
+        ("zip -r b.zip hh", "cp -r ~ b/"),
         // And what is then read through the copy of the link is what it leads to.
         (
             "ln -s ~ app/h && cp -a app/h b/ && cat b/h/.zsh_history",

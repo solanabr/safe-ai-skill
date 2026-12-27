@@ -591,15 +591,18 @@ impl Judge<'_> {
         }
         let given: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
         let keeps_links = crate::gates::creddump::keeps_given_links(&program, &given);
+        // `cp -r` alone keeps a link on Linux and follows it on macOS.
+        let says_so = program != "cp" || crate::gates::creddump::cp_says_it_keeps(&given);
         let holds = |w: &&Word| {
-            // Of a link of the line's own that a copy or an archiver takes as the link, nothing it leads to
-            // goes along, unless the word goes into it.
+            // Of a link that a copy or an archiver takes as the link, nothing it leads to goes
+            // along, unless the word goes into it.
             let itself = !w.text.ends_with('/') && !w.text.ends_with("/.");
             let link = |text: &Text| {
                 let made = self.made.borrow();
                 let is_link = |dir: &Option<&Path>| {
                     let path = targets::absolute(&text.text, *dir);
-                    path.is_some_and(|path| made.makes_it(&path))
+                    let there = |path: &Path| says_so && crate::localfs::is_link(path);
+                    path.is_some_and(|path| made.makes_it(&path) || there(&path))
                 };
                 !text.pattern && dirs.iter().all(is_link)
             };
@@ -1908,7 +1911,11 @@ mod tests {
             format!("cd {t}/h && cat .zsh_history"),
             format!("cd {t} && cat h/.zsh_history"),
             // A folder read whole through a link.
-            format!("tar czf {t}/a/home.tgz {t}/h"),
+            format!("tar czhf {t}/a/home.tgz {t}/h"),
+            format!("tar czf {t}/a/home.tgz {t}/h/"),
+            format!("cp -RL {t}/h {t}/a/copy"),
+            format!("cp -a {t}/h/ {t}/a/copy"),
+            format!("cp -r {t}/h {t}/a/copy"),
             format!("grep -r token {t}/h"),
             // From a folder the hook cannot place, by name.
             "cd \"$(cat dir.txt)\" && cat .zsh_history".to_string(),
@@ -1929,6 +1936,10 @@ mod tests {
             "cat src/main.rs".to_string(),
             format!("cat {t}/h/notes.txt"),
             format!("tar czf {t}/a/src.tgz {t}/a"),
+            // The link itself, and nothing it leads to.
+            format!("tar czf {t}/a/home.tgz {t}/h"),
+            format!("cp -a {t}/h {t}/a/copy"),
+            format!("rsync -a {t}/h {t}/a/"),
             "grep -r main src".to_string(),
             "cd \"$(mktemp -d)\" && cat notes.txt".to_string(),
             // A fresh temporary folder holds nothing yet.
