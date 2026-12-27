@@ -15,28 +15,64 @@ const MAX_REPEAT: u32 = 1000;
 /// Most patterns a glob's braces stand for; past them it is not read.
 const MAX_BRACES: usize = 64;
 
+/// Most patterns [`read_once`] keeps.
+const MAX_KEPT: usize = 16;
+
+/// Patterns as they were read, each with whether case aside; `None` for one the reader does not know.
+type Kept<V> = RefCell<Vec<(String, bool, Option<Rc<V>>)>>;
+
+thread_local! {
+    static SHELL: Kept<Vec<Piece>> = const { RefCell::new(Vec::new()) };
+    static BRACES: Kept<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static REGEX: Kept<Regex> = const { RefCell::new(Vec::new()) };
+}
+
+/// `pattern` as `read` reads it, kept for the next name: a finder's tests ask a few patterns of each of
+/// tens of thousands of names.
+fn read_once<V>(
+    kept: &'static std::thread::LocalKey<Kept<V>>,
+    (pattern, fold): (&str, bool),
+    read: impl FnOnce() -> Option<V>,
+) -> Option<Rc<V>> {
+    kept.with_borrow_mut(|kept| {
+        if let Some((_, _, known)) = kept.iter().find(|(p, f, _)| p == pattern && *f == fold) {
+            return known.clone();
+        }
+        let read = read().map(Rc::new);
+        if kept.len() == MAX_KEPT {
+            kept.clear();
+        }
+        kept.push((pattern.to_string(), fold, read.clone()));
+        read
+    })
+}
+
 /// Whether the shell pattern `pattern` matches all of `text`, as `fnmatch(3)` with no flags: `*`
 /// and `?` match any character, `/` and a leading `.` included; `[…]` one of a set (`!` or `^`
 /// first negates it; ranges; `[:class:]`); `\` takes the next character as itself; a `[` that no
 /// `]` closes is itself. With `fold`, case aside. `None` for a set the reader does not know
 /// (`[=a=]`, `[.a.]`, an unknown class).
 pub(super) fn fnmatch(pattern: &str, text: &str, fold: bool) -> Option<bool> {
-    let pieces = LAST_READ.with(|last| {
-        let mut last = last.borrow_mut();
-        if last.0 != pattern {
-            *last = (pattern.to_string(), pieces(pattern).map(Rc::new));
-        }
-        last.1.clone()
-    })?;
+    let pieces = read_once(&SHELL, (pattern, fold), || pieces(pattern))?;
+    // Most names end in something else, and are told by that.
+    let tail = pieces.iter().rev().map_while(|piece| match piece {
+        Piece::Char(c) => Some(*c),
+        _ => None,
+    });
+    if !begins(text.chars().rev(), tail, fold) {
+        return Some(false);
+    }
     let text: Vec<char> = text.chars().collect();
     Some(glob_matches(&pieces, &text, fold))
 }
 
-thread_local! {
-    /// The shell pattern [`fnmatch`] read last, with its pieces: a finder's test asks one of each of tens
-    /// of thousands of names. At first the empty one, which has none.
-    static LAST_READ: RefCell<(String, Option<Rc<Vec<Piece>>>)> =
-        RefCell::new((String::new(), Some(Rc::default())));
+/// Whether `text` begins with the characters `with`, case aside with `fold`.
+fn begins(
+    mut text: impl Iterator<Item = char>,
+    mut with: impl Iterator<Item = char>,
+    fold: bool,
+) -> bool {
+    with.all(|x| text.next().is_some_and(|c| same(x, c, fold)))
 }
 
 /// Whether fd's glob `pattern` (`-g`) could match all of `text`: braces stand for each of their
@@ -44,8 +80,8 @@ thread_local! {
 /// they could match.
 pub(super) fn glob_finds(pattern: &str, text: &str, fold: bool) -> Option<bool> {
     let mut found = false;
-    for each in braces(pattern)? {
-        found |= fnmatch(&each, text, fold)?;
+    for each in read_once(&BRACES, (pattern, fold), || braces(pattern))?.iter() {
+        found |= fnmatch(each, text, fold)?;
     }
     Some(found)
 }
@@ -167,7 +203,11 @@ fn upper(c: char) -> char {
 
 /// Whether `a` and `b` are the same character, case aside with `fold`.
 fn same(a: char, b: char, fold: bool) -> bool {
-    a == b || (fold && lower(a) == lower(b))
+    let folded = || match a.is_ascii() && b.is_ascii() {
+        true => a.eq_ignore_ascii_case(&b),
+        false => lower(a) == lower(b),
+    };
+    a == b || (fold && folded())
 }
 
 /// The pieces of the shell pattern `pattern`; `None` for a set the reader does not know.
@@ -356,30 +396,27 @@ fn braces(pattern: &str) -> Option<Vec<String>> {
 /// anything else (a word boundary, a Unicode class, verbose mode, a pattern too big), which a
 /// caller takes at its worst.
 pub(super) fn regex_finds(pattern: &str, text: &str, fold: bool) -> Option<bool> {
-    let compiled = LAST_COMPILED.with(|last| {
-        let mut last = last.borrow_mut();
-        let known = last.as_ref().filter(|(p, f, _)| p == pattern && *f == fold);
-        if let Some((_, _, known)) = known {
-            return known.clone();
-        }
-        let compiled = compiled(pattern, fold).map(Rc::new);
-        *last = Some((pattern.to_string(), fold, compiled.clone()));
-        compiled
-    })?;
+    let regex = read_once(&REGEX, (pattern, fold), || compiled(pattern, fold))?;
+    let Regex { prog, fold, lead } = &*regex;
+    // Most names do not have what every match begins with.
+    let from = |(at, _)| begins(text[at..].chars(), lead.iter().copied(), *fold);
+    if !lead.is_empty() && !text.char_indices().any(from) {
+        return Some(false);
+    }
     let text: Vec<char> = text.chars().collect();
-    Some(run(&compiled.0, &text, compiled.1))
+    Some(run(prog, &text, *fold))
 }
 
-/// A regular expression's instructions, and whether they match with case aside; `None` for one the reader
-/// does not know.
-type Compiled = Option<Rc<(Vec<Inst>, bool)>>;
-
-thread_local! {
-    /// The expression [`regex_finds`] read last, as [`LAST_READ`] for a shell pattern.
-    static LAST_COMPILED: RefCell<Option<(String, bool, Compiled)>> = const { RefCell::new(None) };
+/// A regular expression, compiled.
+struct Regex {
+    prog: Vec<Inst>,
+    /// It matches with case aside.
+    fold: bool,
+    /// The characters every match begins with.
+    lead: Vec<char>,
 }
 
-fn compiled(pattern: &str, fold: bool) -> Option<(Vec<Inst>, bool)> {
+fn compiled(pattern: &str, fold: bool) -> Option<Regex> {
     let mut parser = Parser {
         chars: pattern.chars().collect(),
         at: 0,
@@ -392,7 +429,17 @@ fn compiled(pattern: &str, fold: bool) -> Option<(Vec<Inst>, bool)> {
     let mut compiler = Compiler::default();
     compiler.emit(&node)?;
     compiler.prog.push(Inst::Match);
-    Some((compiler.prog, parser.fold))
+    let prog = compiler.prog;
+    let lead = prog.iter().skip_while(|inst| matches!(inst, Inst::Start));
+    let lead = lead.map_while(|inst| match inst {
+        Inst::Char(c) => Some(*c),
+        _ => None,
+    });
+    Some(Regex {
+        lead: lead.collect(),
+        fold: parser.fold,
+        prog,
+    })
 }
 
 /// A regular expression, parsed.
@@ -764,40 +811,30 @@ impl Compiler {
 /// time, from each place in turn.
 fn run(prog: &[Inst], text: &[char], fold: bool) -> bool {
     let mut marks = vec![usize::MAX; prog.len()];
-    let mut current: Vec<usize> = Vec::new();
+    let (mut current, mut next, mut stack) = (Vec::new(), Vec::new(), Vec::new());
+    let takes = |pc: usize, c: char| match &prog[pc] {
+        Inst::Char(x) => same(*x, c, fold),
+        Inst::Any => c != '\n',
+        Inst::Set(set) => set.has(c, fold),
+        _ => false,
+    };
     for at in 0..=text.len() {
-        let stamp = at;
         // A match may start here too.
-        if follow(prog, 0, at, text.len(), &mut current, &mut marks, stamp) {
+        let here = (at, text.len());
+        if follow(prog, 0, here, &mut current, &mut marks, &mut stack) {
             return true;
         }
         let Some(&c) = text.get(at) else {
             break;
         };
-        let mut next = Vec::new();
-        let next_stamp = at + 1;
+        next.clear();
+        let after = (at + 1, text.len());
         for &pc in &current {
-            let takes = match &prog[pc] {
-                Inst::Char(x) => same(*x, c, fold),
-                Inst::Any => c != '\n',
-                Inst::Set(set) => set.has(c, fold),
-                _ => false,
-            };
-            if takes
-                && follow(
-                    prog,
-                    pc + 1,
-                    at + 1,
-                    text.len(),
-                    &mut next,
-                    &mut marks,
-                    next_stamp,
-                )
-            {
+            if takes(pc, c) && follow(prog, pc + 1, after, &mut next, &mut marks, &mut stack) {
                 return true;
             }
         }
-        current = next;
+        std::mem::swap(&mut current, &mut next);
     }
     false
 }
@@ -807,21 +844,21 @@ fn run(prog: &[Inst], text: &[char], fold: bool) -> bool {
 fn follow(
     prog: &[Inst],
     pc: usize,
-    at: usize,
-    len: usize,
+    (at, len): (usize, usize),
     list: &mut Vec<usize>,
     marks: &mut [usize],
-    stamp: usize,
+    stack: &mut Vec<usize>,
 ) -> bool {
-    let mut stack = vec![pc];
+    stack.clear();
+    stack.push(pc);
     while let Some(pc) = stack.pop() {
         let Some(mark) = marks.get_mut(pc) else {
             continue;
         };
-        if *mark == stamp {
+        if *mark == at {
             continue;
         }
-        *mark = stamp;
+        *mark = at;
         match prog[pc] {
             Inst::Split(a, b) => {
                 stack.push(b);
@@ -866,6 +903,11 @@ mod tests {
         no("*.bak", "tier.json");
         assert_eq!(fnmatch("TIER.JSON", "tier.json", true), Some(true));
         assert_eq!(fnmatch("[A-Z]ier.json", "tier.json", true), Some(true));
+        yes("*.b?k", "tier.bak");
+        no("*.json", "json");
+        // The Kelvin sign is a `k` with case aside.
+        assert_eq!(fnmatch("*k", "tier\u{212a}", true), Some(true));
+        assert_eq!(fnmatch("*k", "tier\u{212a}", false), Some(false));
         assert_eq!(fnmatch("[[=a=]]", "a", false), None);
         assert_eq!(fnmatch("[[:nope:]]", "a", false), None);
     }
@@ -877,6 +919,23 @@ mod tests {
         assert_eq!(glob_finds("*.{pyc,o}", "tier.json", false), Some(false));
         assert_eq!(braces("x").unwrap(), ["x"]);
         assert!(braces(&"{a,b}".repeat(8)).is_none());
+    }
+
+    /// Each pattern keeps its own answer, with and without case aside, past the most that are kept.
+    #[test]
+    fn patterns_asked_in_turns_keep_their_own_answers() {
+        for _ in 0..2 {
+            for n in 0..MAX_KEPT + 2 {
+                let (name, other) = (format!("A{n}.x"), format!("A{}.x", n + 100));
+                let (glob, regex) = (format!("a{n}.{{x,y}}"), format!("^a{n}\\."));
+                for (fold, found) in [(true, Some(true)), (false, Some(false))] {
+                    assert_eq!(glob_finds(&glob, &name, fold), found);
+                    assert_eq!(regex_finds(&regex, &name, fold), found);
+                    assert_eq!(glob_finds(&glob, &other, fold), Some(false));
+                    assert_eq!(regex_finds(&regex, &other, fold), Some(false));
+                }
+            }
+        }
     }
 
     #[test]
@@ -904,7 +963,12 @@ mod tests {
         no("[0-9]", "tier.json");
         no("^.{10}$", "tier.json");
         no("^(a|b)+$", "tier.json");
+        yes("er+\\.", "tier.json");
+        yes("^^tier", "tier.json");
+        no("^er", "tier.json");
+        no("tier.jsons", "tier.json");
         assert_eq!(regex_finds("TIER", "tier.json", true), Some(true));
+        assert_eq!(regex_finds("k$", "tier\u{212a}", true), Some(true));
         // What the reader does not read is taken at its worst by the caller.
         assert_eq!(regex_finds("\\bkey", "key", false), None);
         assert_eq!(regex_finds("\\p{L}", "a", false), None);

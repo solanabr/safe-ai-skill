@@ -315,10 +315,17 @@ pub(super) fn each(values: Option<&Vec<String>>, test: impl Fn(&str) -> Option<b
     let Some(values) = values.filter(|v| !v.is_empty()) else {
         return Tri::Maybe;
     };
-    let found: Option<Vec<bool>> = values.iter().map(|v| test(v)).collect();
-    match found {
-        Some(found) if found.iter().all(|f| *f) => Tri::Yes,
-        Some(found) if found.iter().all(|f| !*f) => Tri::No,
+    let (mut yes, mut no) = (false, false);
+    for value in values {
+        match test(value) {
+            Some(true) => yes = true,
+            Some(false) => no = true,
+            None => return Tri::Maybe,
+        }
+    }
+    match (yes, no) {
+        (true, false) => Tri::Yes,
+        (false, true) => Tri::No,
         _ => Tri::Maybe,
     }
 }

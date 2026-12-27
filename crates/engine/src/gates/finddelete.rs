@@ -1522,13 +1522,24 @@ impl Ask<'_> {
     /// above it, by a name and at a depth the hook does not know.
     fn through_a_link(&self, at: usize) -> bool {
         let above = self.reading.above;
-        self.reaches_target(&Place::linked_to(&self.targets[at].root), at, above)
-            || self.reaches_target(&Place::anywhere(), at, above)
+        let (linked, anywhere) = (Place::linked_to(&self.targets[at].root), Place::anywhere());
+        // The entries listed below the target are the same from both, and each that counts from the link
+        // does from anywhere, where no depth is asked of it.
+        self.reaches_fixed(&linked, at, above)
+            || match self.asks_of(&anywhere, at) {
+                true => self.reaches_target(&anywhere, at, above),
+                false => self.reaches_listed(&linked, at, above),
+            }
     }
 
     /// Whether the finder could act on a file of the target `at` from `place`; with `twin`, on one by
     /// a name its tests spell ([`Reading::twin`]).
     fn reaches_target(&self, place: &Place, at: usize, twin: Option<Twin>) -> bool {
+        self.reaches_fixed(place, at, twin) || self.reaches_listed(place, at, twin)
+    }
+
+    /// Whether the finder's question is of the target `at` at all from `place`.
+    fn asks_of(&self, place: &Place, at: usize) -> bool {
         let target = &self.targets[at];
         // With no name or path test, it deletes all of a folder: the delete guard's, unless the
         // folder is in the target. A program it runs reads or changes all of it, the target's files
@@ -1537,35 +1548,50 @@ impl Ask<'_> {
         // The delete guard asks about a folder itself ([`takes_one_of`]).
         let itself = !target.whole && target.files.is_empty();
         let elsewhere = !itself && !place.real.starts_with(&target.root);
-        if !self.finder.named && deletes && elsewhere {
-            return false;
-        }
-        let counts = |candidate: &Candidate| {
-            !candidate.listed || (self.reading.counts)(at, &place.real.join(&candidate.rel))
-        };
-        let reached = |candidate: &Candidate| {
-            self.acts_on(place, candidate)
-                && counts(candidate)
-                && twin.is_none_or(|twin| self.spells_name_of(place, candidate, twin))
-        };
-        if candidates(place, target).iter().any(reached) {
-            return true;
-        }
-        let Some((folder, way)) = listed_from(place, target) else {
+        self.finder.named || !deletes || !elsewhere
+    }
+
+    /// [`Ask::reaches_target`] for `candidate`, one below `place`.
+    fn reaches_one(
+        &self,
+        place: &Place,
+        at: usize,
+        twin: Option<Twin>,
+        candidate: &Candidate,
+    ) -> bool {
+        let counts =
+            || !candidate.listed || (self.reading.counts)(at, &place.real.join(&candidate.rel));
+        self.acts_on(place, candidate)
+            && counts()
+            && twin.is_none_or(|twin| self.spells_name_of(place, candidate, twin))
+    }
+
+    /// [`Ask::reaches_target`] for the target's folders and named files ([`candidates`]).
+    fn reaches_fixed(&self, place: &Place, at: usize, twin: Option<Twin>) -> bool {
+        let candidates = || candidates(place, &self.targets[at]).into_iter();
+        self.asks_of(place, at) && candidates().any(|c| self.reaches_one(place, at, twin, &c))
+    }
+
+    /// [`Ask::reaches_target`] for the entries listed below a target all of whose files count
+    /// ([`listed_from`]).
+    fn reaches_listed(&self, place: &Place, at: usize, twin: Option<Twin>) -> bool {
+        let from = listed_from(place, &self.targets[at]).filter(|_| self.asks_of(place, at));
+        let Some((folder, way)) = from else {
             return false;
         };
         let most = self.reading.most;
         let entries = crate::localfs::below_once(folder, most);
         entries.iter().take(most).any(|entry| {
             let name = entry.rel.file_name();
-            reached(&Candidate {
+            let candidate = Candidate {
                 rel: way.join(&entry.rel),
                 name: name.map(|name| name.to_string_lossy().into_owned()),
                 kind: entry.file_type.map_or(FileKind::Unknown, |t| kind_of(&t)),
                 folder: false,
                 listed: true,
                 twin_of: None,
-            })
+            };
+            self.reaches_one(place, at, twin, &candidate)
         })
     }
 
@@ -2090,6 +2116,34 @@ mod tests {
         // The start and the data dir, asked about as where a link leads and as anywhere.
         assert_eq!(reads("find -L many -name '*.pyc' -delete"), 2);
         assert_eq!(reads("find -L many -name '*.log' -exec rm {} +"), 0);
+    }
+
+    /// From a start of many entries, a delete by no name takes what a link in it may lead to, and one by a
+    /// name only where a file has it.
+    #[test]
+    fn a_start_of_many_entries_is_asked_what_a_link_may_reach() {
+        let h = Home::new("links");
+        let many = h.project.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..FEW_ENTRIES {
+            std::fs::write(many.join(n.to_string()), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&h.data.root, many.join("inner")).unwrap();
+        std::fs::write(h.data.root.join("report-1.html"), "").unwrap();
+        for line in [
+            "find -L many -type f -delete",
+            "find -L many -mindepth 2 -type f -delete",
+            "find -L many -name 'report-*' -delete",
+            "fd -L '^report-[0-9]' many -x rm",
+        ] {
+            assert_eq!(h.deletes(line), DATA, "{line}");
+        }
+        for line in [
+            "find -L many -maxdepth 1 -type f -delete",
+            "fd -L '^rep-' many -x rm",
+        ] {
+            assert_eq!(h.deletes(line), None, "{line}");
+        }
     }
 
     /// The branch an action stands in counts, with GNU's comma; a `-delete` before a narrowing test

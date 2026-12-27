@@ -185,6 +185,8 @@ fn a_finder_through_links_in_a_home_of_many_files_is_answered_at_once() {
         "find -L few -name '*.pyc' -exec rm {} +",
         "fd -L '\\.pyc$' many -x rm",
         "find -L many -name '*.pyc' -exec rm {} +",
+        "fd -L -g '*.{pyc,pyo}' many -x rm",
+        "find -L many '(' -name '*.pyc' -o -name '*.pyo' ')' -exec rm {} +",
     ] {
         let time = |_| {
             let start = Instant::now();
