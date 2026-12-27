@@ -4437,6 +4437,7 @@ fn env_check(
     for cmd in commands {
         every_cwd.track(cmd, &[]);
     }
+    let every_cwd = every_cwd.every();
     let paths = |files: &[String]| -> Vec<EnvHit> {
         let files = files.iter();
         files
@@ -5070,7 +5071,7 @@ fn paths_in_code(
     for (c, cmd) in parsed.commands.iter().enumerate() {
         let first = cmd.program();
         dirs.track(cmd, &[]);
-        for dir in dirs.iter().skip(listed.len()) {
+        for dir in dirs.ever.iter().skip(listed.len()) {
             listed.push(CwdNames::read(dir));
         }
         let cwd = listed.as_slice();
@@ -7666,6 +7667,19 @@ struct Cwds {
     moved: bool,
     /// Where each move so far may have left the shell, the line's in order ([`LineFacts::moves`]).
     went: Vec<Vec<PathBuf>>,
+    /// Each move so far that is not over, with what was possible before it.
+    before: Vec<Before>,
+    /// All that was among these at any time, for what is not tied to one command.
+    ever: Vec<PathBuf>,
+}
+
+/// What [`Cwds`] held before a move.
+#[derive(Debug, Clone)]
+struct Before {
+    words: Vec<String>,
+    logical: Vec<PathBuf>,
+    all: Vec<PathBuf>,
+    moved: bool,
 }
 
 impl std::ops::Deref for Cwds {
@@ -7724,6 +7738,38 @@ impl Cwds {
             all: vec![cwd.to_path_buf()],
             moved: false,
             went: Vec::new(),
+            before: Vec::new(),
+            ever: vec![cwd.to_path_buf()],
+        }
+    }
+
+    /// The same with every directory that was among these at any time.
+    fn every(mut self) -> Cwds {
+        self.all.clone_from(&self.ever);
+        self
+    }
+
+    /// Forget the moves that are over when `cmd` runs ([`ended_moves`]): the shell is where it was before.
+    fn come_back(&mut self, cmd: &SimpleCommand) {
+        if self.before.is_empty() {
+            return;
+        }
+        let over = line_facts(|line| {
+            let mut known = line.over.iter().filter(|over| spelled_as(&over.words, cmd));
+            let first = known.next().map(|over| over.moves.clone());
+            known.fold(first.unwrap_or_default(), |mut moves, over| {
+                moves.retain(|old| over.moves.contains(old));
+                moves
+            })
+        });
+        while self
+            .before
+            .last()
+            .is_some_and(|last| over.contains(&last.words))
+        {
+            if let Some(last) = self.before.pop() {
+                (self.logical, self.all, self.moved) = (last.logical, last.all, last.moved);
+            }
         }
     }
 
@@ -7736,6 +7782,7 @@ impl Cwds {
     /// [`Cwds::track`], where a `cd` may also go to each folder `cdpath` lists that holds its target
     /// ([`cdpath_search`]).
     fn track_through(&mut self, cmd: &SimpleCommand, sure: &[String], cdpath: &Cdpath) {
+        self.come_back(cmd);
         // A `cd` leaves the folder it runs in.
         for dir in walked_dirs(cmd) {
             if self.all.len() >= 2 * MAX_CWDS {
@@ -7746,11 +7793,20 @@ impl Cwds {
             }
         }
         let before = self.went.len();
+        let was = is_move(cmd).then(|| Before {
+            words: cmd.words.iter().map(|w| w.text.clone()).collect(),
+            logical: self.logical.clone(),
+            all: self.all.clone(),
+            moved: self.moved,
+        });
         self.follow(cmd, sure, cdpath);
+        self.before.extend(was);
         // One that goes back, or that is not followed, may have left it anywhere so far.
         if is_move(cmd) && self.went.len() == before {
             self.went.push(self.logical.clone());
         }
+        let new = self.all.iter().filter(|dir| !self.ever.contains(dir));
+        self.ever.extend(new.cloned().collect::<Vec<_>>());
     }
 
     /// The move `cmd` as the line has it, when it is the one after those followed so far.
@@ -7775,13 +7831,19 @@ impl Cwds {
         }
         let target = cd_target(cmd);
         // Back to where the shell was: before any `cd` of the line, the folder it was in before the
-        // line, which the line does not say; after one, a folder already among these.
+        // line, which the line does not say; after one, a folder already among these, and where it
+        // surely runs, one that was possible before the last of them.
         if matches!(target, "-" | "~-" | "$OLDPWD" | "${OLDPWD}") {
             let unplaced = PathBuf::from(UNPLACED);
             let first = !std::mem::replace(&mut self.moved, true);
             if first && self.logical.len() < MAX_CWDS && !self.logical.contains(&unplaced) {
                 self.logical.push(unplaced.clone());
                 self.all.push(unplaced);
+            }
+            let sure = self.next_move(cmd).is_some_and(|here| here.back);
+            if let Some(last) = self.before.last().filter(|_| sure) {
+                self.logical.clone_from(&last.logical);
+                self.all.clone_from(&last.all);
             }
             return;
         }
@@ -7883,6 +7945,8 @@ struct Move {
     after: Option<usize>,
     /// It goes into a folder that a `mkdir` before it has made, with no other move between them.
     made: bool,
+    /// It has surely run when any later command does, and no loop runs it again after the last move.
+    back: bool,
 }
 
 /// The moves of the line `parsed`, in order. On a line with a function, or with very many of them, and
@@ -7925,7 +7989,77 @@ fn moves_of(parsed: &shell::Parsed) -> Vec<Move> {
                 .collect(),
             after: after.map(|(nth, _)| nth).filter(|_| known),
             made: known && makes(at, last),
+            back: known
+                && last.is_some_and(|last| !looped(last, at))
+                && (at + 1..parsed.commands.len()).all(|later| parsed.ran_before(at, later)),
         });
+    }
+    out
+}
+
+/// The moves that are over when a command of the line runs ([`ended_moves`]), as they are spelled.
+#[derive(Debug, Clone)]
+struct Over {
+    words: Vec<String>,
+    moves: Vec<Vec<String>>,
+}
+
+/// For each command of the line `parsed`, the moves before it that are over by then: a subshell, a
+/// substitution, a `sh -c`, or a command that is not the last of its pipe made them, and the line's own shell
+/// stays where it was. Not one spelled as another that is not over, nor for a command spelled as one for
+/// which it is not. Nothing is known on a line with a function, or with very many moves.
+fn ended_moves(parsed: &shell::Parsed) -> Vec<Over> {
+    let commands = &parsed.commands;
+    let spelled = |at: usize| -> Vec<String> {
+        let words = commands.get(at).into_iter().flat_map(|cmd| &cmd.words);
+        words.map(|word| word.text.clone()).collect()
+    };
+    let moves = commands.iter().filter(|cmd| is_move(cmd)).count();
+    let many = moves.saturating_mul(commands.len()) > MAX_CD_PAIRS;
+    if moves == 0 || many || !parsed.functions.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Over> = Vec::new();
+    let mut take = |words: Vec<String>, moves: Vec<Vec<String>>| match out
+        .iter_mut()
+        .find(|over| over.words == words)
+    {
+        Some(over) => over.moves.retain(|old| moves.contains(old)),
+        None => out.push(Over { words, moves }),
+    };
+    // The moves of each script the walk is in, and whether what it changes stays after it.
+    let mut open: Vec<(bool, Vec<Vec<String>>)> = vec![(true, Vec::new())];
+    let mut over: Vec<Vec<String>> = Vec::new();
+    let mut ran = vec![false; commands.len()];
+    for step in &parsed.steps {
+        match step {
+            shell::Step::Enter { kept, .. } => open.push((*kept, Vec::new())),
+            shell::Step::Leave => match (open.pop(), open.last_mut()) {
+                (Some((true, moves)), Some((_, around))) => around.extend(moves),
+                (left, _) => over.extend(left.into_iter().flat_map(|(_, moves)| moves)),
+            },
+            shell::Step::Run(at) => {
+                let words = spelled(*at);
+                let live = |old: &Vec<String>| open.iter().any(|(_, moves)| moves.contains(old));
+                let ended = over.iter().filter(|old| !live(old)).cloned();
+                take(words.clone(), ended.collect());
+                if let Some(ran) = ran.get_mut(*at) {
+                    *ran = true;
+                }
+                if commands.get(*at).is_some_and(is_move) {
+                    let on = parsed.streams_of(*at).is_some_and(|s| s.pipes_out);
+                    match open.last_mut().filter(|_| !on) {
+                        Some((_, moves)) => moves.push(words),
+                        None => over.push(words),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // One that a program starts (`find -exec`) has no place of its own in the walk.
+    for at in (0..commands.len()).filter(|at| !ran[*at]) {
+        take(spelled(at), Vec::new());
     }
     out
 }
@@ -7961,7 +8095,7 @@ fn line_cwds(parsed: &shell::Parsed, hook_cwd: &Path, count: usize) -> Cwds {
     for cmd in parsed.commands.iter().take(count) {
         cwds.track(cmd, &[]);
     }
-    cwds
+    cwds.every()
 }
 
 /// `~`, `$HOME`, `${HOME…}`, `$USERPROFILE`, `%USERPROFILE%` at the start of `word` or after
@@ -9067,6 +9201,10 @@ struct LineFacts {
     walked: Vec<Walked>,
     /// Its `cd`s, `pushd`s and `popd`s ([`moves_of`]).
     moves: Vec<Move>,
+    /// Which of them are over when each of its commands runs ([`ended_moves`]).
+    over: Vec<Over>,
+    /// The commands that read a pipe or a file as their input, by their index.
+    fed: Vec<usize>,
     /// Relaxed: an archive whose links the walk could not finish counts nothing there, a known limit,
     /// headless too; at every other setting, and outside a line, it asks.
     quiet_past_caps: bool,
@@ -9109,6 +9247,8 @@ thread_local! {
             names: LineNames::NEW,
             walked: Vec::new(),
             moves: Vec::new(),
+            over: Vec::new(),
+            fed: Vec::new(),
             quiet_past_caps: false,
             asks_everyday: false,
             inner: InnerWalk::NEW,
@@ -9195,16 +9335,13 @@ fn scope_dirs(scope: &crate::gates::targets::Scope<'_>) -> Vec<PathBuf> {
 /// each command of the line spelled as `cmd` is. A word of `cmd` that a check cleared
 /// ([`without_patterns`]) matches any.
 fn walked_dirs(cmd: &SimpleCommand) -> Vec<PathBuf> {
-    let same = |words: &[String]| {
-        words.len() == cmd.words.len()
-            && words
-                .iter()
-                .zip(&cmd.words)
-                .all(|(text, word)| *text == word.text || word.text.is_empty())
-    };
     line_facts(|line| {
         let mut dirs: Vec<PathBuf> = Vec::new();
-        for walked in line.walked.iter().filter(|walked| same(&walked.words)) {
+        for walked in line
+            .walked
+            .iter()
+            .filter(|walked| spelled_as(&walked.words, cmd))
+        {
             for dir in &walked.dirs {
                 if !dirs.contains(dir) {
                     dirs.push(dir.clone());
@@ -9213,6 +9350,13 @@ fn walked_dirs(cmd: &SimpleCommand) -> Vec<PathBuf> {
         }
         dirs
     })
+}
+
+/// Whether `words`, a command of the line, are those of `cmd`, but for the ones a check cleared
+/// ([`without_patterns`]).
+fn spelled_as(words: &[String], cmd: &SimpleCommand) -> bool {
+    let same = |(text, word): (&String, &Word)| *text == word.text || word.text.is_empty();
+    words.len() == cmd.words.len() && words.iter().zip(&cmd.words).all(same)
 }
 
 /// What `f` reads of the line being judged.
@@ -9241,6 +9385,12 @@ impl LineFacts {
             project: Some(cwd.to_path_buf()),
             walked: walked(parsed, start, &names),
             moves: moves_of(parsed),
+            over: ended_moves(parsed),
+            fed: {
+                let fed = |s: &&shell::Streams| s.pipes_in || s.read().next().is_some();
+                let streams = parsed.streams.iter().filter(fed);
+                streams.map(|s| s.command).collect()
+            },
             names,
             quiet_past_caps: false,
             asks_everyday: false,
@@ -9729,7 +9879,10 @@ fn tree_hit(
             Inside::Nothing => None,
         }
     };
-    let roots_cwd = (recursive || grep_family) && paths.is_empty();
+    // `rg` with no path searches its input where it has one.
+    let fed = || line_facts(|line| line.at.is_some_and(|at| line.fed.contains(&at)));
+    let from_input = program == "rg" && !words.contains(&"--files") && fed();
+    let roots_cwd = (recursive || grep_family) && paths.is_empty() && !from_input;
     if roots_cwd {
         if let Some(reach) = cwds.iter().find_map(|c| credpaths::reach(c)) {
             return Some(("(current directory)".to_string(), reach.into()));
