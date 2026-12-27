@@ -13,7 +13,9 @@
 //!
 //! A refused lookup is **unknown, not missing**: it fails with [`io::ErrorKind::Other`] (never
 //! `NotFound`), so callers that fail closed on an unreadable file still do, and [`is_foreign`]
-//! lets a gate pick its unknown-path verdict. Off Windows these are the `std::fs` calls they wrap.
+//! lets a gate pick its unknown-path verdict. A name Windows has no file under (`host:/srv/.env`, the
+//! colon in it) is **missing**, `NotFound` like any other name with nothing there ([`names_nothing`]).
+//! Off Windows these are the `std::fs` calls they wrap.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -60,6 +62,23 @@ fn is_absent(path: &Path) -> bool {
         && !std::env::var_os("HOME").is_some_and(|user| Path::new(&user).starts_with(home))
 }
 
+/// Whether the system's error `code` says that no file can have the name asked for: Windows'
+/// `ERROR_INVALID_NAME` and `ERROR_BAD_PATHNAME`, for a path on another machine or a URL read as one
+/// here (`host:/srv/.env`, `s3://b/.env`). Elsewhere such a name is one like any other.
+fn names_nothing(code: Option<i32>, windows: bool) -> bool {
+    windows && matches!(code, Some(123 | 161))
+}
+
+/// `looked`, with a name no file can have as one that is not there ([`names_nothing`]).
+fn or_missing<T>(looked: io::Result<T>) -> io::Result<T> {
+    looked.map_err(
+        |err| match names_nothing(err.raw_os_error(), cfg!(windows)) {
+            true => io::ErrorKind::NotFound.into(),
+            false => err,
+        },
+    )
+}
+
 /// [`std::fs::canonicalize`], refusing a foreign share. A local spelling that resolves onto a
 /// share (a mapped drive, a symlink) has already reached it, so that share is trusted from then
 /// on and the resolved path can be read like the spelling. An entry of a folder the line has listed,
@@ -79,7 +98,7 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     if let Some(real) = known {
         return Ok(real);
     }
-    let real = std::fs::canonicalize(path)?;
+    let real = or_missing(std::fs::canonicalize(path))?;
     imp::trust(&real);
     LISTINGS.with(|cache| {
         if let Some(line) = cache.borrow_mut().as_mut() {
@@ -98,7 +117,7 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     if is_absent(path) {
         return Err(io::ErrorKind::NotFound.into());
     }
-    std::fs::metadata(path)
+    or_missing(std::fs::metadata(path))
 }
 
 /// [`std::fs::symlink_metadata`], refusing a foreign share.
@@ -110,7 +129,7 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     if is_absent(path) {
         return Err(io::ErrorKind::NotFound.into());
     }
-    std::fs::symlink_metadata(path)
+    or_missing(std::fs::symlink_metadata(path))
 }
 
 /// Whether a link is at `path`, as the line's listing of its folder has it ([`entry_listed`]), else by a
@@ -726,7 +745,7 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     }
     #[cfg(test)]
     DIRS_READ.with(|n| n.set(n.get() + 1));
-    std::fs::read_dir(path)
+    or_missing(std::fs::read_dir(path))
 }
 
 /// [`Path::exists`]: false on a foreign share (callers that must not treat that as missing
@@ -2775,6 +2794,37 @@ mod tests {
         assert!(!is_absent(Path::new("/homes/x")));
         assert!(!is_absent(Path::new("home/x")));
         assert!(!exists(there) || !mac);
+    }
+
+    #[test]
+    fn a_name_no_file_can_have_is_missing() {
+        for (code, windows, missing) in [
+            (Some(123), true, true),
+            (Some(161), true, true),
+            (Some(5), true, false),
+            (None, true, false),
+            (Some(123), false, false),
+        ] {
+            assert_eq!(names_nothing(code, windows), missing, "{code:?} {windows}");
+        }
+        for name in [
+            "host:/srv/.env",
+            "s3://b/app/.env",
+            "HEAD:.env",
+            "web:/app/x",
+        ] {
+            let path = std::env::temp_dir().join(name);
+            let kinds = [
+                metadata(&path).err(),
+                symlink_metadata(&path).err(),
+                canonicalize(&path).err(),
+                read_dir(&path).err(),
+            ];
+            for err in kinds {
+                let kind = err.map(|e| e.kind());
+                assert_eq!(kind, Some(io::ErrorKind::NotFound), "{name}");
+            }
+        }
     }
 
     #[test]
