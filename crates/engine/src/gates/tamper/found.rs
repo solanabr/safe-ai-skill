@@ -11,11 +11,16 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::{guarded_paths, holds_rules, read_old, rules_go_reason, shown_path, ConfigHomes, Old};
+use super::{
+    ended_words, guarded_paths, holds_rules, lexical_path, line_assignments, read_old,
+    removed_words, rules_go_reason, shown_path, ConfigHomes, Old,
+};
 use crate::context::shell::{self, Parsed, SimpleCommand, Word};
 use crate::gate::Verdict;
+use crate::gates::cds::ByCd;
 use crate::gates::finddelete::{self, Finder, Reading, Target};
 use crate::gates::readfrom::loops::{self, Loop, Turn};
+use crate::gates::secretpath;
 use crate::gates::targets::{self, Scope};
 use crate::policy::tier::project_root;
 
@@ -234,6 +239,163 @@ pub(crate) fn run_on_lists(
         out.push((None, finddelete::acting(&finder, &run)));
     }
     out
+}
+
+/// The deletes and moves that the line `command` runs in one of `folders` which a finder on it lists, each as a
+/// line that goes there: `cd ~/.claude/plugins && rm -rf data` for `for d in $(find ~/.claude -name plugins); do
+/// (cd "$d" && rm -rf data); done`.
+pub(super) fn in_listed(
+    command: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    folders: &dyn Fn() -> Vec<PathBuf>,
+) -> Vec<String> {
+    let moves = ["cd ", "chdir ", "pushd "];
+    let moves = moves.iter().any(|name| command.contains(name));
+    let lists = command.contains(['$', '`']) && may_list(command);
+    if !moves || !lists || !may_take(command) {
+        return Vec::new();
+    }
+    let parsed = shell::parse(command);
+    let looped = loops::loops(&parsed);
+    let assigned = line_assignments(&parsed);
+    let real = |folder: PathBuf| Some((crate::localfs::canonicalize(&folder).ok()?, folder));
+    let folders: Vec<(PathBuf, PathBuf)> = folders().into_iter().filter_map(real).collect();
+    let env = |name: &str| std::env::var(name).ok();
+    let root = project_root(cwd);
+    let start = Scope::new(&env, home, Some(&root), cwd, false);
+    let mut lines = Vec::new();
+    let mut ran_in: HashMap<usize, Scope> = HashMap::new();
+    let mut cds: ByCd<Vec<PathBuf>> = ByCd::default();
+    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+        let here = cds.at(scope);
+        let at = number(&parsed, cmd);
+        if let Some(at) = at.filter(|_| !scope.unplaced_dir()) {
+            ran_in.insert(at, scope.clone());
+        }
+        if matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
+            let to = cmd.words.iter().skip(1).find(|w| !w.text.starts_with('-'));
+            let below = to.filter(|w| !w.dynamic && !w.text.starts_with(['/', '~', '$', '`']));
+            let below = below
+                .into_iter()
+                .flat_map(|w| here.iter().map(|dir| dir.join(&w.text)));
+            let mut next: Vec<PathBuf> = below.map(|path| lexical_path(&path)).collect();
+            if let Some(at) = at {
+                let place = |head: Option<usize>| ran_in.get(&head.unwrap_or(at)).cloned();
+                next.extend(entered(
+                    &parsed, at, cmd, &looped, &assigned, &folders, &place,
+                ));
+            }
+            cds.then(next);
+            return;
+        }
+        if here.is_empty() {
+            return;
+        }
+        // What a variable holds the line may say elsewhere, so only the words it spells here count.
+        let spelled = SimpleCommand {
+            words: cmd.words.iter().filter(|w| !w.dynamic).cloned().collect(),
+            ..cmd.clone()
+        };
+        let cmd = &spelled;
+        let finder = || Finder::read(cmd).is_some_and(|finder| finder.deletes());
+        let named = || [removed_words(cmd, false), ended_words(cmd, false)].concat();
+        let relative = |word: &String| !word.starts_with(['/', '~']);
+        let goes = finder() || named().iter().any(relative);
+        let Some(run) = cmd.spelled().filter(|_| goes) else {
+            return;
+        };
+        for dir in &here {
+            let cd = SimpleCommand {
+                words: vec![Word::spelled("cd"), Word::spelled(&dir.to_string_lossy())],
+                ..cmd.clone()
+            };
+            let line = cd.spelled().map(|cd| format!("{cd} && {run}"));
+            lines.extend(line.filter(|line| !lines.contains(line)));
+        }
+    });
+    lines
+}
+
+/// Those of `folders`, each as it is on disk and as given, that the `cd` `cmd`, the command `at` of `parsed`, may
+/// go to as one that a finder lists: by the variable of a loop over it (`for d in $(find …); do (cd "$d" && …)`),
+/// by one the line `assigned` what it prints, or by a substitution, each with what the word says after it (`cd
+/// "$d"/data`). `place` is where the command of that number runs, or this one, where the hook knows it: a finder
+/// that starts in a folder it does not know lists none.
+fn entered<'s>(
+    parsed: &Parsed,
+    at: usize,
+    cmd: &SimpleCommand,
+    looped: &[Loop],
+    assigned: &[(String, String)],
+    folders: &[(PathBuf, PathBuf)],
+    place: &dyn Fn(Option<usize>) -> Option<Scope<'s>>,
+) -> Vec<PathBuf> {
+    let mut args = cmd.words.iter().skip(1);
+    let to = args.find(|word| !word.text.starts_with('-'));
+    let to = to.filter(|word| word.text.starts_with(['$', '`']));
+    let listed = to.and_then(|word| {
+        let by = secretpath::expansion_at(&word.text)?;
+        Some((by, &word.text[by.len()..]))
+    });
+    let plain =
+        |rest: &str| (rest.is_empty() || rest.starts_with('/')) && !rest.contains(['$', '`']);
+    let Some((by, rest)) = listed.filter(|(_, rest)| plain(rest)) else {
+        return Vec::new();
+    };
+    let named = variable(&Word::spelled(by)).and_then(|name| {
+        let mut given = assigned.iter().rev();
+        given.find(|(given, value)| given == name && substituted(value).is_some())
+    });
+    let by = named.map_or(by, |(_, value)| value.as_str());
+    let run = SimpleCommand {
+        words: ["rm", "-rf", by].map(Word::spelled).to_vec(),
+        ..cmd.clone()
+    };
+    let mut out = Vec::new();
+    for (head, finder) in run_on_lists(parsed, at, &run, looped) {
+        let Some(scope) = place(head) else {
+            continue;
+        };
+        let known = |start: &Word| {
+            let texts = scope.texts(start);
+            let filled = |text: &targets::Text| text.empty.is_empty() && text.any.is_empty();
+            !texts.is_empty() && texts.iter().all(filled)
+        };
+        let starts = Finder::read(&finder).map(|finder| finder.start_words());
+        if !starts.is_some_and(|starts| starts.iter().all(known)) {
+            continue;
+        }
+        let lists = |(folder, _): &&(PathBuf, PathBuf)| {
+            let name = folder.file_name().map(|name| name.to_string_lossy());
+            let one = name.map(|name| called(&finder, &name));
+            one.is_some_and(|one| finddelete::takes_folder(&one, &scope, folder, None))
+        };
+        let rest = rest.trim_start_matches('/');
+        out.extend(
+            folders
+                .iter()
+                .filter(lists)
+                .map(|(_, given)| lexical_path(&given.join(rest))),
+        );
+    }
+    out
+}
+
+/// The finder `finder`, which runs a command on what it finds, for what is called `name` alone.
+fn called(finder: &SimpleCommand, name: &str) -> SimpleCommand {
+    let (test, runs) = match finddelete::FDS.contains(&finder.program().as_str()) {
+        true => ("--and", "-x"),
+        false => ("-name", "-exec"),
+    };
+    let mut words = finder.words.clone();
+    let at = words.iter().rposition(|word| word.text == runs);
+    let at = at.unwrap_or(words.len());
+    words.splice(at..at, [test, name].map(Word::spelled));
+    SimpleCommand {
+        words,
+        ..finder.clone()
+    }
 }
 
 /// Commands that open no file they are given: they change the shell, or test a word, or head a loop.

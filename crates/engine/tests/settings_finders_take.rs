@@ -55,6 +55,10 @@ const TAKES: &[&str] = &[
     "for f in $(find . -name '*.json'); do rm \"$f\"; done",
     "rm $(fd -H -e json)",
     "find . -type d -name .claude -exec rm -rf {} +",
+    // In a folder that a finder lists.
+    "for d in $(find ~ -maxdepth 1 -name .claude); do (cd \"$d\" && rm -f settings.json); done",
+    "find . -type d -name .claude | while read -r d; do (cd \"$d\" && mv settings.json ../old/); done",
+    "cd \"$(find . -type d -name .claude)\" && rm settings.json",
 ];
 
 /// Taken too: `-prune` leaves out another folder, does nothing (`-delete`, `-depth`), or may.
@@ -109,6 +113,8 @@ fn what_a_finder_leaves_out_or_only_reads_is_no_question() {
         "find config -name 'set*' -delete",
         "find . -type d -empty -delete",
         "find . -name .DS_Store -delete",
+        "for d in $(find . -type d -name .claude); do (cd \"$d\" && rm -f run.log); done",
+        "for d in $(find . -type d -name config); do (cd \"$d\" && rm -f settings.json); done",
         // It stays.
         "find ~/.claude -name 'set*' -exec cp {} old/ \\;",
         "find . -name '*.json' -exec wc -l {} +",

@@ -496,7 +496,7 @@ pub(super) fn without_text(command: &str) -> String {
     if !readable(&parsed) {
         return command.into_owned();
     }
-    let quiet = quiet_texts(&command, &parsed);
+    let quiet = quiet_texts(&command, &parsed, true);
     let command = without_bodies(&command, &quiet);
     let mut texts: Vec<String> = quiet;
     for cmd in &shell::parse(&command).commands {
@@ -564,10 +564,19 @@ const RUNS_FILES: &[(&[&str], &[&str])] = &[
     (&["crontab", "at", "batch", "launchctl", "systemctl"], &[]),
 ];
 
-/// What a line only writes, prints or passes on as text: a message for `git` or `gh`, code of an
+/// What the line `command` only writes, prints or passes on as text ([`quiet_texts`]), but for code: that may
+/// open or delete a file.
+pub(super) fn only_written(command: &str, parsed: &Parsed) -> Vec<String> {
+    match readable(parsed) {
+        true => quiet_texts(command, parsed, false),
+        false => Vec::new(),
+    }
+}
+
+/// What a line only writes, prints or passes on as text: a message for `git` or `gh`, with `code` that of an
 /// interpreter that starts no program, what `echo`, `printf` or a here-document puts into a file that
 /// the line does not run.
-fn quiet_texts(command: &str, parsed: &Parsed) -> Vec<String> {
+fn quiet_texts(command: &str, parsed: &Parsed, code: bool) -> Vec<String> {
     let line = LineTexts::read(command, parsed, &[]);
     let interpreter = |cmd: &SimpleCommand| {
         let at = shell::interpreter_at(&cmd.words)?;
@@ -586,7 +595,7 @@ fn quiet_texts(command: &str, parsed: &Parsed) -> Vec<String> {
             runs_printed |= matches!(stdin, Stdin::Unread) && !message(cmd) && !passes_on(cmd);
             continue;
         };
-        let quiet = interpreter(cmd).is_some_and(|p| !shell::starts_program_in(&p, text));
+        let quiet = code && interpreter(cmd).is_some_and(|p| !shell::starts_program_in(&p, text));
         if cmd.program() == "tee" {
             files.extend(cmd.words.iter().skip(1).map(|w| w.text.as_str()));
         }
@@ -614,7 +623,7 @@ fn quiet_texts(command: &str, parsed: &Parsed) -> Vec<String> {
         }
     }
     files.retain(|file| may_run(parsed, file));
-    runs_printed |= !files.is_empty() && !is_quiet_code(parsed, &files, &passed);
+    runs_printed |= !files.is_empty() && !(code && is_quiet_code(parsed, &files, &passed));
     if !runs_printed {
         texts.extend(passed);
     }

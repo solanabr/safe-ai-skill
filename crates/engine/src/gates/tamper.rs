@@ -134,6 +134,7 @@ mod codes;
 mod computed;
 pub(crate) mod folders;
 pub(crate) mod found;
+mod listing;
 mod mentions;
 
 pub(in crate::gates) use computed::TEMP_ROOTS;
@@ -775,6 +776,16 @@ fn scan_bash(
         return Err(TooComplex);
     }
     drop(lookups);
+    // What it deletes in a folder of ours that a finder lists, as the line that goes there.
+    let folders = || own_and_above(protected);
+    let home = protected.home.as_deref();
+    let cwd = protected.session_cwd.as_deref();
+    let listed = cwd.map(|cwd| found::in_listed(command, cwd, home, &folders));
+    for line in listed.unwrap_or_default() {
+        if let Some(reason) = scan_bash(&line, protected, budget, links)? {
+            return Ok(Some(reason));
+        }
+    }
     // A run whose arguments the text does not show after the binary, which the parser reads:
     // `echo confirm 1 | xargs safe-ai-skill`.
     if posix.contains(BINARY) {
@@ -1366,6 +1377,11 @@ impl LinkedLine<'_> {
             };
             match (kind, place.guess) {
                 (Kind::HomeDataDir, _) if spells_no_name(&place.path) && lists() => None,
+                (Kind::HomeDataDir, _)
+                    if spells_no_name(&place.path) && listing::word_listed(self.parsed, word) =>
+                {
+                    None
+                }
                 (Kind::HomeDataDir, Some(below)) if !state(&place.path, below) => None,
                 // Names the hook cannot know (`repos/$OWNER/$REPO/releases/latest`) lead to a
                 // project's state only through a part of it spelled out.
@@ -1596,8 +1612,8 @@ fn enters_link(text: &str) -> bool {
 /// The words `cmd` may open a file or a folder by, each with whether it takes it whole: a folder it
 /// reads or writes with all in it ([`folder_operands`]), and any place it writes, whatever its name
 /// ([`written_words`]). Its arguments and the `written` targets of its redirects, the value of a
-/// `name=value` argument that holds a `/` (`dd if=…`), and for typed code the paths it quotes
-/// ([`quoted_paths`]).
+/// `name=value` argument that holds a `/` (`dd if=…`), for typed code the paths it quotes
+/// ([`quoted_paths`]), and what a `sed` script reads or writes.
 fn opened_words(cmd: &SimpleCommand, written: &[&Word]) -> Vec<(Word, bool)> {
     let mut folders = folder_operands(cmd);
     folders.extend(written_words(cmd, written));
@@ -1637,6 +1653,7 @@ fn opened_words(cmd: &SimpleCommand, written: &[&Word]) -> Vec<(Word, bool)> {
         .iter()
         .filter(|f| !args.iter().any(|w| w.text == f.text));
     out.extend(attached.map(|folder| (folder.clone(), true)));
+    out.extend(super::creddump::sed_words(cmd));
     out
 }
 
@@ -2414,6 +2431,26 @@ fn own_roots(protected: &Protected) -> Vec<(PathBuf, Kind)> {
         .filter(|(dir, _)| dir.is_absolute())
         .filter_map(|(dir, kind)| Some((crate::localfs::canonicalize(&dir).ok()?, kind)))
         .collect()
+}
+
+/// Our own folders as given, and those above them down from Claude Code's config folder.
+fn own_and_above(protected: &Protected) -> Vec<PathBuf> {
+    let homes = protected.home.iter().chain(&protected.projects);
+    let own = homes.map(|dir| dir.join(".safe-ai-skill"));
+    let own = own
+        .chain(protected.data.clone())
+        .chain(protected.root.clone());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in own.filter(|root| root.is_absolute()) {
+        let above = root.ancestors().skip(1);
+        let above = above.take_while(|folder| near_own(folder, protected));
+        for folder in std::iter::once(root.as_path()).chain(above) {
+            if !out.iter().any(|known| known == folder) {
+                out.push(folder.to_path_buf());
+            }
+        }
+    }
+    out
 }
 
 /// The reason for a `find` from `start` that `does` (deletes, runs a program on) what could be
@@ -4616,9 +4653,9 @@ fn check_text(
                     // `du -sh ~/.*` lists the home folder.
                     Some(Kind::HomeDataDir)
                         if spells_no_name(candidate)
-                            && *lists.get_or_insert_with(|| {
+                            && (*lists.get_or_insert_with(|| {
                                 super::creddump::only_lists(&shell::parse(text))
-                            }) => {}
+                            }) || listing::only_listed(runs.command, raw)) => {}
                     Some(kind) => return Ok(Some(path_reason(candidate, kind))),
                     None => {}
                 }
@@ -9953,7 +9990,19 @@ pub fn decide_bash_writes_with(
     tier: Tier,
     solana: bool,
 ) -> Option<Verdict> {
-    let verdict = decide_writes(command, cwd, homes, tier, solana);
+    let mut verdict = decide_writes(command, cwd, homes, tier, solana);
+    if matches!(verdict, Some(Verdict::Deny(_))) {
+        return verdict;
+    }
+    // What it deletes in a folder that a finder lists, as the line that goes there.
+    let folders = || config_folders(cwd, homes);
+    for line in found::in_listed(command, cwd, homes.home.as_deref(), &folders) {
+        let there = decide_bash_writes_with(&line, cwd, homes, tier, solana);
+        verdict = match there {
+            Some(there) => stricter(verdict, there),
+            None => verdict,
+        };
+    }
     if own_only() || matches!(verdict, Some(Verdict::Deny(_))) {
         return verdict;
     }
@@ -9962,6 +10011,34 @@ pub fn decide_bash_writes_with(
         Some(goes) => stricter(verdict, goes),
         None => verdict,
     }
+}
+
+/// The folders of Claude Code's that hold settings, its plugins or their data: the user's and the project's.
+fn config_folders(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
+    let user = homes.home.iter().map(|home| home.join(".claude"));
+    let user = user.chain(homes.config_dir.clone());
+    let user = user.flat_map(|root| {
+        ["", "plugins", "plugins/cache", "plugins/data"].map(|below| match below {
+            "" => root.clone(),
+            below => root.join(below),
+        })
+    });
+    let projects = [
+        Some(cwd.to_path_buf()),
+        homes.project_dir.clone(),
+        Some(project_root(cwd)),
+    ];
+    let projects = projects
+        .into_iter()
+        .flatten()
+        .map(|root| root.join(".claude"));
+    let mut out: Vec<PathBuf> = Vec::new();
+    for folder in user.chain(projects) {
+        if !out.contains(&folder) {
+            out.push(folder);
+        }
+    }
+    out
 }
 
 /// [`decide_bash_writes_with`] for what the line names.

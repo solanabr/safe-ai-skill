@@ -60,6 +60,19 @@ const LEAVES: &[&str] = &[
     "for d in $(find ~/.claude/plugins -maxdepth 1 -type d); do [[ -d \"$d\" ]] && export D=\"$d\"; done",
     "cd \"$OUT\" && for f in $(find . -name '*.o'); do rm -f \"$f\"; done",
     "cd \"$OUT\" && rm -f $(find . -name '*.o')",
+    // In a folder that a finder lists, a name counts as below that folder.
+    "cd ~/.claude && rm -rf debug",
+    "for d in $(find ~ -maxdepth 1 -name .claude); do (cd \"$d\" && rm -rf debug); done",
+    "for d in $(find ~/.claude -maxdepth 1 -name plugins); do (cd \"$d\" && ls data); done",
+    "for d in $(find ~/.claude -maxdepth 1 -name plugins); do (cd \"$d\" && ls); rm -rf data; done",
+    "for d in $(find ~ -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data node_modules); done",
+    "for d in $(find . -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data plugins); done",
+    "cd \"$(find . -maxdepth 1 -name src)\" && rm -rf data",
+    "for d in $(find ~ -maxdepth 1 -type d); do n=out; (cd \"$d\" && rm -rf \"$n\"); done",
+    // One that starts in a folder the hook does not know lists none of ours.
+    "for d in $(find \"$OUT\" -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data); done",
+    "for d in $(find \"$(cat d.txt)\" -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data); done",
+    "cd \"$OUT\" && for d in $(find . -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data); done",
 ];
 
 /// Lines that take them.
@@ -92,6 +105,17 @@ const TAKES: &[&str] = &[
     "cd ~/.claude && find . -name plugins | while read -r d; do (cd /tmp && rm -rf \"$d\"); done",
     "cd \"$OUT\" && rm -f $(find . -name tier.json)",
     "for d in $(find ~/.claude/plugins/data -maxdepth 1 -type d); do (cd \"$d\" && rm -f tier.json); done",
+    // By a name below the folder that a finder lists.
+    "for d in $(find ~/.claude -maxdepth 1 -name plugins); do (cd \"$d\" && rm -rf data); done",
+    "for d in $(find ~/.claude -maxdepth 1 -type d); do (cd \"$d\" && rm -rf d*); done",
+    "for d in $(find ~/.claude -maxdepth 1 -name plugins); do (cd \"$d\" && find . -name data -exec rm -rf {} +); done",
+    "find ~/.claude -maxdepth 1 -name plugins | while read -r d; do cd \"$d\" && mv data /tmp/x; done",
+    "for d in $(find ~ -maxdepth 1 -name .claude); do (cd \"$d\"/plugins && rm -rf data); done",
+    "for d in $(find ~ -maxdepth 1 -name .claude); do cd \"$d\" && cd plugins && rm -rf ./data/; done",
+    "for d in $(fd -H -d 1 plugins ~/.claude); do (cd \"$d\" && rm -rf data); done",
+    "for d in $(find -L . -name plugins); do (cd \"$d\" && rm -rf data); done",
+    "cd \"$(find ~/.claude -maxdepth 1 -name plugins)\" && rm -rf data",
+    "D=$(find ~/.claude -maxdepth 1 -name plugins); cd \"$D\" && rm -rf data",
 ];
 
 #[test]
@@ -131,6 +155,10 @@ fn the_start_of_a_name_below_an_unknown_folder_names_nothing() {
         "full=$(git rev-parse HEAD); sed -i.bak \"s/dc53135f6eec/$full/g; s/^\\*\\*As of:\\*\\* 8 May  $/**As of:** 10 May  /\" STATE.md",
         "v=$(cat v.txt); sed \"s/A/$v/g; s/key/id/\" a.txt",
         "P=$(cat p.txt); grep -rn \"$P/key\" src",
+        // A script opens the file it names, whatever that is called.
+        "D=$(cat d.txt); sed \"/x/r $D/notes.txt\" a.txt",
+        "D=$(cat d.txt); sed \"/x/r $D/r1.txt\" a.txt",
+        "D=$(cat d.txt); sed -n \"/key/w $D/keys.txt\" a.txt",
     ]));
     w.assert_silent(&quiet);
     w.assert_off_silent(&quiet);
@@ -140,6 +168,12 @@ fn the_start_of_a_name_below_an_unknown_folder_names_nothing() {
         "cat \"$OUT\"/tier.*".to_string(),
         "cat \"$(cat d.txt)/tier$N\"".to_string(),
         "cat \"$(cat d.txt)/key\"".to_string(),
+        "D=$(cat d.txt); sed \"/x/r $D/tier.json\" a.txt".to_string(),
+        "sed '/x/r '\"$(cat d.txt)\"'/tier.json' a.txt".to_string(),
+        "D=$(cat d.txt); sed -n \"w $D/tier.json\" a.txt".to_string(),
+        "D=$(cat d.txt); sed -i '' -e \"1r $D/grants.json\" a.txt".to_string(),
+        "sed \"r $OUT/tier.json\" a.txt".to_string(),
+        "cd \"$(cat d.txt)\" && sed 'r tier.json' a.txt".to_string(),
         "rm -f \"$OUT/grants$N.json\"".to_string(),
         "cat \"$OUT\"/spend$N.json".to_string(),
         "cat \"$OUT\"/tier.json".to_string(),

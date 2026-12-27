@@ -3664,6 +3664,23 @@ fn sed_files(words: &[&str]) -> Option<Files> {
     Some(files.collect())
 }
 
+/// What [`sed_files`] finds in the scripts of `cmd`, each as a word, with whether the script writes it.
+pub(crate) fn sed_words(cmd: &SimpleCommand) -> Vec<(Word, bool)> {
+    let words: Vec<&str> = cmd.words.iter().map(|word| word.text.as_str()).collect();
+    let named = sed_files(&words).unwrap_or_default().into_iter();
+    let word = |(at, files): (usize, Vec<(String, Use)>)| {
+        let files = files.into_iter();
+        files.map(move |(text, used)| {
+            let word = Word {
+                text,
+                ..cmd.words[at].clone()
+            };
+            (word, matches!(used, Use::Write))
+        })
+    };
+    named.flat_map(word).collect()
+}
+
 /// The file that a command in the line `line` of a `sed` script reads or writes.
 fn sed_file(line: &str) -> Option<(String, Use)> {
     let mut commands = line.match_indices(['r', 'R', 'w', 'W']);
