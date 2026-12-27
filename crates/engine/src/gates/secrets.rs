@@ -9250,7 +9250,10 @@ mod tests {
                 placed.iter().map(|(to, from)| (to, from)),
                 false,
             );
-            let texts = read.iter().map(|path| path.to_string_lossy().into_owned());
+            // On Windows a join puts a `\\` between the parts.
+            let texts = read
+                .iter()
+                .map(|path| path.to_string_lossy().replace('\\', "/"));
             texts.collect()
         };
         let above = [("/p/x", "/p/app"), ("/", "/p/x/dist")];

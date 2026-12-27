@@ -313,6 +313,19 @@ pub(crate) fn could_print(
 /// What a path is called when nothing in it has a guarded name ([`Reading::twin`]).
 pub(crate) type Twin<'a> = &'a dyn Fn(&Path) -> PathBuf;
 
+/// `guarded`, asked once of each name: a finder's reader asks it of every folder on the way to each file.
+pub(crate) fn once_a_name(guarded: impl Fn(&str) -> bool) -> impl Fn(&str) -> bool {
+    let asked = std::cell::RefCell::new(std::collections::HashMap::new());
+    move |name| {
+        if let Some(known) = asked.borrow().get(name) {
+            return *known;
+        }
+        let is = guarded(name);
+        asked.borrow_mut().insert(name.to_string(), is);
+        is
+    }
+}
+
 /// `path` with each name in it that is `guarded` (asked in lowercase) changed to one as long, with the
 /// same extension, that no test spells: a [`Twin`].
 pub(crate) fn renamed(path: &Path, guarded: impl Fn(&str) -> bool) -> PathBuf {

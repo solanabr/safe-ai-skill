@@ -2268,13 +2268,12 @@ fn find_deletes_own(
     let holds = |path: &Path| near_own(path, protected);
     // `fd config` spells the start of `configchange.json`, but a name any project's files have.
     let any_projects = |name: &str| name.starts_with("configchange.");
-    let only_ours = |path: &Path| {
-        finddelete::renamed(path, |name| {
-            names_ours(name, Below::Unset, protected) && !any_projects(name)
-        })
-    };
-    let ours =
-        |path: &Path| finddelete::renamed(path, |name| names_ours(name, Below::Link, protected));
+    let only_ours = finddelete::once_a_name(|name| {
+        names_ours(name, Below::Unset, protected) && !any_projects(name)
+    });
+    let only_ours = |path: &Path| finddelete::renamed(path, &only_ours);
+    let ours = finddelete::once_a_name(|name| names_ours(name, Below::Link, protected));
+    let ours = |path: &Path| finddelete::renamed(path, &ours);
     let reading = finddelete::Reading {
         unset_anywhere: false,
         holds: &holds,

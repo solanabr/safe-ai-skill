@@ -63,7 +63,7 @@ fn is_absent(path: &Path) -> bool {
 /// [`std::fs::canonicalize`], refusing a foreign share. A local spelling that resolves onto a
 /// share (a mapped drive, a symlink) has already reached it, so that share is trusted from then
 /// on and the resolved path can be read like the spelling. An entry of a folder the line has listed,
-/// and no link, is that folder's place with its name ([`entry_listed`]).
+/// and no link, is that folder's place with its name ([`entry_listed`]). Looked up once a line.
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     let path = path.as_ref();
     if is_foreign(path) {
@@ -75,8 +75,17 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     if let Some((false, Some(real))) = entry_listed(path) {
         return Ok(real);
     }
+    let known = LISTINGS.with(|cache| cache.borrow().as_ref()?.real.get(path.as_os_str()).cloned());
+    if let Some(real) = known {
+        return Ok(real);
+    }
     let real = std::fs::canonicalize(path)?;
     imp::trust(&real);
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            line.real.insert(path.into(), real.clone());
+        }
+    });
     Ok(real)
 }
 
@@ -669,6 +678,27 @@ fn folded(parts: std::path::Components<'_>) -> PathBuf {
 /// `path` resolved from its deepest part that is there (links followed), the rest joined as given,
 /// a pattern in it kept. The system bounds the links one lookup follows.
 pub fn resolved_prefix(path: &Path) -> PathBuf {
+    let known = LISTINGS.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()?
+            .prefixes
+            .get(path.as_os_str())
+            .cloned()
+    });
+    if let Some(real) = known {
+        return real;
+    }
+    let real = prefix_looked_up(path);
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            line.prefixes.insert(path.into(), real.clone());
+        }
+    });
+    real
+}
+
+fn prefix_looked_up(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
@@ -935,6 +965,10 @@ struct Entries {
 struct LineListings {
     folders: std::collections::HashMap<PathBuf, Folder>,
     entries: std::collections::HashMap<PathBuf, Rc<Entries>>,
+    /// Where [`canonicalize`] found each path that is there, and what [`resolved_prefix`] made of each, by
+    /// its text: for a file `f` Linux finds nothing at `f/`, though the two compare as the same path.
+    real: std::collections::HashMap<std::ffi::OsString, PathBuf>,
+    prefixes: std::collections::HashMap<std::ffi::OsString, PathBuf>,
     /// What [`program_once`] was told of a program's name on a search path.
     programs: std::collections::HashMap<(String, std::ffi::OsString), bool>,
     /// What [`text_once`] read, by path and limit.
@@ -2044,6 +2078,40 @@ mod tests {
         for name in ["none", "binary", "."] {
             assert_eq!(text(&dir.join(name), 100), None, "{name}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A path is resolved once while a listing lives, and each time where none does; one that is not there is
+    /// looked for again, and one with a slash after a file's name gets its own answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_resolved_once_a_line() {
+        let dir = canonicalize(folder("real-once")).unwrap();
+        for name in ["one", "two"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join("f"), "").unwrap();
+        let link = dir.join("link");
+        let point = |to: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+        };
+        point("one");
+        let slash = canonicalize(dir.join("f/")).ok();
+        {
+            let _listings = Listings::enter();
+            assert_eq!(canonicalize(&link).unwrap(), dir.join("one"));
+            assert_eq!(resolved_prefix(&link.join("x")), dir.join("one/x"));
+            assert!(canonicalize(dir.join("f")).is_ok());
+            assert_eq!(canonicalize(dir.join("f/")).ok(), slash);
+            assert!(canonicalize(dir.join("new")).is_err());
+            point("two");
+            std::fs::write(dir.join("new"), "").unwrap();
+            assert_eq!(canonicalize(&link).unwrap(), dir.join("one"));
+            assert_eq!(resolved_prefix(&link.join("x")), dir.join("one/x"));
+            assert!(canonicalize(dir.join("new")).is_ok());
+        }
+        assert_eq!(canonicalize(&link).unwrap(), dir.join("two"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -219,6 +219,12 @@ fn unresolved_program_word(word: &shell::Word) -> bool {
 /// Shell glob match of `text` against `pattern` (`*`, `?`, `[…]` with ranges and `!`/`^`
 /// negation; everything else literal). Iterative, O(len(pattern) × len(text)).
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    // Most texts do not even begin as the pattern does.
+    let plain = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
+    let Some(text) = text.strip_prefix(&pattern[..plain]) else {
+        return false;
+    };
+    let pattern = &pattern[plain..];
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     // reach[j]: the pattern so far matches text[..j].

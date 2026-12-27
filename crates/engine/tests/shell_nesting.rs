@@ -497,8 +497,8 @@ fn children_time() -> Duration {
 }
 
 /// The secrets gate answers a long line in time that grows as its length: four times as much in far less than
-/// sixteen times that. An everyday copy to a folder that only variables with no value name takes no longer
-/// than other lines. In processor time, which a busy machine does not add to.
+/// sixteen times that. Everyday lines whose folder the hook does not know take no longer than others. In
+/// processor time, which a busy machine does not add to.
 #[cfg(unix)]
 #[test]
 fn a_long_line_is_judged_in_time_that_grows_as_its_length() {
@@ -540,11 +540,16 @@ fn a_long_line_is_judged_in_time_that_grows_as_its_length() {
         assert!(many < few * 8, "{what}: 1,250 took {few:?}, 5,000 {many:?}");
         assert!(many < Duration::from_secs(3), "{what}: 5,000 took {many:?}");
     }
-    let copy =
+    for line in [
         "cp -r app \"$TMPDIR/copy\" && cd \"$TMPDIR/copy\" && mkdir -p \"$DEPLOY_DIR/$RELEASE\" \
-                && cp -R dist/. \"$DEPLOY_DIR/$RELEASE\"";
-    let copy = took(copy);
-    assert!(copy < Duration::from_millis(400), "the copy took {copy:?}");
+         && cp -R dist/. \"$DEPLOY_DIR/$RELEASE\"",
+        "V=$(date +%Y%m%d) && cd out/$V && find . -type f | xargs wc -l",
+        "D=$(cd \"$(dirname \"$0\")\" && pwd); find \"$D\" -type f -exec cat {} +",
+        "PKG_DIR=app; cd \"$PKG_DIR\" && rm -rf *.log ./*.tmp",
+    ] {
+        let time = took(line);
+        assert!(time < Duration::from_millis(400), "{line} took {time:?}");
+    }
 }
 
 /// The stricter verdict of the two Bash gates on `command`; `""` when neither has an opinion.
