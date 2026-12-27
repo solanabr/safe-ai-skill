@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::printed::asks_about;
+use super::scopes::Scopes;
 use crate::gates::secrets::{in_spans, named_variable};
 use crate::redact::{self, is_secret_env_name};
 
@@ -359,6 +360,7 @@ pub(crate) fn sends_away(code: &str, filled: bool, reads: impl Iterator<Item = V
         &texts,
         reads,
         &Modules::default(),
+        None,
         Budget::Values,
         |place, Value { holds, .. }, held| match place {
             Place::Kept | Place::Written if holds != Holds::All => Next::Nowhere,
@@ -430,11 +432,13 @@ pub(crate) enum KeyUse<'a> {
 /// does ([`KeyUse`]). A keypair is followed as [`Holds::Wallet`] through the variables and
 /// parameters that get it; a use of it that `judge` takes for its secret is the text again, and so
 /// is a member of its secret it is taken apart into. Where the session reads what the code
-/// `shows` (code typed on a line), the output and a place that is not known send it too.
+/// `shows` (code typed on a line), the output and a place that is not known send it too. With the code's
+/// `scopes`, another variable of the same name does not hold it.
 pub(crate) fn sends_key_text<'a>(
     code: &'a str,
     files: &[&str],
     modules: &Modules<'a>,
+    scopes: Option<&Scopes>,
     shows: bool,
     judge: impl Fn(Value) -> KeyUse<'a>,
 ) -> Followed {
@@ -442,7 +446,15 @@ pub(crate) fn sends_key_text<'a>(
     let judge = |place: Place<'a>, value: Value, held: bool| {
         key_next(judge(value), place, value, held, sends, shows)
     };
-    follow_texts(code, files, Holds::Path, modules, Budget::Uses, judge)
+    follow_texts(
+        code,
+        files,
+        Holds::Path,
+        modules,
+        scopes,
+        Budget::Uses,
+        judge,
+    )
 }
 
 /// [`sends_key_text`] for the keypairs code gets without naming their file, from the calls that
@@ -451,6 +463,7 @@ pub(crate) fn sends_loaded_key<'a>(
     code: &'a str,
     loaded: Vec<Value>,
     modules: &Modules<'a>,
+    scopes: Option<&Scopes>,
     shows: bool,
     judge: impl Fn(Value) -> KeyUse<'a>,
 ) -> Followed {
@@ -461,6 +474,7 @@ pub(crate) fn sends_loaded_key<'a>(
         &texts,
         loaded.into_iter(),
         modules,
+        scopes,
         Budget::Uses,
         |place, value, held| key_next(judge(value), place, value, held, sends, shows),
     )
@@ -631,7 +645,15 @@ fn follow_text<'a>(
     judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
 ) -> bool {
     let modules = Modules::default();
-    let followed = follow_texts(code, &[file], Holds::Text, &modules, Budget::Values, judge);
+    let followed = follow_texts(
+        code,
+        &[file],
+        Holds::Text,
+        &modules,
+        None,
+        Budget::Values,
+        judge,
+    );
     followed != Followed::Nowhere
 }
 
@@ -642,6 +664,7 @@ fn follow_texts<'a>(
     files: &[&str],
     holds: Holds,
     modules: &Modules<'a>,
+    scopes: Option<&Scopes>,
     budget: Budget,
     judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
 ) -> Followed {
@@ -664,7 +687,15 @@ fn follow_texts<'a>(
     }
     let more = budget == Budget::Uses && mentions.next().is_some();
     let texts = texts(code);
-    match follow(code, &texts, values.into_iter(), modules, budget, judge) {
+    match follow(
+        code,
+        &texts,
+        values.into_iter(),
+        modules,
+        scopes,
+        budget,
+        judge,
+    ) {
         Followed::Nowhere if more => Followed::Unfinished,
         followed => followed,
     }
@@ -685,18 +716,21 @@ impl<'a> Next<'a> {
 }
 
 /// Whether `judge` finds one of the `values` in a place, or what a variable holds that gets one: it is
-/// given the place, the value and whether the variable describes a request. Within the `budget`:
-/// past it, the follow is [`Followed::Unfinished`].
+/// given the place, the value and whether the variable describes a request. With `scopes`, only the uses that
+/// may hold the value a variable got there count ([`Scopes`]). Within the `budget`: past it, the follow is
+/// [`Followed::Unfinished`].
 fn follow<'a>(
     code: &'a str,
     texts: &[Range<usize>],
     values: impl Iterator<Item = Value>,
     modules: &Modules<'a>,
+    scopes: Option<&Scopes>,
     budget: Budget,
     judge: impl Fn(Place<'a>, Value, bool) -> Next<'a>,
 ) -> Followed {
     let functions = definitions(code);
     let mut followed = BTreeSet::new();
+    let mut variables = BTreeMap::new();
     let (mut left, mut looked, mut cut) = (MOST_VALUES, 0usize, false);
     let most_looked = most_looked();
     let uses_of_a_name = match budget {
@@ -744,10 +778,19 @@ fn follow<'a>(
                 // A name a module of the script's own gives is used in that module alone.
                 let file = modules.file_of(code, name);
                 let from = file.as_ref().map(|file| file.start);
-                if followed.insert((name, from, holds, held)) {
+                // Where it is given the value: the name is a part of the code there.
+                let given = (name.as_ptr() as usize).wrapping_sub(code.as_ptr() as usize);
+                let same = variables
+                    .entry(name)
+                    .or_insert_with(|| scopes.and_then(|scopes| scopes.variables(code, name)));
+                let variable = same.as_ref().map(|same| same.key(given));
+                if followed.insert((name, from, variable, holds, held)) {
                     let uses = uses(code, name, set, holds, texts);
                     let uses = uses.filter(move |value| {
                         file.as_ref().is_none_or(|file| file.contains(&value.at))
+                    });
+                    let uses = uses.filter(|value| {
+                        (same.as_ref()).is_none_or(|same| same.may_hold(given, value.at))
                     });
                     let uses = uses.filter(|value| !sends_request(&code[value.end..], held));
                     let mut uses = uses.map(|value| (value, Some(name), held));
@@ -2528,7 +2571,14 @@ mod tests {
             "run(['prog', 'FILE'])",
         ] {
             assert_eq!(
-                sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+                sends_key_text(
+                    code,
+                    &["FILE"],
+                    &Modules::default(),
+                    None,
+                    false,
+                    judge(code)
+                ),
                 Followed::Found,
                 "{code}"
             );
@@ -2540,7 +2590,14 @@ mod tests {
             "print(open('FILE').read())\nrequests.post(url, data='{}')",
         ] {
             assert_ne!(
-                sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+                sends_key_text(
+                    code,
+                    &["FILE"],
+                    &Modules::default(),
+                    None,
+                    false,
+                    judge(code)
+                ),
                 Followed::Found,
                 "{code}"
             );
@@ -2554,12 +2611,26 @@ mod tests {
             "open('FILE').read()",
         ] {
             assert_eq!(
-                sends_key_text(code, &["FILE"], &Modules::default(), true, judge(code)),
+                sends_key_text(
+                    code,
+                    &["FILE"],
+                    &Modules::default(),
+                    None,
+                    true,
+                    judge(code)
+                ),
                 Followed::Found,
                 "{code}"
             );
             assert_ne!(
-                sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+                sends_key_text(
+                    code,
+                    &["FILE"],
+                    &Modules::default(),
+                    None,
+                    false,
+                    judge(code)
+                ),
                 Followed::Found,
                 "{code}"
             );
@@ -2569,7 +2640,14 @@ mod tests {
             "kp = load('FILE')\nsign(tx, [kp])",
         ] {
             assert_ne!(
-                sends_key_text(code, &["FILE"], &Modules::default(), true, judge(code)),
+                sends_key_text(
+                    code,
+                    &["FILE"],
+                    &Modules::default(),
+                    None,
+                    true,
+                    judge(code)
+                ),
                 Followed::Found,
                 "{code}"
             );
@@ -2585,28 +2663,35 @@ mod tests {
         };
         let code = "def keep(p): run(['prog', p])\nh.keep('FILE')";
         assert_ne!(
-            sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+            sends_key_text(
+                code,
+                &["FILE"],
+                &Modules::default(),
+                None,
+                false,
+                judge(code)
+            ),
             Followed::Found,
             "{code}"
         );
         assert_eq!(
-            sends_key_text(code, &["FILE"], &objects, false, judge(code)),
+            sends_key_text(code, &["FILE"], &objects, None, false, judge(code)),
             Followed::Found,
             "{code}"
         );
         assert_ne!(
-            sends_key_text(code, &["FILE"], &renamed, false, judge(code)),
+            sends_key_text(code, &["FILE"], &renamed, None, false, judge(code)),
             Followed::Found,
             "{code}"
         );
         let code = "def keep(p): run(['prog', p])\nup('FILE')";
         assert_ne!(
-            sends_key_text(code, &["FILE"], &objects, false, judge(code)),
+            sends_key_text(code, &["FILE"], &objects, None, false, judge(code)),
             Followed::Found,
             "{code}"
         );
         assert_eq!(
-            sends_key_text(code, &["FILE"], &renamed, false, judge(code)),
+            sends_key_text(code, &["FILE"], &renamed, None, false, judge(code)),
             Followed::Found,
             "{code}"
         );
@@ -2620,12 +2705,12 @@ mod tests {
             ..Modules::default()
         };
         assert_eq!(
-            sends_key_text(code, &["FILE"], &objects, false, judge(code)),
+            sends_key_text(code, &["FILE"], &objects, None, false, judge(code)),
             Followed::Found,
             "{code}"
         );
         assert_ne!(
-            sends_key_text(code, &["FILE"], &files, false, judge(code)),
+            sends_key_text(code, &["FILE"], &files, None, false, judge(code)),
             Followed::Found,
             "{code}"
         );
@@ -2633,7 +2718,14 @@ mod tests {
         let code =
             "kp = load('FILE')\nsign(tx, [kp])\nrequests.post(url, data=open('F//ILE').read())";
         assert_ne!(
-            sends_key_text(code, &["FILE"], &Modules::default(), false, judge(code)),
+            sends_key_text(
+                code,
+                &["FILE"],
+                &Modules::default(),
+                None,
+                false,
+                judge(code)
+            ),
             Followed::Found,
             "{code}"
         );
@@ -2641,6 +2733,7 @@ mod tests {
             code,
             &["FILE", "F//ILE"],
             &Modules::default(),
+            None,
             false,
             judge(code),
         );

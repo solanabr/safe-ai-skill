@@ -34,6 +34,7 @@
 
 pub(crate) mod calls;
 mod printed;
+pub(crate) mod scopes;
 
 pub use calls::TEST_LOOKED_ENV;
 

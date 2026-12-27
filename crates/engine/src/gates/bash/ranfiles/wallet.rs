@@ -5,10 +5,10 @@ use super::checks::{
 };
 use super::discovery::Kind;
 use super::key_use::{
-    assigned_to, assigned_whole, calls_to, check_at, destructured_keypair, first_word, given_by,
-    gives_the_path, held_keypair, in_the_environment, last_name, loads_a_keypair, path_goes,
-    returned_by, returned_from, secret_taken, solana_cli, starts_a_solana_cli, Own, PathGoes,
-    PASSES, SENDS, SIGNS_WITH,
+    assigned_past, assigned_to, assigned_whole, calls_to, check_at, destructured_keypair,
+    first_word, given_by, gives_the_path, held_keypair, in_the_environment, last_name,
+    loads_a_keypair, path_goes, returned_by, returned_from, secret_taken, solana_cli,
+    starts_a_solana_cli, Own, PathGoes, PASSES, SENDS, SIGNS_WITH,
 };
 #[cfg(doc)]
 use super::keys_sent;
@@ -21,6 +21,7 @@ use super::source::{code_words, text_spans};
 use super::wrappers;
 use super::{names_a_network_program, CliLines};
 use crate::gates::envread::calls;
+use crate::gates::envread::scopes::Scopes;
 use crate::gates::{envread, secrets};
 
 /// Calls that load the default Solana wallet themselves (or the one `ANCHOR_WALLET` names), by
@@ -144,15 +145,16 @@ pub(super) fn keypair_end(code: &str, end: usize) -> usize {
 ///   [`names_a_network_program`]), or any in code that uploads or reaches the network, sends it.
 ///
 /// A loader or a signing call the code makes itself, or takes from no library it imports, is any
-/// other call.
+/// other call. `raw` is the code as it is written ([`follows_key`]).
 pub(super) fn key_sent<'a>(
+    raw: &str,
     code: &'a str,
     path: &str,
     kind: Kind,
     modules: &calls::Modules<'a>,
     cli: &CliLines,
 ) -> bool {
-    follows_key(code, kind, Key::File(path), modules, false, cli) != calls::Followed::Nowhere
+    follows_key(raw, code, kind, Key::File(path), modules, false, cli) != calls::Followed::Nowhere
 }
 
 /// Where the key of a Solana keypair is followed from in code ([`follows_key`]).
@@ -168,8 +170,10 @@ pub(super) enum Key<'p> {
 /// judges each use, into the functions of its own `modules` too. A keypair is the key's until its
 /// secret is taken ([`secret_taken`]), also through the members a provider or a wallet holds it in
 /// ([`keypair_end`]): `provider.wallet.payer.secretKey`. Where the session reads what the code
-/// `shows` (code typed on a line), what it shows of the key sends it too ([`held_keypair`]).
+/// `shows` (code typed on a line), what it shows of the key sends it too ([`held_keypair`]). Its
+/// variables are told apart by `raw`, the code as it is written ([`Scopes`]).
 pub(super) fn follows_key<'a>(
+    raw: &str,
     code: &'a str,
     kind: Kind,
     key: Key,
@@ -205,7 +209,7 @@ pub(super) fn follows_key<'a>(
         let held = keypair_end(code, end);
         if value.holds == Holds::Wallet && !secret_taken(code, &texts, at, held) {
             if assigned_whole(code, at, held) {
-                return destructured_keypair(code, at, shows).unwrap_or(KeyUse::Keypair);
+                return given_keypair(code, at, shows);
             }
             return match returned_by(code, &texts, kind, at) {
                 Some(function) => {
@@ -293,8 +297,7 @@ pub(super) fn follows_key<'a>(
                 return None;
             }
             if assigned_whole(code, call.start, end) {
-                let parts = destructured_keypair(code, call.start, shows);
-                return Some(parts.unwrap_or(KeyUse::Keypair));
+                return Some(given_keypair(code, call.start, shows));
             }
             // Returned by a function of the code's own: its calls give the keypair.
             Some(match returned_by(code, &texts, kind, call.start) {
@@ -457,20 +460,31 @@ pub(super) fn follows_key<'a>(
             false => any(Some(call)),
         }
     };
+    let scopes = Scopes::of(raw, kind == Kind::Python);
     match key {
         Key::File(path) => {
             let mut files = vec![path];
             files.extend(other_spellings(code, path, &comments));
-            calls::sends_key_text(code, &files, modules, shows, judge)
+            calls::sends_key_text(code, &files, modules, Some(&scopes), shows, judge)
         }
         Key::Default => {
             let loaded = default_loaded(code, &texts, &signers);
             match loaded.is_empty() {
                 true => calls::Followed::Nowhere,
-                false => calls::sends_loaded_key(code, loaded, modules, shows, judge),
+                false => {
+                    calls::sends_loaded_key(code, loaded, modules, Some(&scopes), shows, judge)
+                }
             }
         }
     }
+}
+
+/// Where the keypair at `at` goes, which is all that its statement gives a variable: into the parts it is
+/// taken apart into, or the variable, also past an `if` on its line ([`assigned_past`]).
+fn given_keypair(code: &str, at: usize, shows: bool) -> calls::KeyUse<'_> {
+    destructured_keypair(code, at, shows)
+        .or_else(|| assigned_past(code, at).map(|name| calls::KeyUse::KeypairsIn(vec![name])))
+        .unwrap_or(calls::KeyUse::Keypair)
 }
 
 /// Whether code `text`, `read` as the path scan reads it, can send the key of the Solana keypair
@@ -487,7 +501,7 @@ pub(super) fn keypair_sent<'a>(
     cli: &CliLines,
 ) -> bool {
     may_send(text)
-        && (sent_directly(read, path, kind, cli) || key_sent(read, path, kind, modules, cli))
+        && (sent_directly(read, path, kind, cli) || key_sent(text, read, path, kind, modules, cli))
         && !only_checked(read, path, kind)
 }
 

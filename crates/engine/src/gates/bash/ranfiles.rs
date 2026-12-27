@@ -868,7 +868,7 @@ fn keys_sent(
         .map(Verdict::Deny);
     let sent = named.or_else(|| match sends {
         true => default_wallet_verdict(
-            follows_key(&read, kind, Key::Default, &calls, false, &cli),
+            follows_key(&all, &read, kind, Key::Default, &calls, false, &cli),
             &read,
         ),
         false => None,
@@ -893,7 +893,7 @@ pub(crate) fn typed_default_sent(
     let modules = calls::Modules::default();
     let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
     // The session reads what typed code shows: shown, the key is sent too ([`held_keypair`]).
-    let followed = follows_key(&read, kind, Key::Default, &modules, true, &cli);
+    let followed = follows_key(code, &read, kind, Key::Default, &modules, true, &cli);
     default_wallet_verdict(followed, &read)
 }
 
@@ -934,7 +934,7 @@ pub(crate) fn typed_keypair_kept(
     let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
     let sent = || {
         sent_directly(&read, path, kind, &cli)
-            || follows_key(&read, kind, Key::File(path), &modules, true, &cli)
+            || follows_key(code, &read, kind, Key::File(path), &modules, true, &cli)
                 != calls::Followed::Nowhere
     };
     let tongue = Tongue::of_python(python);
@@ -1136,11 +1136,19 @@ fn written_over(started: &Started, cli: &CliLines, loosely: bool) -> Option<(usi
     });
     writes.into_iter().find_map(|(at, rebuilt)| {
         let (line, folders) = cli.placed(rebuilt)?;
-        let parsed = shell::parse(&line);
-        let path = &parsed.commands.first()?.words.last()?.text;
-        let over = overwrites::is_a_key_there(path, &folders);
-        over.then(|| (*at, path.clone()))
+        let path = key_written(&line, &folders)?;
+        // Its `catch` does not run where the code loads the key that is there.
+        let unread = rebuilt.wrote.as_ref().is_some_and(|wrote| wrote.unread);
+        let loaded = unread && overwrites::reads_as_a_list(&path, &folders);
+        (!loaded).then_some((*at, path))
     })
+}
+
+/// The keypair that is there which the write `line` stands for, run in each of `folders`, writes to.
+fn key_written(line: &str, folders: &[PathBuf]) -> Option<String> {
+    let parsed = shell::parse(line);
+    let path = &parsed.commands.first()?.words.last()?.text;
+    overwrites::is_a_key_there(path, folders).then(|| path.clone())
 }
 
 /// The keypair that the code a shell `line` types for an interpreter writes over ([`written_over`]):
@@ -2291,6 +2299,10 @@ fn code_findings(
                 continue;
             };
             if folders.is_empty() || (moves && has_relative(&line)) {
+                continue;
+            }
+            let unread = wrote.is_some_and(|wrote| wrote.unread);
+            if unread && key_written(&line, &folders).is_some() {
                 continue;
             }
             let mut found = folders

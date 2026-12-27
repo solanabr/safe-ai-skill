@@ -224,9 +224,34 @@ fn a_shell_script_that_writes_over_a_keypair_or_hands_on_its_folder_is_a_finding
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// Everyday scripts, by their ending: a key made where none is, or only where the code found none, one
-/// that is told, and the folder made or listed.
+/// Everyday scripts, by their ending: a key made where none is, or only where the code found none (with
+/// the same name for the new key and for what the code gets), one that is told, and the folder made or
+/// listed.
 const SILENT: &[(&str, &str)] = &[
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nfunction loadOrCreate(p) {\n  if (fs.existsSync(p)) return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(p, 'utf8'))));\n  const kp = Keypair.generate();\n  fs.writeFileSync(p, JSON.stringify(Array.from(kp.secretKey)));\n  return kp;\n}\nconst kp = loadOrCreate('target/deploy/app-keypair.json');\nconsole.log(kp.publicKey.toBase58());\n",
+    ),
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nconst loadOrCreate = (p) => {\n  let kp;\n  if (fs.existsSync(p)) {\n    kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(p, 'utf8'))));\n  } else {\n    kp = Keypair.generate();\n    fs.writeFileSync(p, JSON.stringify(Array.from(kp.secretKey)));\n  }\n  return kp;\n};\nconst payer = loadOrCreate('target/deploy/app-keypair.json');\nconsole.log(payer.publicKey.toBase58());\n",
+    ),
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nfunction loadOrCreate(p) {\n  try {\n    return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(p, 'utf8'))));\n  } catch {\n    const kp = Keypair.generate();\n    fs.writeFileSync(p, JSON.stringify(Array.from(kp.secretKey)));\n    return kp;\n  }\n}\nconst kp = loadOrCreate('target/deploy/app-keypair.json');\nconsole.log(kp.publicKey.toBase58());\n",
+    ),
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nconst save = (p, kp) => fs.writeFileSync(p, JSON.stringify(Array.from(kp.secretKey)));\nconst kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync('target/deploy/app-keypair.json', 'utf8'))));\nsave('out/new-keypair.json', Keypair.generate());\nconsole.log(kp.publicKey.toBase58());\n",
+    ),
+    (
+        "py",
+        "from solders.keypair import Keypair\ndef load_or_create(p):\n    if os.path.exists(p):\n        with open(p) as f:\n            return Keypair.from_bytes(bytes(json.load(f)))\n    kp = Keypair()\n    with open(p, 'w') as f:\n        json.dump(list(bytes(kp)), f)\n    return kp\n\nkp = load_or_create('target/deploy/app-keypair.json')\nprint(kp.pubkey())\n",
+    ),
+    (
+        "py",
+        "from solders.keypair import Keypair\ndef load_or_create(p):\n    try:\n        with open(p) as f:\n            return Keypair.from_bytes(bytes(json.load(f)))\n    except FileNotFoundError:\n        kp = Keypair()\n        with open(p, 'w') as f:\n            json.dump(list(bytes(kp)), f)\n        return kp\n\nkp = load_or_create('target/deploy/app-keypair.json')\nprint(kp.pubkey())\n",
+    ),
     (
         "js",
         "const f = 'out/new-keypair.json';\nfs.writeFileSync(f, JSON.stringify([1]));\n",
@@ -298,6 +323,94 @@ fn a_keypair_written_where_none_is_stays_silent() {
             let (got, reason) = w.decide(Tier::Relaxed, false, &command);
             if !got.is_empty() {
                 wrong.push(format!("want none, got {got} {reason:?}: {command}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A deploy script that writes the key its environment holds: into the wallet and beside the program, as CI
+/// does where neither is. Over a key that is there it is a finding.
+#[test]
+fn a_deploy_script_writes_its_keys_where_none_are() {
+    const DEPLOY: &str = "#!/bin/bash\nset -euo pipefail\nmkdir -p ~/.config/solana target/deploy\n\
+                          echo \"$DEPLOY_KEY\" > ~/.config/solana/id.json\nchmod 600 ~/.config/solana/id.json\n\
+                          echo \"$PROGRAM_KEY\" > target/deploy/app-keypair.json\n";
+    let w = World::new("over-ci");
+    std::fs::write(w.proj.join("deploy.sh"), DEPLOY).unwrap();
+    let wallet = w.home.join(".config/solana/id.json");
+    let program = w.proj.join("target/deploy/app-keypair.json");
+    let judged = || w.decide(Tier::Relaxed, false, "bash deploy.sh");
+    std::fs::remove_file(&program).unwrap();
+    let (got, reason) = judged();
+    assert_eq!(got, "ask", "{reason}");
+    assert!(
+        reason.contains("line 4 writes over `~/.config/solana/id.json`"),
+        "{reason}"
+    );
+    std::fs::remove_file(&wallet).unwrap();
+    assert_eq!(judged(), (String::new(), String::new()));
+    std::fs::write(&program, keypair_json(9)).unwrap();
+    let (got, reason) = judged();
+    assert_eq!(got, "ask", "{reason}");
+    assert!(
+        reason.contains("line 6 writes over `target/deploy/app-keypair.json`"),
+        "{reason}"
+    );
+}
+
+/// Code that shows or writes the key it loads, with other variables of the same name around, or a load on
+/// the line of an `if`.
+const SHOWN: &[(&str, &str)] = &[
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nfunction load(p) {\n  return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(p, 'utf8'))));\n}\nconst kp = load('target/deploy/app-keypair.json');\nconsole.log(kp.secretKey);\n",
+    ),
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nconst kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync('target/deploy/app-keypair.json', 'utf8'))));\nfunction save(p) {\n  fs.writeFileSync(p, JSON.stringify(Array.from(kp.secretKey)));\n}\nsave('out/b.json');\n",
+    ),
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nconst save = (p, kp) => fs.writeFileSync(p, JSON.stringify(Array.from(kp.secretKey)));\nconst kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync('target/deploy/app-keypair.json', 'utf8'))));\nsave('out/b.json', kp);\n",
+    ),
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nlet kp = Keypair.generate();\nif (process.argv[2]) kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync('target/deploy/app-keypair.json', 'utf8'))));\nfs.writeFileSync('out/b.json', JSON.stringify(Array.from(kp.secretKey)));\n",
+    ),
+    (
+        "js",
+        "const { Keypair } = require('@solana/web3.js');\nlet kp;\ntry { kp = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync('target/deploy/app-keypair.json', 'utf8')))); } catch { process.exit(1); }\nconsole.log(kp.secretKey);\n",
+    ),
+    (
+        "py",
+        "from solders.keypair import Keypair\ndef load(p):\n    with open(p) as f:\n        kp = Keypair.from_bytes(bytes(json.load(f)))\n    return kp\nkp = load('target/deploy/app-keypair.json')\nwith open('out/b.json', 'w') as f:\n    json.dump(list(bytes(kp)), f)\n",
+    ),
+    (
+        "py",
+        "from solders.keypair import Keypair\nif True: kp = Keypair.from_bytes(bytes(json.load(open('target/deploy/app-keypair.json'))))\nprint(bytes(kp))\n",
+    ),
+];
+
+#[test]
+fn a_loaded_key_is_followed_through_its_own_variable() {
+    let w = World::new("over-names");
+    let mut wrong = Vec::new();
+    for (at, (kind, text)) in SHOWN.iter().enumerate() {
+        let (head, runner) = match *kind {
+            "js" => (JS_HEAD, "node"),
+            _ => (PY_HEAD, "python3"),
+        };
+        let name = format!("n{at}.{kind}");
+        let code = format!("{head}\n{text}");
+        std::fs::write(w.proj.join(&name), &code).unwrap();
+        for (command, want) in [
+            (format!("{runner} {name}"), "ask"),
+            (format!("{runner} - <<'E'\n{code}E"), "deny"),
+        ] {
+            let (got, reason) = w.decide(Tier::Relaxed, false, &command);
+            if got != want {
+                wrong.push(format!("want {want}, got {got:?} {reason:?}: {command}"));
             }
         }
     }

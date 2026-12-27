@@ -795,6 +795,25 @@ pub(super) fn assigned_to(before: &str) -> Option<&str> {
     is_name(target).then_some(target)
 }
 
+/// The variable that a value at `start` goes into where its statement stands on the line of an `if`, a loop
+/// or a `try`: `if (a) kp = load(p);`, `else kp = load(p)`, `if a: kp = load(p)`, `try { kp = load(p); }`.
+pub(super) fn assigned_past(code: &str, start: usize) -> Option<&str> {
+    const HEADS: &[&str] = &[
+        "do", "elif", "else", "except", "for", "if", "try", "while", "with",
+    ];
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let line = statement_start(code, start);
+    let before = code[line..start].trim_end();
+    let before = before.strip_suffix("await").map_or(before, str::trim_end);
+    let target = before.strip_suffix('=')?.trim_end();
+    let head = target.trim_end_matches(part);
+    let name = &target[head.len()..];
+    let opens = head.trim_end().ends_with([')', ':', '{']) || head.trim_end().ends_with("else");
+    let first = head.trim_start_matches(|c: char| c.is_whitespace() || c == '}');
+    let first = &first[..first.find(|c| !part(c)).unwrap_or(first.len())];
+    (opens && HEADS.contains(&first) && is_name(name)).then_some(name)
+}
+
 /// Whether the value at `start..end` is all that a statement gives a variable: `const k = kp;`,
 /// `kp = Keypair.from_bytes(…)`, `const { secretKey } = kp`, `self.payer = await load(…)`.
 pub(super) fn assigned_whole(code: &str, start: usize, end: usize) -> bool {

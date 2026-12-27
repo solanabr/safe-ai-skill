@@ -750,7 +750,14 @@ fn wallet_sent(code: &str, kind: Kind) -> bool {
     let modules = calls::Modules::default();
     let policy = Policy::default();
     let cli = CliLines::new(Path::new("."), &policy);
-    key_sent(&read, "~/.config/solana/id.json", kind, &modules, &cli)
+    key_sent(
+        code,
+        &read,
+        "~/.config/solana/id.json",
+        kind,
+        &modules,
+        &cli,
+    )
 }
 
 const JS_WALLET: &str =
@@ -1263,6 +1270,7 @@ fn default_sent(code: &str, kind: Kind) -> bool {
     let policy = Policy::default();
     let cli = CliLines::new(Path::new("."), &policy);
     follows_key(
+        code,
         &read,
         kind,
         Key::Default,
@@ -2421,4 +2429,17 @@ fn a_secrets_refusal_guards_the_transcripts_the_state_key_and_keypairs() {
     ] {
         assert!(!super::guarded_secret(&reason(class), || false), "{class}");
     }
+}
+
+/// A long script whose functions each give the same name a value and hand it to a call that says it writes is
+/// read in time: 900 of them took 17 s when every one of the name's places was looked at for each call.
+#[test]
+fn a_script_with_many_calls_that_write_is_read_in_time() {
+    let one = |i: usize| {
+        format!("def f{i}(p, n):\n    kp = Keypair()\n    if n:\n        save(p, kp)\n    return [kp]\n")
+    };
+    let code: String = (0..900).map(one).collect();
+    let start = Instant::now();
+    assert!(started_lines(&code, Kind::Python).is_empty());
+    assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
 }

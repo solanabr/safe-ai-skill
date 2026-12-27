@@ -467,9 +467,12 @@ pub(super) fn reassigned(code: &str, name: &str, at: usize) -> bool {
         }
         if (found < at || later) && (plain(after) || pattern(after)) {
             given += 1;
+            if given > 1 {
+                return true;
+            }
         }
     }
-    given > 1
+    false
 }
 
 /// Whether the code may change the value of `name` between where it is given (`given`) and its

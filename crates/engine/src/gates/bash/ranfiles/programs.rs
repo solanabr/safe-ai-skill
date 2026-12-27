@@ -878,7 +878,7 @@ fn lines_of(
                 begin
             })
             .collect();
-        for start in program_starts_from(&all, kind, code.len() + 1) {
+        for mut start in program_starts_from(&all, kind, code.len() + 1) {
             let place = begins
                 .iter()
                 .rev()
@@ -886,11 +886,11 @@ fn lines_of(
                 .map_or(0, |(_, at)| *at);
             let line = line_of(&ends, place);
             // `if (!fs.existsSync(p)) save(p, key)`
-            let wrote = start.known.as_ref().and_then(|known| known.wrote.as_ref());
-            if wrote.is_some_and(|wrote| {
-                super::overwrites::only_where_missing(code, kind, &wrote.arg, place)
-            }) {
-                continue;
+            if let Some(wrote) = start.known.as_mut().and_then(|known| known.wrote.as_mut()) {
+                if super::overwrites::only_where_missing(code, kind, &wrote.arg, place) {
+                    continue;
+                }
+                wrote.unread |= super::overwrites::only_where_unread(code, kind, &wrote.arg, place);
             }
             partly.extend(start.partly().map(|launched| (line, launched)));
             numbered.extend(start.known.clone().map(|known| (line, known)));
@@ -979,6 +979,7 @@ impl Start {
                 path: path.map_or(String::new(), |word| word.text.clone()),
                 arg: arg.trim().to_string(),
                 loosely,
+                unread: false,
             });
         }
         start
@@ -1478,8 +1479,7 @@ fn file_start(
     let Some((op, setting)) = file_op(kind, module, reader.unwrap_or(name), recursive) else {
         // Another call whose name says that it writes, given a keypair's path. A function of the code's
         // own is read by its body.
-        let own = calls::Modules::default().runs(&calls::definitions(code), call);
-        if !says_it_writes(name) || own.is_some() {
+        if !says_it_writes(name) {
             return None;
         }
         let (arg, path) = args.iter().find_map(|&(at, arg)| {
@@ -1488,6 +1488,10 @@ fn file_start(
             (super::is_keypair(&known) && !known.contains(char::is_whitespace))
                 .then_some((arg, path))
         })?;
+        let own = calls::Modules::default().runs(&calls::definitions(code), call);
+        if own.is_some() {
+            return None;
+        }
         let words = vec![vec![Piece::Text("tee".to_string())], path];
         let parts = LineParts::new(words, false, env_changed(code), call.start);
         let span = call.start..call.start + call.text.len();
@@ -1640,7 +1644,11 @@ fn file_start(
             if anew || super::overwrites::only_where_missing(code, kind, arg, call.start) {
                 return None;
             }
-            Start::file_write(span, parts, arg, false)
+            let mut start = Start::file_write(span, parts, arg, false);
+            if let Some(wrote) = start.known.as_mut().and_then(|known| known.wrote.as_mut()) {
+                wrote.unread = super::overwrites::only_where_unread(code, kind, arg, call.start);
+            }
+            start
         }
         _ => Start::file_call(span, parts),
     })
@@ -2283,6 +2291,8 @@ pub(super) struct Wrote {
     pub(super) arg: String,
     /// Only the name of the call says that it writes.
     pub(super) loosely: bool,
+    /// It is made only where the code could not load the file ([`super::overwrites::only_where_unread`]).
+    pub(super) unread: bool,
 }
 
 /// How the arguments of a program start give the line it runs, by the function it calls.
