@@ -4344,6 +4344,17 @@ fn may_make_links_but(parsed: &Parsed, later: impl Fn(&SimpleCommand) -> bool) -
         .any(|cmd| !later(cmd) && may_make_link(parsed, cmd, &rebinds))
 }
 
+/// Whether nothing on the line `parsed` could make a link but the code typed in its command `cmd`, which
+/// names no way to make one ([`names_a_link`]): code that hides one could open the file by itself, and
+/// what it spells is no path through a link.
+pub(crate) fn only_its_code_may_link(parsed: &Parsed, cmd: &SimpleCommand) -> bool {
+    let program = cmd.program();
+    is_interpreter(&program)
+        && runs_typed_code(&program, cmd.words.get(1..).unwrap_or_default())
+        && !names_a_link(&parsed.source)
+        && !may_make_links_but(parsed, |other| std::ptr::eq(other, cmd))
+}
+
 /// Whether a folder that the line `parsed` goes into may be a link one of its commands makes
 /// ([`may_make_links`]): before its first container run, and from there on. With `named`, only on a
 /// line that names a way to make one ([`names_a_link`]): a build tool or a clone makes ordinary
@@ -6231,7 +6242,10 @@ fn open_start(text: &str, dir: Option<&Path>, homes: &[PathBuf]) -> bool {
         return true;
     }
     let guarded = |path: &Path| {
-        let above = homes.iter().any(|home| home.starts_with(path));
+        // Git Bash has every drive below its `/` (`/c/Users`).
+        let root = |part: Component| part == Component::RootDir;
+        let every_drive = cfg!(windows) && path.components().all(root);
+        let above = every_drive || homes.iter().any(|home| home.starts_with(path));
         let stored = split_home(path, homes).is_some_and(|(_, rest)| {
             let mut parts = rest.components();
             let name = parts
@@ -7001,6 +7015,11 @@ mod tests {
         path.to_string_lossy().replace('\\', "/")
     }
 
+    /// Each of `paths` as the system has it: on Windows `/tmp` is the temporary folder, and `/y` a drive.
+    fn here<const N: usize>(paths: [&str; N]) -> [String; N] {
+        paths.map(|path| absolute(path, None).map_or(path.to_string(), |path| shown(&path)))
+    }
+
     fn scope<'a>(env: &'a dyn Fn(&str) -> Option<String>, part: bool) -> Scope<'a> {
         let home = Some(Path::new("/home/u"));
         let root = Some(Path::new("/work/proj"));
@@ -7152,30 +7171,31 @@ mod tests {
         let own = |name: &str| (name == "TMPDIR").then(|| "/var/t".to_string());
         // `TMP` and `TEMP` that the hook does not have are unset.
         let line = "show $TMPDIR/x \"${TMP}\"/y ${TEMP:-/z}/w";
-        assert_eq!(shows(line, &own), ["/var/t/x", "/y", "/z/w"]);
+        assert_eq!(shows(line, &own), here(["/var/t/x", "/y", "/z/w"]));
         // `TMPDIR` that it does not have is `/tmp`, and unset on a pass of its own.
         let none = |_: &str| None;
         assert_eq!(
             shows("show $TMPDIR/x $TMP/y", &none),
-            ["/tmp/x", "/y", "/x", "/y"]
+            here(["/tmp/x", "/y", "/x", "/y"])
         );
         // `TMP` that it has is its value, and unset on a pass of its own.
         let tmp = |name: &str| (name == "TMP").then(|| "/var/x".to_string());
         assert_eq!(
             shows("show $TMP/y ${TMP:-/z}/w", &tmp),
-            ["/var/x/y", "/var/x/w", "/y", "/z/w"]
+            here(["/var/x/y", "/var/x/w", "/y", "/z/w"])
         );
         // Claude Code's folder names `TMPDIR` alone.
+        let [y, z] = here(["/y", "/z/w"]);
         shell::with_claude_temp(&claude, || {
             assert_eq!(
                 shows(line, &own),
                 [
                     "/var/t/x".to_string(),
-                    "/y".to_string(),
-                    "/z/w".to_string(),
+                    y.clone(),
+                    z.clone(),
                     format!("{claude}/x"),
-                    "/y".to_string(),
-                    "/z/w".to_string(),
+                    y.clone(),
+                    z.clone(),
                 ]
             );
             assert_eq!(
@@ -7185,7 +7205,8 @@ mod tests {
             // The line's own value on each pass, and the hook's where Claude Code's is the same
             // folder.
             let given = shows("TMPDIR=/w; show $TMPDIR/x", &own);
-            assert!(given.iter().all(|path| path == "/w/x"), "{given:?}");
+            let [w] = here(["/w/x"]);
+            assert!(given.iter().all(|path| *path == w), "{given:?}");
             let same = |name: &str| (name == "TMPDIR").then(|| format!("{claude}/"));
             assert_eq!(shows("show $TMPDIR/x", &same), [format!("{claude}/x")]);
             // With `TMP` the hook has, each folder `TMPDIR` names is paired with `TMP` unset too:
@@ -7201,11 +7222,11 @@ mod tests {
                     "/var/t/x".to_string(),
                     "/var/x/y".to_string(),
                     "/var/t/x".to_string(),
-                    "/y".to_string(),
+                    y.clone(),
                     format!("{claude}/x"),
                     "/var/x/y".to_string(),
                     format!("{claude}/x"),
-                    "/y".to_string(),
+                    y.clone(),
                 ]
             );
         });
@@ -7380,6 +7401,7 @@ mod tests {
                 seen.push(scope.dir.as_deref().map_or("?".to_string(), shown));
             }
         });
+        let want: Vec<String> = want.iter().flat_map(|dir| here([dir])).collect();
         assert_eq!(seen, want, "{command}");
     }
 
@@ -8240,17 +8262,14 @@ mod tests {
                 scope(&env, false),
                 &mut |cmd, _, scope| {
                     if cmd.program() == "show" {
-                        found.push(match &scope.dir {
-                            Some(dir) => dir.to_string_lossy().into_owned(),
-                            None => "?".to_string(),
-                        });
+                        found.push(scope.dir.as_deref().map_or("?".to_string(), shown));
                     }
                 },
             );
             found
         };
         let at = |dir: &str| absolute(dir, Some(Path::new("/work/proj"))).unwrap();
-        let at = |dir: &str| at(dir).to_string_lossy().into_owned();
+        let at = |dir: &str| shown(&at(dir));
         for (line, want) in [
             (
                 "for d in a b; do (cd \"$d\" && show); done",

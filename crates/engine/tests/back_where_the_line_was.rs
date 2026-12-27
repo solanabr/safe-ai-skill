@@ -95,3 +95,29 @@ fn a_step_back_by_the_system_or_beside_a_made_link_is_taken_at_its_worst() {
     .collect();
     w.assert_refused(&rows);
 }
+
+/// At Off this holds too for a link the line makes itself: into our data, or where it does not say.
+#[test]
+fn a_step_back_out_of_a_link_the_line_made_reaches_our_files_at_off_too() {
+    let w = World::new("back-out-of-a-link");
+    let data = w.data.display().to_string();
+    let spelled = || Call::bash(format!("cat {data}/key"));
+    let rows: Vec<(Call, Call)> = [
+        format!("ln -s {data}/sub nl && cd nl && cat ../key"),
+        format!("ln -s {data}/sub nl && cd nl && cd .. && cat key"),
+        "ln -s ~/.claude/plugins/data nl && cd nl && cat ../key".to_string(),
+        "ln -s \"$(cat t.txt)\" nl && cd nl && cat ../key".to_string(),
+        "ln -s \"$(cat t.txt)\" nl && cd nl && cp x.txt ../tier.json".to_string(),
+        "ln -s \"$(cat t.txt)\" nl && cd nl && cd .. && cat key".to_string(),
+        "ln -s \"$(cat t.txt)\" nl && cd nl && cd -P .. && cat key".to_string(),
+    ]
+    .into_iter()
+    .map(|line| (Call::bash(line), spelled()))
+    .collect();
+    w.assert_refused(&rows);
+    w.assert_off_like_targets(&rows);
+    w.assert_off_silent(&[
+        Call::bash("ln -s ../shared nl && cd nl && cat ../package.json"),
+        Call::bash("ln -s ~/sub nl && cd nl && cat ../notes.txt"),
+    ]);
+}

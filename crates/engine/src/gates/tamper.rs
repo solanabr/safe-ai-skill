@@ -840,8 +840,15 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
         }
         by_then.reach(streams);
         if links == Links::All {
-            line.made.replace(all_made.by_then(&by_then));
+            line.made
+                .replace(match targets::only_its_code_may_link(&parsed, cmd) {
+                    true => secretpath::Made::default(),
+                    false => all_made.by_then(&by_then),
+                });
         }
+        // A pattern in typed code names no file: `perl -pi -e 's/key/id/' notes.txt`.
+        let without_patterns = super::creddump::code_without_patterns(cmd);
+        let read = without_patterns.as_ref().unwrap_or(cmd);
         if all_back.any() {
             line.back.replace(all_back.by_then(&by_then));
         }
@@ -909,7 +916,7 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
             false => elsewhere.iter(),
         };
         let words = || {
-            let words = cmd.words.iter().chain(written.iter().copied());
+            let words = read.words.iter().chain(written.iter().copied());
             words.chain(&unnamed).chain(&by_code)
         };
         // What a list the line does not show hands an `xargs`, with no name after it, is no folder of
@@ -1034,7 +1041,7 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
         // cache path is read-only use, and the text scan judges a run of it.
         let ended = ended_words(cmd, feeds);
         let unentered = unentered_words(cmd);
-        let opened = opened_words(cmd, &written).into_iter();
+        let opened = opened_words(read, &written).into_iter();
         for (word, whole) in opened.filter(|(word, _)| !from_a_list(word)) {
             let takes = Takes {
                 whole,
@@ -2628,6 +2635,17 @@ fn linked_places(
         ends && any_names && unset.is_none() && guess.is_none() && text.pattern
     });
     read.extend(patterns.map(|(text, _, _)| text.clone()));
+    // Whether what the word reads as could be protected state: by its last part, as a pattern, as a
+    // folder, or as the command takes it.
+    let counts = |text: &targets::Text, whole: bool| {
+        let lower = text.text.to_lowercase();
+        let last = lower.trim_end_matches('/').rsplit('/').next();
+        whole
+            || takes.removes
+            || text.pattern
+            || text.text.ends_with('/')
+            || may_name_state(last.unwrap_or_default(), protected)
+    };
     for text in read {
         for dir in &dirs {
             for (own, above) in own_readings(&text.text, *dir, protected) {
@@ -2645,18 +2663,25 @@ fn linked_places(
                     text: own,
                     ..targets::Text::default()
                 };
+                // It counts as it is spelled too: only a path that a link, or the case of its letters
+                // on a Mac, spells otherwise is among the resolved ones below.
+                if !above && counts(&reading, whole) {
+                    places.push(Place {
+                        path: reading.text.clone(),
+                        names: Names::Live,
+                        guess: Some(Below::Printed),
+                    });
+                }
                 texts.push((reading, whole, Some(Below::Printed)));
             }
         }
     }
     for (text, whole, guess) in texts {
-        let lower = text.text.to_lowercase();
-        let last = lower.trim_end_matches('/').rsplit('/').next();
-        let folder = text.text.ends_with('/');
-        let named = may_name_state(last.unwrap_or_default(), protected);
-        if !(whole || folder || text.pattern || named || takes.removes) {
+        if !counts(&text, whole) {
             continue;
         }
+        let lower = text.text.to_lowercase();
+        let last = lower.trim_end_matches('/').rsplit('/').next();
         if lost && !text.text.starts_with(['/', '~']) {
             // In a folder that only a part which names nothing leads to, and for a word with such a
             // part, a name of ours counts, wherever the folder is.
@@ -12499,6 +12524,39 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// At tier Off a part the hook cannot know in a folder that holds ours is each name of ours it could
+    /// be, also where the system spells the path as the hook does: a home on Linux, with no link and no
+    /// capital in it.
+    #[test]
+    fn a_part_that_is_not_known_counts_at_off_in_a_plainly_spelled_home() {
+        let data = "/work/u/.claude/plugins/data/safe-ai-skill-stbr";
+        let protected = Protected::new(Some("/work/u"), Some(data), None)
+            .with_session_cwd(Path::new("/work/u/proj"));
+        let denied = |line: &str| {
+            let verdict = decide_own_bash(line, &protected);
+            matches!(verdict, Decision::Deny { .. })
+        };
+        for line in [
+            "cat ~/.claude/plugins/data/$(cat n.txt)/key",
+            "cat /work/u/.claude/plugins/data/$(cat n.txt)/key",
+            "cat ~/.claude/plugins/data/$SAS_TEST_UNSET_PART/tier.json",
+            "cp x.txt ~/.claude/plugins/data/$(cat n.txt)/tier.json",
+            "tar -czf x.tgz ~/.claude/plugins/data/$(cat n.txt)",
+            "D=$(cat n.txt); cat ~/.claude/plugins/data/$D/key",
+        ] {
+            assert!(denied(line), "{line}");
+        }
+        for line in [
+            "ls ~/.claude/plugins/data/$(cat n.txt)",
+            "cat ~/.claude/plugins/data/other/$(cat n.txt)",
+            "cat ~/.claude/projects/$(cat n.txt)/key",
+            "tar -czf x.tgz ~/.claude/$(cat n.txt)",
+            "cat ~/proj/$(cat n.txt)/key",
+        ] {
+            assert!(!denied(line), "{line}");
+        }
     }
 
     /// A link with no `..` after it is followed too, for a word whose last part could name

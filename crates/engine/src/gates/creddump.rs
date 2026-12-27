@@ -5098,6 +5098,24 @@ fn gives_code(text: &str) -> bool {
         || (text.starts_with('-') && !text.starts_with("--") && text.ends_with(['e', 'E']))
 }
 
+/// `cmd` with the match patterns of the code an interpreter is typed in it blanked, and the text a `s///` puts
+/// in (`perl -pe 's/key/id/'`, [`blank_patterns`]): for a guard that reads each word as a path. `None` where it
+/// has none.
+pub(crate) fn code_without_patterns(cmd: &SimpleCommand) -> Option<SimpleCommand> {
+    let start = shell::interpreter_at(&cmd.words)?;
+    let program = shell::base_name(&cmd.words.get(start)?.text);
+    let mut read = None;
+    for at in start + 2..cmd.words.len() {
+        let text = &cmd.words[at].text;
+        if text.contains('/') && gives_code(&cmd.words[at - 1].text) && only_options(cmd, start, at)
+        {
+            let read = read.get_or_insert_with(|| cmd.clone());
+            read.words[at].text = blank_patterns(text, &program, true);
+        }
+    }
+    read
+}
+
 /// Whether `name` is a Solana tool that signs with a keypair one of its options names, or the
 /// CLI's default one ([`tools`]): `metaboss`, `sugar`, `mplx` and the like.
 pub(crate) fn solana_tool(name: &str) -> bool {
