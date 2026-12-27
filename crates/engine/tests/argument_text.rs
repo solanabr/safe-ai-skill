@@ -287,10 +287,7 @@ fn a_path_an_option_leaves_out_is_not_read() {
         for command in [
             "rsync -av --exclude .env ./dist/ host:/srv/app/",
             "rsync -av --exclude=.env ./dist/ host:/srv/app/",
-            "aws s3 sync . s3://bucket --exclude \".env\"",
             "aws s3 sync dist s3://bucket --exclude \".env*\" --delete",
-            "gcloud storage rsync . gs://bucket --exclude=\".env\"",
-            "rclone copy . remote:app --exclude .env",
             "tar czf app.tgz --exclude .env --exclude='.env.*' dist",
             "zip -r app.zip . -x .env",
             "zip -r app.zip . -x .env \"node_modules/*\"",
@@ -312,6 +309,9 @@ fn a_path_an_option_leaves_out_is_not_read() {
         for command in [
             "rsync -avz --delete --exclude '.env' --exclude '.env.*' --exclude node_modules ./ me@host:/srv/app/",
             "rsync -av --filter='- .env' ./ host:/srv/app/",
+            "aws s3 sync . s3://bucket --exclude \".env\"",
+            "gcloud storage rsync . gs://bucket --exclude=\".env\"",
+            "rclone copy . remote:app --exclude .env",
             "rsync -av --exclude '*-keypair.json' --exclude id.json ./ host:/srv/app/",
         ] {
             assert_eq!(w.bash(tier, command), ask, "{tier:?} {command}");

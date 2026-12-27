@@ -2583,7 +2583,11 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
     let mut packed_as: Vec<(PathBuf, Sent)> = Vec::new();
     // Which command's output reaches each command's input through a pipe; what each tar that packs
     // to a pipe is given, and the files each command that writes them to a pipe hands on.
-    let feeds = unpack::pipe_feeds(parsed);
+    let feeds = std::cell::OnceCell::new();
+    let fed_by = |at: usize| {
+        let feeds = feeds.get_or_init(|| unpack::pipe_feeds(parsed));
+        feeds.get(at).copied().flatten()
+    };
     let mut sent: std::collections::HashMap<usize, Sent> = std::collections::HashMap::new();
     let mut emitted: std::collections::HashMap<usize, Vec<PathBuf>> =
         std::collections::HashMap::new();
@@ -2643,7 +2647,7 @@ pub(crate) fn copied_links(parsed: &Parsed, cwd: &Path) -> CopiedLinks {
             let mut places = named(&unpacking.into);
             let placing = unpacking.placing.as_ref();
             let piped = unpacking.archives.is_empty() && picked.is_none();
-            let source = at.and_then(|at| feeds.get(at).copied().flatten());
+            let source = at.and_then(fed_by);
             let patch = matches!(unpacking.by, unpack::Unpacker::Patch(_));
             // Whether a finder's folders hold more than the hook looks at.
             let cut = std::cell::Cell::new(picked.as_ref().is_some_and(|picked| !picked.all));
@@ -3244,27 +3248,33 @@ fn restored_entries(
 const MAX_THROUGH: usize = 4;
 
 /// `path` read through each copy of `placed` ([`through_copied`]), and what that gives through the
-/// others again, up to [`MAX_THROUGH`] times.
+/// others again, up to [`MAX_THROUGH`] times. One that goes to a folder above what it copies (`cp -R dist/. .`,
+/// `cp -R dist/. "$OUT/"` with no OUT, which is the root) once: what a path is through it lies there again.
 fn through_all<'a>(
     path: &Path,
     placed: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)> + Clone,
     tree: bool,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut last = vec![path.to_path_buf()];
+    // Each path with those of such copies it went through.
+    let mut last: Vec<(PathBuf, Vec<usize>)> = vec![(path.to_path_buf(), Vec::new())];
     for _ in 0..MAX_THROUGH {
-        let mut next: Vec<PathBuf> = Vec::new();
-        for path in &last {
-            for through in through_copied(path, placed.clone(), tree) {
-                if !out.contains(&through) && !next.contains(&through) {
-                    next.push(through);
+        let mut next: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+        for (path, went) in &last {
+            let copies = placed.clone().enumerate();
+            for (at, copy) in copies.filter(|(at, _)| !went.contains(at)) {
+                let above = copy.1.starts_with(copy.0).then_some(at);
+                for through in through_copied(path, [copy], tree) {
+                    if !out.contains(&through) && !next.iter().any(|(path, _)| *path == through) {
+                        next.push((through, went.iter().copied().chain(above).collect()));
+                    }
                 }
             }
         }
         if next.is_empty() {
             break;
         }
-        out.extend(next.iter().cloned());
+        out.extend(next.iter().map(|(path, _)| path.clone()));
         last = next;
     }
     out
@@ -9080,6 +9090,32 @@ fn tokenize(segment: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy that goes to a folder above what it copies is gone through once, also with others between: a
+    /// variable that nothing sets makes the root of `"$OUT/$V"`. Links and copies elsewhere are followed on.
+    #[test]
+    fn a_copy_above_what_it_copies_is_gone_through_once() {
+        let through = |path: &str, placed: &[(&str, &str)]| -> Vec<String> {
+            let placed: Vec<(PathBuf, PathBuf)> = placed
+                .iter()
+                .map(|(to, from)| (PathBuf::from(to), PathBuf::from(from)))
+                .collect();
+            let read = through_all(
+                Path::new(path),
+                placed.iter().map(|(to, from)| (to, from)),
+                false,
+            );
+            let texts = read.iter().map(|path| path.to_string_lossy().into_owned());
+            texts.collect()
+        };
+        let above = [("/p/x", "/p/app"), ("/", "/p/x/dist")];
+        let read = ["/p/x/dist/p/a", "/p/app/dist/p/a"];
+        assert_eq!(through("/p/a", &above), read);
+        assert_eq!(through("/p/a", &[("/p", "/p/dist")]), ["/p/dist/a"]);
+        let chain = [("/p/b", "/p/a"), ("/p/c", "/p/b"), ("/p/a", "/home/.ssh")];
+        let read = ["/p/b/id", "/p/a/id", "/home/.ssh/id"];
+        assert_eq!(through("/p/c/id", &chain), read);
+    }
 
     /// A path through a link the line copies ([`copied_links`]) reaches what the link it copies
     /// does, a pattern part matching the copy's name too, and a folder that holds the copy, read

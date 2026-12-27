@@ -612,7 +612,8 @@ fn case_only(text: &str) -> Option<(String, usize)> {
     let Some(after) = text.strip_prefix("${") else {
         // zsh's `$D:u`, and `$D:h` as `${D:h}`; in `$D:up` the letter is one of a longer word, as
         // bash reads it.
-        let plain = secretpath::expansion_at(text).filter(|_| text[1..].starts_with(named))?;
+        let name = text[1..].starts_with(named).then_some(text)?;
+        let plain = secretpath::expansion_at(name)?;
         let (mut kept, mut rest) = (String::new(), &text[plain.len()..]);
         while let Some(after) = rest.strip_prefix(':') {
             let letter = after.chars().next().filter(|c| MODIFIERS.contains(*c));

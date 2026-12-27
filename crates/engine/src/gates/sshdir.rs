@@ -310,11 +310,12 @@ pub fn decide_bash(command: &str, cwd: &Path, _policy: &Policy, tier: Tier) -> O
         read: &read,
     };
     let first = start.clone();
+    let answering = answers(&parsed);
     let end = targets::walk(&parsed, start, &mut |cmd, streams, scope| {
         if found.is_some() {
             return;
         }
-        let answered = streams.is_some_and(is_answered) || answers(&parsed);
+        let answered = answering || streams.is_some_and(is_answered);
         let mut written = written_in(cmd, scope).into_iter();
         let mut redirected = streams.iter().flat_map(|s| s.written());
         found = written

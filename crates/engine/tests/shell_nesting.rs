@@ -456,6 +456,70 @@ fn huge_or_deeply_nested_input_is_read_in_bounded_time() {
     }
 }
 
+/// The processor time that the finished children of this process have used.
+#[cfg(unix)]
+fn children_time() -> Duration {
+    // SAFETY: getrusage fills the struct it is given.
+    let used = unsafe {
+        let mut used: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_CHILDREN, &mut used);
+        used
+    };
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1_000);
+    time(used.ru_utime) + time(used.ru_stime)
+}
+
+/// The secrets gate answers a long line in time that grows as its length: four times as much in far less than
+/// sixteen times that. An everyday copy to a folder that only variables with no value name takes no longer
+/// than other lines. In processor time, which a busy machine does not add to.
+#[cfg(unix)]
+#[test]
+fn a_long_line_is_judged_in_time_that_grows_as_its_length() {
+    let dir = TempDir::new("long-lines");
+    let (home, data) = (dir.join("home"), dir.join("data"));
+    for made in ["home", "proj/app/dist", "tmp"] {
+        std::fs::create_dir_all(dir.join(made)).expect("create a folder");
+    }
+    let took = |line: &str| {
+        let payload = json!({
+            "session_id": "nesting", "cwd": dir.join("proj"), "permission_mode": "default",
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": line },
+        });
+        let time = |_| {
+            let before = children_time();
+            Invocation::new(&["gate-bash-secrets"])
+                .plugin_data(&data)
+                .home(&home)
+                .cwd(&dir.join("proj"))
+                .env("TMPDIR", &dir.join("tmp").to_string_lossy())
+                .stdin(payload.to_string())
+                .run();
+            children_time() - before
+        };
+        (0..3).map(time).min().expect("three runs")
+    };
+    if !perf_assertions_enabled() {
+        return;
+    }
+    // macOS scans a new binary at its first start.
+    took("ls");
+    let nested = |n: usize| "$(".repeat(n) + "echo x" + &")".repeat(n);
+    let listed = |n: usize| "`a` ".repeat(n);
+    for (what, line) in [
+        ("nested", &nested as &dyn Fn(usize) -> String),
+        ("listed", &listed),
+    ] {
+        let (few, many) = (took(&line(1_250)), took(&line(5_000)));
+        assert!(many < few * 8, "{what}: 1,250 took {few:?}, 5,000 {many:?}");
+        assert!(many < Duration::from_secs(3), "{what}: 5,000 took {many:?}");
+    }
+    let copy =
+        "cp -r app \"$TMPDIR/copy\" && cd \"$TMPDIR/copy\" && mkdir -p \"$DEPLOY_DIR/$RELEASE\" \
+                && cp -R dist/. \"$DEPLOY_DIR/$RELEASE\"";
+    let copy = took(copy);
+    assert!(copy < Duration::from_millis(400), "the copy took {copy:?}");
+}
+
 /// The stricter verdict of the two Bash gates on `command`; `""` when neither has an opinion.
 fn verdict(command: &str) -> &'static str {
     let dir = TempDir::new("nesting");

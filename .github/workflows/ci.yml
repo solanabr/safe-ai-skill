@@ -845,6 +845,7 @@ jobs:
             a_tree_past_the_walks_cap_asks_but_at_relaxed \
             a_zip_of_a_large_project_is_decided_within_a_second \
             a_long_line_of_cds_is_read_in_time \
+            a_long_line_is_judged_in_time_that_grows_as_its_length \
             past_the_cap_the_links_the_git_index_lists_are_judged \
             large_log_is_bounded \
             sweep_is_bounded \

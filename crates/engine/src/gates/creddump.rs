@@ -6116,9 +6116,9 @@ fn is_marked_text(word: &str, cwds: &[PathBuf]) -> bool {
 /// `env`, `var` (`.dev.vars`) or the CLI config's `config.y` in it.
 fn can_be_env(path: &Path) -> bool {
     let path = path.to_string_lossy().to_ascii_lowercase();
-    ["env", "var", "config.y"]
-        .iter()
-        .any(|part| path.contains(part))
+    // macOS keeps every temporary folder below `/var`.
+    let names = || path.split(['/', '\\']).filter(|name| *name != "var");
+    path.contains("env") || path.contains("config.y") || names().any(|name| name.contains("var"))
 }
 
 /// Where the code of a module given as a URL starts in `word`: `--import=data:text/javascript,…`.
