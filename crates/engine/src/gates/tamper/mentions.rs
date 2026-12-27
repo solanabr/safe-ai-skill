@@ -443,7 +443,9 @@ pub(super) fn without_patterns(command: &str) -> Cow<'_, str> {
     if !readable(&parsed) {
         return Cow::Borrowed(command);
     }
+    let printed = prints_what_may_run(&parsed);
     let texts = parsed.commands.iter().filter(|cmd| !starts_filter(cmd));
+    let texts = texts.filter(|cmd| !printed || !prints_its_text(cmd));
     let texts = texts.flat_map(Texts::of).map(|(_, text)| text.to_string());
     let left_out = parsed.commands.iter().flat_map(left_out);
     replace(command, texts.chain(left_out).collect())
@@ -460,6 +462,49 @@ pub(super) fn only_text(cmd: &SimpleCommand) -> Vec<&str> {
     texts
         .filter(|text| once(text) && !(sed && sed_opens(text)))
         .collect()
+}
+
+/// Whether `cmd` may print the text it is given, not only look for it: `sed 's/x/y/'`, `git log --format=x`.
+fn prints_its_text(cmd: &SimpleCommand) -> bool {
+    const PRINTS: &[&str] = &["--format", "--jq", "--pretty", "--template", "-q", "-t"];
+    match cmd.program().as_str() {
+        "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" | "ack" => false,
+        "git" | "gh" => {
+            let mut options = cmd.words.iter().map(|w| w.text.split('=').next());
+            options.any(|name| name.is_some_and(|name| PRINTS.contains(&name)))
+        }
+        _ => true,
+    }
+}
+
+/// Whether the line may run what it prints into a file: one it runs, or any that a script it runs may read.
+fn prints_what_may_run(parsed: &Parsed) -> bool {
+    let into = |cmd: &SimpleCommand| {
+        let words = || cmd.words.iter().skip(1).map(|w| w.text.as_str());
+        let in_place = |word: &str| word.starts_with("-i") || word.starts_with("--in-place");
+        match cmd.program().as_str() {
+            "tee" | "sponge" | "dd" => true,
+            "sed" | "gsed" | "yq" => words().any(in_place),
+            _ => false,
+        }
+    };
+    let writers = || parsed.commands.iter().filter(|cmd| into(cmd));
+    // The files among a writer's words.
+    let files = |cmd: &'_ SimpleCommand| -> Vec<String> {
+        let texts: Vec<usize> = Texts::of(cmd).into_iter().map(|(at, _)| at).collect();
+        let words = cmd.words.iter().enumerate().skip(1);
+        let words = words.filter(|(at, word)| !texts.contains(at) && !word.text.is_empty());
+        let words = words.map(|(_, word)| word.text.clone());
+        words.filter(|word| !word.starts_with('-')).collect()
+    };
+    let edited = || writers().flat_map(files).any(|file| may_run(parsed, &file));
+    let scripted = parsed.commands.iter().any(|cmd| given_file(cmd).is_some());
+    let written = || parsed.output_files.iter().any(|file| may_run(parsed, file));
+    let kept = |file: &String| !NO_FILE.contains(&file.as_str());
+    match scripted {
+        true => writers().next().is_some() || parsed.output_files.iter().any(kept),
+        false => written() || edited(),
+    }
 }
 
 /// What a finder leaves out by a name or a path (`find . -not -path './x/*'`): it hands none of that
@@ -650,6 +695,9 @@ fn is_quiet_code(parsed: &Parsed, files: &[&str], texts: &[String]) -> bool {
     parsed.runs_only_code(files) && !texts.iter().any(for_shell) && files.iter().all(quiet)
 }
 
+/// What keeps nothing that is written to it.
+const NO_FILE: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr"];
+
 /// Whether something may run what a line writes to `file`: the line itself ([`Parsed::may_run`]), or the
 /// system later, by itself. A document is no program, whatever else names it.
 pub(super) fn may_run(parsed: &Parsed, file: &str) -> bool {
@@ -678,7 +726,7 @@ pub(super) fn may_run(parsed: &Parsed, file: &str) -> bool {
         ".profile",
         ".envrc",
     ];
-    if matches!(file, "/dev/null" | "/dev/stdout" | "/dev/stderr") {
+    if NO_FILE.contains(&file) {
         return false;
     }
     let name = shell::base_name(file);
@@ -822,21 +870,59 @@ fn bodies(command: &str) -> Vec<(Range<usize>, String)> {
 /// Programs that run what another command on the line prints.
 const RUNS_TEXT: &[&str] = &["eval", "xargs", "parallel", "at", "batch"];
 
-/// Whether `parsed` is the whole line, and nothing on it runs what another command prints.
+/// Whether `parsed` is the whole line, and nothing on it runs what another command prints: a shell that is given
+/// a file nothing else on the line names runs what was in that before ([`runs_another_file`]).
 fn readable(parsed: &Parsed) -> bool {
     let runs_text = |cmd: &SimpleCommand| {
         let program = cmd.program();
-        shell::is_shell(&program)
-            || RUNS_TEXT.contains(&program.as_str())
-            || matches!(program.as_str(), "source" | ".") && !sources_a_file(cmd, parsed)
+        let runs = shell::is_shell(&program) || matches!(program.as_str(), "source" | ".");
+        RUNS_TEXT.contains(&program.as_str()) || (runs && !runs_another_file(cmd, parsed))
     };
     !parsed.unparseable && !parsed.too_deep && !parsed.commands.iter().any(runs_text)
 }
 
-/// Whether `source` gets a file that was there before the line, and no text from it.
-fn sources_a_file(cmd: &SimpleCommand, parsed: &Parsed) -> bool {
-    let text = |w: &Word| w.dynamic || ["/dev/", "/proc/"].iter().any(|d| w.text.starts_with(d));
-    parsed.output_files.is_empty() && cmd.words.get(1).is_some_and(|w| !text(w))
+/// The file that the shell or `source` `cmd` is given to run.
+fn given_file(cmd: &SimpleCommand) -> Option<&Word> {
+    let program = cmd.program();
+    let mut words = cmd.words.iter().skip(1);
+    if matches!(program.as_str(), "source" | ".") {
+        return words.next();
+    }
+    if !shell::is_shell(&program) {
+        return None;
+    }
+    while let Some(word) = words.next() {
+        let Some(option) = word.text.strip_prefix(['-', '+']) else {
+            return Some(word);
+        };
+        match option {
+            "o" | "O" | "-rcfile" | "-init-file" => _ = words.next(),
+            // `-c TEXT`, `-s`: no file.
+            _ if !option.starts_with('-') && option.contains(['c', 's']) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `cmd` is given a file to run ([`given_file`]) that the line does not write: one it spells out, which
+/// no other word and no file it writes may be.
+fn runs_another_file(cmd: &SimpleCommand, parsed: &Parsed) -> bool {
+    let shown = |text: &str| !text.contains(['$', '`', '*', '?', '[', '{', '(']);
+    let Some(file) = given_file(cmd).filter(|w| !w.dynamic && shown(&w.text)) else {
+        return false;
+    };
+    let name = shell::base_name(&file.text);
+    let names = |text: &str| {
+        let parts = |c: char| c.is_whitespace() || "/=\"'<>;&|(){},:".contains(c);
+        text.to_ascii_lowercase().split(parts).any(|p| p == name)
+    };
+    let words = parsed.commands.iter().flat_map(|c| &c.words);
+    let named = words.filter(|w| names(&w.text)).count();
+    let written = |file: &String| names(file) || !shown(file);
+    !["/dev/", "/proc/"].iter().any(|d| file.text.starts_with(d))
+        && named == 1
+        && !parsed.output_files.iter().any(written)
 }
 
 /// `command` with each of `texts` made one word, where it stands in quotes or by itself. A text that
