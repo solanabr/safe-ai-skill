@@ -2028,6 +2028,9 @@ fn a_call_of_the_codes_own_function_starts_what_its_body_starts() {
         (Node, "const cp=require('child_process'); const H=process.env.HOME; function run(c){cp.execSync(c)}; run('rm -rf '+H)", "rm -rf ~"),
         (Node, "const cp=require('child_process'); const b=(c)=>cp.execSync(c); const a=(c)=>b(c); a('rm -rf ~/n')", "rm -rf ~/n"),
         (Node, "const cp=require('child_process'); function run(c){ if (c) { run(c.slice(1)); } cp.execSync(c) }; run('rm -rf ~/r')", "rm -rf ~/r"),
+        (Python, "import subprocess\ndef a(*w):\n    cmd = ['nice', *w]\n    subprocess.run(cmd)\ndef b(*w):\n    cmd = ['ls', *w]\n    subprocess.run(cmd)\nb('x')\na('rm', '-rf', '~/a')\n", "nice rm -rf ~/a"),
+        (Python, "import subprocess\ndef run(*a, **kw):\n    program, *rest = a\n    subprocess.run([program, *rest], **kw)\nCMD = ('rm', '-rf')\nrun(*CMD, '~/b', check=True)\n", "rm -rf ~/b"),
+        (Python, "import os\nclass Tool:\n    def run(self, c): os.system(c)\ntool = Tool()\ntool.run('rm -rf ~/c')\n", "rm -rf ~/c"),
     ] {
         let lines = launched(code, tongue);
         assert!(lines.iter().any(|line| line == want), "{want}: {lines:?} in {code}");
@@ -2038,6 +2041,8 @@ fn a_call_of_the_codes_own_function_starts_what_its_body_starts() {
         (Python, "import subprocess\ndef say(cmd): subprocess.run(['echo', cmd])\nsay('rm -rf ~')\n"),
         (Python, "import subprocess\ndef run(*a): subprocess.run(a)\nrun('git','status')\n"),
         (Node, "function show(c){ console.log(c) }; show('rm -rf ~')"),
+        (Python, "import os\nimport other\nclass Tool:\n    def run(self, c): os.system(c)\nother.run('rm -rf ~')\n"),
+        (Python, "import subprocess\ncmd = ['rm', '-rf', '~']\ncmd[0] = 'ls'\nsubprocess.run(cmd)\n"),
         (Node, "const cp=require('child_process'); const say=(c)=>cp.execFileSync('echo',[c]); say('rm -rf ~')"),
     ] {
         let lines = launched(code, tongue);

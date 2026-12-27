@@ -437,7 +437,6 @@ fn code_that_builds_the_command_asks() {
         &[
             "python3 - <<'PY'\nimport subprocess\nBASE = [\"solana\", \"-um\"]\nsubprocess.run([*BASE, \"transfer\", \"TO\", \"5\"])\nPY",
             "python3 - <<'PY'\nimport subprocess\ncmd = [\"solana\"]\ncmd += [\"transfer\", \"TO\", \"5\", \"--url\", \"mainnet-beta\"]\nsubprocess.run(cmd, check=True)\nPY",
-            "python3 - <<'PY'\nimport subprocess\ncmd = [\"spl-token\"]\ncmd.extend([\"transfer\", \"TO\", \"5\"])\nsubprocess.run(cmd)\nPY",
             "python3 - <<'PY'\nimport subprocess, shutil\ncli = shutil.which(\"solana\")\nsubprocess.run([cli, \"transfer\", \"TO\", \"5\", \"-um\"], check=True)\nPY",
             "python3 - <<'PY'\nimport os, subprocess\ncli = os.path.expanduser(\"~/.local/share/solana/install/active_release/bin/solana\")\nsubprocess.run([cli, \"transfer\", \"TO\", \"5\", \"-um\"])\nPY",
             "python3 - <<'PY'\nimport subprocess\nSOLANA = \"solana\"\nsubprocess.run(f\"{SOLANA} transfer TO 5 -um\", shell=True)\nPY",
@@ -448,6 +447,15 @@ fn code_that_builds_the_command_asks() {
             "node - <<'JS'\nconst { spawnSync } = require('child_process');\nconst cmd = ['solana'];\ncmd.push('transfer', 'TO', '5');\nspawnSync(cmd[0], cmd.slice(1));\nJS",
             "ruby - <<'RB'\nbase = %w[solana -um]\nsystem(*base, \"transfer\", \"TO\", \"5\")\nRB",
             "npx zx <<'JS'\nawait $`solana transfer TO 5 -um`\nJS",
+        ],
+    );
+    // One whose every word is known is refused, as in a list at once ([`a_list_of_arguments_is_judged_with_its_cluster`]).
+    expect(
+        "code-built-known",
+        "deny",
+        &[
+            "python3 - <<'PY'\nimport subprocess\ncmd = [\"spl-token\"]\ncmd.extend([\"transfer\", \"TO\", \"5\"])\nsubprocess.run(cmd)\nPY",
+            "node - <<'JS'\nconst { execFileSync } = require('child_process');\nconst url = 'devnet';\nclass D { deploy(url) { execFileSync('solana', ['program', 'deploy', 'a.so', '--url', url]); } }\nnew D().deploy('mainnet-beta');\nJS",
         ],
     );
 }
@@ -601,7 +609,6 @@ fn a_command_that_code_changes_on_the_way() {
         // A name that may be something else.
         py("url = \"devnet\"\nso = \"a.so\"\nif len(sys.argv) > 2:\n    url, so = sys.argv[1], sys.argv[2]\nrun([\"solana\", \"program\", \"deploy\", so, \"--url\", url])"),
         py("def deploy(url=\"devnet\"): run([\"solana\", \"program\", \"deploy\", \"a.so\", \"--url\", url])\ndeploy(); deploy(\"mainnet-beta\")"),
-        js("const url = 'devnet';\nclass D { deploy(url) { execFileSync('solana', ['program', 'deploy', 'a.so', '--url', url]); } }\nnew D().deploy('mainnet-beta');"),
         js("let url = 'devnet';\nprocess.argv[2] && (url = process.argv[2]);\nexecFileSync('solana', ['program', 'deploy', 'a.so', '--url', url]);"),
         js("let url = 'devnet';\n[, , url = 'devnet'] = process.argv;\nexecFileSync('solana', ['program', 'deploy', 'a.so', '--url', url]);"),
         // The program in a text that is filled in.

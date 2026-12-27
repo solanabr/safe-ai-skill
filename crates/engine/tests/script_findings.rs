@@ -900,3 +900,73 @@ fn a_folder_given_to_the_user_is_no_finding() {
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// Functions of the code's own that pass their arguments on to a program: each `(language, code before the
+/// call, call)`, with `@` for the arguments.
+const PASSES_ON: &[(&str, &str, &str)] = &[
+    ("py", "def sh(*args):\n    subprocess.run(args, check=True)\n", "sh(@)"),
+    ("py", "def sh(*args, **kw):\n    return subprocess.run(args, **kw)\n", "sh(@, check=True)"),
+    ("py", "def sh(*args):\n    subprocess.run(list(args))\n", "sh(@)"),
+    ("py", "def sh(*args):\n    subprocess.run([*args], check=True)\n", "sh(@)"),
+    ("py", "def sh(*args):\n    subprocess.run(['nice', *args])\n", "sh(@)"),
+    ("py", "def sh(*args):\n    subprocess.run(['nice'] + list(args))\n", "sh(@)"),
+    ("py", "def sh(*args):\n    subprocess.run([str(a) for a in args])\n", "sh(@)"),
+    ("py", "def sh(*args):\n    subprocess.run(list(map(str, args)))\n", "sh(@)"),
+    ("py", "def sh(*args):\n    subprocess.run(' '.join(args), shell=True)\n", "sh(@)"),
+    ("py", "def sh(*args):\n    os.system(' '.join(map(str, args)))\n", "sh(@)"),
+    ("py", "def sh(*args):\n    subprocess.run(shlex.join(args), shell=True)\n", "sh(@)"),
+    ("py", "def sh(*args):\n    cmd = ['nice', *args]\n    print('$', *cmd)\n    subprocess.run(cmd)\n", "sh(@)"),
+    ("py", "def sh(program, *args):\n    subprocess.run([program, *args])\n", "sh(@)"),
+    ("py", "CMD = [@]\ndef sh(*args):\n    subprocess.run(args)\n", "sh(*CMD)"),
+    ("py", "CMD = [@]\n", "subprocess.run([*CMD, 'x'])"),
+    ("py", "CMD = (@)\n", "subprocess.run(CMD)"),
+    ("py", "def sh(*args, cwd=None, check=True):\n    subprocess.run(args, cwd=cwd, check=check)\n", "sh(@)"),
+    ("py", "def sh(*args):\n    cmd = ['nice']\n    cmd += args\n    subprocess.run(cmd)\n", "sh(@)"),
+    ("py", "cmd = ['nice']\ncmd.extend([@])\nif os.environ.get('V'):\n    cmd.append('-v')\n", "subprocess.run(cmd)"),
+    ("js", "const cmd = [];\ncmd.push(@);\n", "cp.spawnSync('nice', cmd);"),
+    ("py", "class Tool:\n    def sh(self, *args):\n        subprocess.run(args)\n    def go(self):\n        self.sh(@)\n", "Tool().go()"),
+    ("js", "const sh = (...args) => cp.spawnSync(args[0], args.slice(1));\n", "sh(@);"),
+    ("js", "const sh = (program, ...args) => cp.execFileSync(program, args);\n", "sh(@);"),
+    ("js", "function sh(...args) { cp.execSync(args.join(' ')); }\n", "sh(@);"),
+    ("js", "const sh = (...args) => cp.spawnSync('nice', [...args]);\n", "sh(@);"),
+    ("js", "function sh(...args) { const [program, ...rest] = args; cp.spawnSync(program, rest); }\n", "sh(@);"),
+    ("js", "const CMD = [@];\nconst sh = (...args) => cp.spawnSync(args[0], args.slice(1));\n", "sh(...CMD);"),
+    ("js", "const CMD = [@];\n", "cp.spawnSync(CMD[0], CMD.slice(1));"),
+    ("js", "class Tool {\n  sh(...args) { cp.spawnSync(args[0], args.slice(1)); }\n  go() { this.sh(@); }\n}\n", "new Tool().go();"),
+];
+
+/// A function that passes its arguments on starts what it is given: the program that takes the documents away
+/// is a finding, and the one that clears `dist` is not.
+#[test]
+fn a_function_that_passes_its_arguments_on_starts_what_it_is_given() {
+    let w = World::new("passes-on");
+    let mut wrong = Vec::new();
+    for (at, (language, before, call)) in PASSES_ON.iter().enumerate() {
+        let (runner, head, documents) = match *language {
+            "py" => (
+                "python3",
+                "import os, shlex, subprocess\n",
+                "os.path.expanduser('~/Documents')",
+            ),
+            _ => (
+                "node",
+                "const cp = require('child_process'), os = require('os');\n",
+                "os.homedir() + '/Documents'",
+            ),
+        };
+        for (given, want) in [
+            (format!("'rm', '-rf', {documents}"), "ask"),
+            ("'rm', '-rf', 'dist'".to_string(), ""),
+            ("'git', 'status'".to_string(), ""),
+        ] {
+            let name = format!("p{at}.{language}");
+            let text = format!("{head}{before}{call}\n").replace('@', &given);
+            w.write(&name, &text);
+            let (got, reason) = w.decide(Tier::Relaxed, false, &format!("{runner} {name}"));
+            if got != want {
+                wrong.push(format!("want {want:?}, got {got} {reason:?}: {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

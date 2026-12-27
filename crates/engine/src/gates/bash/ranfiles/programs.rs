@@ -7,12 +7,13 @@ use std::rc::Rc;
 use super::checks::REQUIRED_FS;
 use super::discovery::Kind;
 use super::key_use::{last_name, MAKES_A_PATH};
+use super::lists::{all_inside, on_one_line, one_of, taken_from};
 use super::program_imports::{imported_system, imports, statements, Starts, STARTS};
 #[cfg(doc)]
 use super::source::read_code;
 use super::source::{
-    changed_after, inside, is_name, offset_of, read_starts, reassigned, restored, runs_strings,
-    split_top, statement_of, text_spans, value_of, LINE_END,
+    added_after, changed_after, inside, is_name, offset_of, read_starts, reassigned, restored,
+    runs_strings, split_top, statement_of, text_spans, value_of, Added, LINE_END,
 };
 #[cfg(doc)]
 use super::CliLines;
@@ -176,6 +177,9 @@ fn value_parts(
                 .flat_map(|(at, text)| part(from + at, text))
                 .collect(),
         );
+    }
+    if let Some(parts) = words_put_in(code, from, expr, value, path, depth + 1) {
+        return Some(parts);
     }
     // A variable of the environment that may not be set, and the keypair's path that stands for it then.
     // A program's name that does is not known: the variable may name another.
@@ -948,6 +952,7 @@ fn lines_of(
             let line = line_of(&ends, place);
             // `if (!fs.existsSync(p)) save(p, key)`
             if let Some(wrote) = start.known.as_mut().and_then(|known| known.wrote.as_mut()) {
+                wrote.arg = super::wrappers::as_spelled(&wrote.arg);
                 if super::overwrites::only_where_missing(code, kind, &wrote.arg, place) {
                     continue;
                 }
@@ -2052,35 +2057,62 @@ fn member_of<'t>(object: &'t str, key: &str) -> Option<(usize, &'t str)> {
     })
 }
 
+/// How many variables deep a list is followed, and how many other lists one may take words from.
+const MOST_LISTS: u8 = 3;
+const MOST_SPREADS: usize = 8;
+
 /// Whether `text` at `at` of `code` is a list: a literal, a string split into its words, a variable
-/// given one (`cmd = ['solana', …]; run(cmd)`), or lists joined with `+`, each of them one of these
-/// (`RM + [path]`).
+/// given one (`cmd = ['solana', …]; run(cmd)`), what is made of the words of one ([`taken_from`]),
+/// or lists joined with `+`, each of them one of these (`RM + [path]`).
 fn is_list_at(code: &str, text: &str, at: usize) -> bool {
+    is_list(code, text, at, 0)
+}
+
+fn is_list(code: &str, text: &str, at: usize, depth: u8) -> bool {
+    let at = at + (text.len() - text.trim_start().len());
     let trimmed = text.trim();
-    if trimmed.starts_with('[') || is_split(trimmed) {
+    let literal = trimmed.starts_with('[')
+        && super::wrappers::matching(trimmed, 0) == Some(trimmed.len() - 1);
+    if literal || is_split(trimmed) {
         return true;
+    }
+    if depth > MOST_LISTS {
+        return false;
     }
     if is_name(trimmed) {
         return value_of(code, trimmed, at).is_some_and(|given| {
             let given = statement_of(given.trim_start());
-            given.starts_with('[') || is_split(given)
+            offset_of(code, given).is_some_and(|at| is_list(code, given, at, depth + 1))
         });
     }
-    let joined = split_top(text, '+');
-    joined.len() > 1
-        && joined
+    if let Some((list_at, list, _)) = taken_from(trimmed) {
+        return is_list(code, list, at + list_at, depth);
+    }
+    let joined = split_top(trimmed, '+');
+    match joined.len() {
+        1 => tuple_inside(trimmed).is_some(),
+        _ => joined
             .iter()
-            .all(|&(part_at, part)| is_list_at(code, part, at + part_at))
+            .all(|&(part_at, part)| is_list(code, part, at + part_at, depth)),
+    }
 }
 
-/// The parts of each word of the list literal `list` at `from` of `code`, or of the one a
-/// variable of that name was given ([`value_parts`]). None when it is no list the code shows.
+/// What the tuple `text` holds: `('rm', '-rf')`.
+fn tuple_inside(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('(').and_then(|_| all_inside(text, 1))?;
+    (split_top(inner, ',').len() > 1).then_some(inner)
+}
+
+/// The parts of each word of the list `list` at `from` of `code` ([`is_list_at`]), or of the one a
+/// variable of that name was given and what the code adds to it ([`added_after`]), each as
+/// [`value_parts`] makes it. None when it is no list the code shows.
 fn list_parts(
     code: &str,
     from: usize,
     list: &str,
     value: (usize, usize),
     path: &str,
+    depth: u8,
 ) -> Option<Vec<Vec<Piece>>> {
     let from = from + (list.len() - list.trim_start().len());
     let list = list.trim();
@@ -2092,35 +2124,110 @@ fn list_parts(
                 .collect(),
         );
     }
+    if depth > MOST_LISTS {
+        return None;
+    }
     // Lists joined with `+` are one list (`RM + [path]`).
     let joined = split_top(list, '+');
     if joined.len() > 1 {
         let mut words = Vec::new();
         for (at, part) in joined {
-            words.extend(list_parts(code, from + at, part, value, path)?);
+            words.extend(list_parts(code, from + at, part, value, path, depth)?);
         }
         return Some(words);
     }
+    if let Some((at, taken, skip)) = taken_from(list) {
+        let words = list_parts(code, from + at, taken, value, path, depth)?;
+        // Which words are left is not known past a list that is not.
+        let known = !words
+            .iter()
+            .take(skip)
+            .any(|word| *word == [Piece::Unknown]);
+        return known.then(|| words.into_iter().skip(skip).collect());
+    }
+    // The words between commas at `at`, those of a list it takes in too: `['nice', *args]`.
+    let mut spreads = 0;
+    let mut words_at = |at: usize, inner: &str| {
+        let mut words = Vec::new();
+        for (item_at, item) in split_top(inner, ',') {
+            let bare = item.trim();
+            if bare.is_empty() {
+                continue;
+            }
+            let start = at + item_at + (item.len() - item.trim_start().len());
+            let spread = bare.strip_prefix("...").or_else(|| bare.strip_prefix('*'));
+            let Some(spread) = spread else {
+                let made = value_parts(code, start, bare, value, path, depth);
+                words.push(made.unwrap_or_else(|| vec![Piece::Unknown]));
+                continue;
+            };
+            spreads += 1;
+            let start = start + bare.len() - spread.len();
+            let made = (spreads <= MOST_SPREADS && is_list_at(code, spread, start))
+                .then(|| list_parts(code, start, spread, value, path, depth));
+            words.extend(made.flatten().unwrap_or_else(|| vec![vec![Piece::Unknown]]));
+        }
+        words
+    };
     if is_name(list) {
         let given = value_of(code, list, from)?;
-        if reassigned(code, list, from) || changed_after(code, list, offset_of(code, given)?, from)
-        {
+        if reassigned(code, list, from) {
             return None;
         }
         let given = statement_of(given.trim_start());
-        return list_parts(code, offset_of(code, given)?, given, value, path);
+        let at = offset_of(code, given)?;
+        let added = added_after(code, list, at, from)?;
+        let mut words = list_parts(code, at, given, value, path, depth + 1)?;
+        for more in added {
+            match more {
+                Added::Words(at, inner) => words.extend(words_at(at, inner)),
+                Added::List(at, more) => {
+                    words.extend(list_parts(code, at, more, value, path, depth + 1)?);
+                }
+            }
+        }
+        return Some(words);
     }
-    let inner = list.strip_prefix('[')?.strip_suffix(']')?;
-    let items = split_top(inner, ',');
-    let items = items.iter().filter(|(_, item)| !item.trim().is_empty());
-    Some(
-        items
-            .map(|(at, item)| {
-                value_parts(code, from + 1 + at, item, value, path, 0)
-                    .unwrap_or_else(|| vec![Piece::Unknown])
-            })
-            .collect(),
-    )
+    let inner = list.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
+    let inner = inner.or_else(|| tuple_inside(list))?;
+    Some(words_at(from + 1, inner))
+}
+
+/// The parts of the line that the code makes of the words of a list ([`on_one_line`]), and of the one word it
+/// takes of one ([`one_of`]); None for another expression `expr` at `from` of `code`.
+fn words_put_in(
+    code: &str,
+    from: usize,
+    expr: &str,
+    value: (usize, usize),
+    path: &str,
+    depth: u8,
+) -> Option<Vec<Piece>> {
+    if let Some(line) = on_one_line(expr) {
+        let at = from + line.at;
+        if !is_list_at(code, line.list, at) {
+            return None;
+        }
+        let words = list_parts(code, at, line.list, value, path, depth)?;
+        let mut out = Vec::new();
+        for (i, word) in words.into_iter().enumerate() {
+            if i > 0 {
+                out.push(Piece::Text(line.between.to_string()));
+            }
+            match known_text(&word).filter(|_| line.quoted) {
+                Some(text) => out.push(Piece::Text(quoted_word(&text))),
+                None => out.extend(word),
+            }
+        }
+        return Some(out);
+    }
+    let (list, at) = one_of(expr)?;
+    if !is_list_at(code, list, from) {
+        return None;
+    }
+    let words = list_parts(code, from, list, value, path, depth)?;
+    let known = !words.iter().take(at).any(|word| *word == [Piece::Unknown]);
+    words.into_iter().nth(at).filter(|_| known)
 }
 
 /// Whether `text` makes a list of the words of a literal ([`split_words`]).
@@ -2530,11 +2637,11 @@ pub(super) fn line_parts(
     let rest = &args[1..];
     let unknown = || vec![vec![Piece::Unknown]];
     let (words, options) = if is_list_at(code, first, from + first_at) {
-        let words = list_parts(code, from + first_at, first, value, path);
+        let words = list_parts(code, from + first_at, first, value, path, 0);
         (words.unwrap_or_else(unknown), rest)
     } else if first.trim_start().starts_with('{') {
         let (at, cmd) = member_of(first, "cmd")?;
-        let words = list_parts(code, from + first_at + at, cmd, value, path);
+        let words = list_parts(code, from + first_at + at, cmd, value, path, 0);
         (words.unwrap_or_else(unknown), &args[..])
     } else {
         let program = value_parts(code, from + first_at, first, value, path, 0);
@@ -2760,12 +2867,12 @@ fn arguments_of(
     path: &str,
 ) -> Option<Vec<Vec<Piece>>> {
     if is_split(second) {
-        return list_parts(code, at, second, value, path);
+        return list_parts(code, at, second, value, path, 0);
     }
     match given_as(code, at, second)? {
-        Given::List => list_parts(code, at, second, value, path),
+        Given::List => list_parts(code, at, second, value, path, 0),
         Given::Object(object_at, object) => match member_of(object, "args") {
-            Some((member, list)) => list_parts(code, object_at + member, list, value, path),
+            Some((member, list)) => list_parts(code, object_at + member, list, value, path, 0),
             None if spreads(object) => None,
             None => Some(Vec::new()),
         },
@@ -2805,7 +2912,7 @@ fn given_as<'c>(code: &'c str, at: usize, option: &'c str) -> Option<Given<'c>> 
     if text.starts_with('{') {
         return Some(Given::Object(at + lead, text));
     }
-    if text.starts_with('[') {
+    if is_list_at(code, text, at + lead) {
         return Some(Given::List);
     }
     if is_function(text) {

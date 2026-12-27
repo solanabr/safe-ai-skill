@@ -3,17 +3,18 @@
 //! parameters, after the text ([`super::programs`]): `def run(cmd): subprocess.run(cmd,
 //! shell=True)` then `run('rm -rf ~')` starts `rm -rf ~`. A rest parameter (`*a`, `...a`) is the
 //! list of the arguments left, and so are its tail (`a[1:]`, `a.slice(1)`) and items (`a[0]`); a
-//! parameter the call does not give is its default, or a value not known. A function that calls
-//! such a function is one too, [`MOST_DEPTH`] deep, and a call within the function's own body is
-//! not read again. Python's `def` and Node's `function`, `const f = (…) =>` and
-//! `const f = function (…)`; not methods.
+//! parameter the call does not give is its default, or a value not known, and `**options` are the
+//! keyword arguments left. A function that calls such a function is one too, [`MOST_DEPTH`] deep, and
+//! a call within the function's own body is not read again. Python's `def` and Node's `function`,
+//! `const f = (…) =>` and `const f = function (…)`; and the methods of a class of the code's own, called
+//! on `self` or `this`, or on an object the code makes of the class.
 
 use std::collections::HashSet;
 use std::ops::Range;
 
 use super::discovery::Kind;
 use super::programs::Start;
-use super::source::split_top;
+use super::source::{is_name, split_top, value_of};
 use crate::gates::envread::calls;
 use crate::gates::secrets::in_spans;
 
@@ -32,16 +33,20 @@ const NOT_GIVEN: &str = "__sas_not_given__";
 /// A function of the code's own.
 struct Local<'a> {
     name: &'a str,
+    /// Whether it is a method: called on an object, which is not among its parameters.
+    method: bool,
     /// Its parameters in order; None where a parameter is not a plain name (`{ a, b }`).
     params: Vec<Option<Param<'a>>>,
     /// Its body in the code.
     body: Range<usize>,
 }
 
-/// A parameter: its name, whether it takes the arguments left (`*a`, `...a`), and its default.
+/// A parameter: its name, whether it takes the arguments left (`*a`, `...a`) or the keyword arguments left
+/// (`**a`), and its default.
 struct Param<'a> {
     name: &'a str,
     rest: bool,
+    keywords: bool,
     default: Option<&'a str>,
 }
 
@@ -91,8 +96,9 @@ pub(super) fn calls_of(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (at, name, args) in calls_in(code, &wrappers, spans) {
-        let Some(local) = locals.iter().find(|local| local.name == name) else {
+    for (at, name, method, args) in calls_in(code, &wrappers, spans) {
+        let called = |local: &&Local| local.name == name && local.method == method;
+        let Some(local) = locals.iter().find(called) else {
             continue;
         };
         // A call in the function's own body is the function calling itself.
@@ -164,8 +170,9 @@ fn bodies_of<'a>(
     local: &Local<'a>,
 ) -> Vec<(usize, String)> {
     let calls = calls_in(code, &HashSet::from([local.name]), spans).into_iter();
-    let calls = calls.filter(|(at, ..)| !local.body.contains(at));
-    let given = calls.map(|(at, _, args)| (at, substituted(code, kind, local, &args)));
+    let calls =
+        calls.filter(|(at, _, method, _)| *method == local.method && !local.body.contains(at));
+    let given = calls.map(|(at, _, _, args)| (at, substituted(code, kind, local, &args)));
     given.take(MOST_CALLS).collect()
 }
 
@@ -245,14 +252,16 @@ fn expand<'a>(
     if out.len() >= MOST_CALLS {
         return;
     }
-    let body = substituted(code, kind, local, args);
+    let body = taken_apart(&substituted(code, kind, local, args), kind);
+    let body = with_own_names(&body, kind, &format!("{}_{depth}", out.len()));
     if depth < MOST_DEPTH {
         let inner = calls_in(&body, wrappers, &[]);
-        for (_, name, inner_args) in inner {
+        for (_, name, method, inner_args) in inner {
             if visited.contains(&name) {
                 continue;
             }
-            let Some(callee) = locals.iter().find(|l| l.name == name) else {
+            let called = |local: &&Local| local.name == name && local.method == method;
+            let Some(callee) = locals.iter().find(called) else {
                 continue;
             };
             let owned: Vec<String> = inner_args.iter().map(|arg| arg.to_string()).collect();
@@ -274,6 +283,120 @@ fn expand<'a>(
         }
     }
     out.push((at, body));
+}
+
+/// What stands after the name of a variable that a body sets itself, before a mark of its own.
+const OWN: &str = "__sas_own_";
+
+/// `body` with each variable it sets under a name of its own, with `mark` in it: a value that the function in
+/// the code, or the body of another call, gives one of that name is not this one's.
+fn with_own_names(body: &str, kind: Kind, mark: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let code = code_parts(body, kind);
+    let mut out = String::with_capacity(body.len());
+    let mut own: Vec<&str> = Vec::new();
+    let mut from = 0;
+    for (at, _) in body.match_indices('=') {
+        let plain = !body[at + 1..].starts_with(['=', '>']) && code.iter().any(|c| c.contains(&at));
+        let before = body[..at].trim_end();
+        let start = before.trim_end_matches(word).len();
+        let lead = before[..start].trim_end_matches([' ', '\t']);
+        let declared = ["const", "let", "var"]
+            .iter()
+            .any(|kind| lead.ends_with(kind));
+        let sets = declared || lead.is_empty() || lead.ends_with(['\n', ';', '{', '}']);
+        if !plain || !sets || start == before.len() || start < from {
+            continue;
+        }
+        let name = &before[start..];
+        if !own.contains(&name) {
+            own.push(name);
+        }
+        out.push_str(&body[from..start]);
+        out.push_str(&format!("{name}{OWN}{mark}"));
+        from = before.len();
+    }
+    out.push_str(&body[from..]);
+    let named = |name: &&'_ str| Value::Is(format!("{name}{OWN}{mark}"));
+    let values: Vec<(&str, Value)> = own.iter().map(|name| (*name, named(name))).collect();
+    replace_names(&out, kind, &values)
+}
+
+/// `text` of a body with the names the code gives its variables ([`with_own_names`]).
+pub(super) fn as_spelled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(OWN) {
+        out.push_str(before);
+        rest = after.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `body` with each list that it takes apart into variables given to them one by one: `const [program, ...rest]
+/// = ['rm', '-rf']`, `program, *rest = ['rm', '-rf']`.
+fn taken_apart(body: &str, kind: Kind) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some((start, end, given)) = first_taken_apart(rest, kind) {
+        out.push_str(&rest[..start]);
+        out.push_str(&given);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where the first statement of `text` that takes a list apart starts and ends, and those in its place.
+fn first_taken_apart(text: &str, kind: Kind) -> Option<(usize, usize, String)> {
+    text.match_indices("= [").find_map(|(at, _)| {
+        let before = text[..at].trim_end();
+        let (start, names) = match kind {
+            Kind::Python => {
+                let line = before.rfind(['\n', ';']).map_or(0, |i| i + 1);
+                let names = before[line..].trim_start();
+                (before.len() - names.len(), names)
+            }
+            _ => {
+                let open = before.strip_suffix(']')?.rfind('[')?;
+                let lead = before[..open].trim_end();
+                let kinds = ["const", "let", "var"];
+                let word = kinds.iter().find(|word| lead.ends_with(**word))?;
+                (lead.len() - word.len(), &before[open + 1..before.len() - 1])
+            }
+        };
+        let close = matching(text, at + 2)?;
+        let items: Vec<&str> = split_top(&text[at + 3..close], ',')
+            .into_iter()
+            .map(|(_, item)| item.trim())
+            .filter(|item| !item.is_empty())
+            .collect();
+        let names: Vec<&str> = names.split(',').map(str::trim).collect();
+        if names.len() < 2 {
+            return None;
+        }
+        // One of a list that takes in another is read where it is used: `[*cmd, 'x'][0]`.
+        let spread = items.iter().any(|item| item.starts_with(['*', '.']));
+        let all = &text[at + 2..=close];
+        let mut set = Vec::new();
+        for (place, name) in names.iter().enumerate() {
+            let left = name.strip_prefix("...").or_else(|| name.strip_prefix('*'));
+            let bare = left.unwrap_or(name);
+            if !is_name(bare) {
+                return None;
+            }
+            let value = match left {
+                Some(_) if spread => format!("{all}[{place}:]"),
+                None if spread => format!("{all}[{place}]"),
+                Some(_) => format!("[{}]", items.get(place..).unwrap_or(&[]).join(", ")),
+                None => items.get(place).copied().unwrap_or(NOT_GIVEN).to_string(),
+            };
+            let word = if kind == Kind::Python { "" } else { "const " };
+            set.push(format!("{word}{bare} = {value}"));
+        }
+        Some((start, close + 1, set.join("; ")))
+    })
 }
 
 /// The functions of `code`'s own, at most [`MOST_LOCALS`], none in its comments and strings
@@ -310,6 +433,12 @@ fn locals<'a>(code: &'a str, kind: Kind, spans: &[Range<usize>]) -> Vec<Local<'a
                     out.extend(node_function(code, at, keyword));
                 }
             }
+            for (at, _) in code.match_indices("class ") {
+                if !in_spans(spans, at) {
+                    let left = MOST_LOCALS.saturating_sub(out.len());
+                    out.extend(node_methods(code, at).into_iter().take(left));
+                }
+            }
         }
     }
     out.retain(|local| local.body.len() <= MOST_BODY_BYTES);
@@ -334,7 +463,12 @@ fn python_def(code: &str, at: usize) -> Option<Local<'_>> {
         return None;
     }
     let close = matching(code, open)?;
-    let params = params_of(&code[open + 1..close]);
+    let mut params = params_of(&code[open + 1..close]);
+    let first = code[open + 1..close].split(',').next().map(str::trim);
+    let method = matches!(first, Some("self" | "cls"));
+    if method {
+        params.remove(0);
+    }
     let colon = close + 1 + code[close + 1..].find(':')?;
     let line_end = code[colon..].find('\n').map_or(code.len(), |i| colon + i);
     let same_line = code[colon + 1..line_end].trim();
@@ -356,7 +490,38 @@ fn python_def(code: &str, at: usize) -> Option<Local<'_>> {
         }
         line_end..end
     };
-    Some(Local { name, params, body })
+    Some(Local {
+        name,
+        method,
+        params,
+        body,
+    })
+}
+
+/// The methods of the Node class whose `class` stands at `at`.
+fn node_methods(code: &str, at: usize) -> Vec<Local<'_>> {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut out = Vec::new();
+    let block = code[at..].find('{').map(|open| at + open);
+    let Some((open, end)) = block.and_then(|open| Some((open, matching(code, open)?))) else {
+        return out;
+    };
+    let mut from = open + 1;
+    while let Some(open) = code[from..end].find('(').map(|open| from + open) {
+        let name = &code[code[..open].trim_end_matches(word).len()..open];
+        let Some(close) = matching(code, open).filter(|close| *close < end) else {
+            break;
+        };
+        let body = block_after(code, close + 1);
+        from = body.as_ref().map_or(close + 1, |body| body.end + 1);
+        out.extend(body.filter(|_| !name.is_empty()).map(|body| Local {
+            name,
+            method: true,
+            params: params_of(&code[open + 1..close]),
+            body,
+        }));
+    }
+    out
 }
 
 /// The Python function that a statement gives a name at the `= lambda ` at `at`: `show = lambda f:
@@ -374,6 +539,7 @@ fn python_lambda(code: &str, at: usize) -> Option<Local<'_>> {
     let body = from + params.len() + 1;
     (body < end).then(|| Local {
         name,
+        method: false,
         params: params_of(params),
         body: body..end,
     })
@@ -400,6 +566,7 @@ fn node_function<'a>(code: &'a str, at: usize, keyword: &str) -> Option<Local<'a
         let body = block_after(code, close + 1)?;
         return Some(Local {
             name,
+            method: false,
             params: params_of(&code[open + 1..close]),
             body,
         });
@@ -418,6 +585,7 @@ fn node_function<'a>(code: &'a str, at: usize, keyword: &str) -> Option<Local<'a
         let body = block_after(code, close + 1)?;
         return Some(Local {
             name,
+            method: false,
             params: params_of(&code[open + 1..close]),
             body,
         });
@@ -439,6 +607,7 @@ fn node_function<'a>(code: &'a str, at: usize, keyword: &str) -> Option<Local<'a
     };
     Some(Local {
         name,
+        method: false,
         params: params_of(params),
         body,
     })
@@ -511,13 +680,12 @@ fn params_of(text: &str) -> Vec<Option<Param<'_>>> {
         .filter(|(_, param)| !param.trim().is_empty())
         .map(|(_, param)| {
             let param = param.trim();
-            let (rest, param) = match param.strip_prefix("...") {
-                Some(name) => (true, name),
-                None => match param.strip_prefix('*') {
-                    Some(name) if !name.starts_with('*') => (true, name),
-                    _ => (false, param),
-                },
-            };
+            let keywords = param.strip_prefix("**");
+            let left = param
+                .strip_prefix("...")
+                .or_else(|| param.strip_prefix('*'));
+            let rest = keywords.is_none() && left.is_some();
+            let param = keywords.or(left).unwrap_or(param);
             let len = param.find(|c: char| !word(c)).unwrap_or(param.len());
             let name = &param[..len];
             let default = param[len..]
@@ -527,19 +695,21 @@ fn params_of(text: &str) -> Vec<Option<Param<'_>>> {
             (!name.is_empty() && name != "self").then_some(Param {
                 name,
                 rest,
+                keywords: keywords.is_some(),
                 default,
             })
         })
         .collect()
 }
 
-/// The calls in `text` of a function `names` holds (`run(…)`, not `x.run(…)`, nor its own `def` or
-/// `function`): where each stands, its name and its arguments. None in `spans`.
+/// The calls in `text` of a function `names` holds, not its own `def` or `function`: where each stands, its
+/// name, whether it is called as a method of an object of the code's own (`self.run(…)`, [`is_own_object`]; not
+/// `x.run(…)`), and its arguments. None in `spans`.
 fn calls_in<'a, 'n>(
     text: &'a str,
     names: &HashSet<&'n str>,
     spans: &[Range<usize>],
-) -> Vec<(usize, &'n str, Vec<&'a str>)> {
+) -> Vec<(usize, &'n str, bool, Vec<&'a str>)> {
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let mut out = Vec::new();
     for (open, _) in text.match_indices('(') {
@@ -550,7 +720,10 @@ fn calls_in<'a, 'n>(
         };
         let lead = before[..name_at].trim_end();
         let defines = lead.ends_with("def") || lead.ends_with("function");
-        if before[..name_at].ends_with('.') || defines || in_spans(spans, open) {
+        let object = before[..name_at].strip_suffix('.');
+        let method = object.is_some();
+        let foreign = object.is_some_and(|object| !is_own_object(text, object));
+        if foreign || defines || in_spans(spans, open) {
             continue;
         }
         let Some(close) = matching(text, open) else {
@@ -561,16 +734,39 @@ fn calls_in<'a, 'n>(
             .map(|(_, arg)| arg.trim())
             .filter(|arg| !arg.is_empty())
             .collect();
-        out.push((name_at, name, args));
+        out.push((name_at, name, method, args));
     }
     out
+}
+
+/// Whether the object that `before`, the start of `text`, ends with is one of a class of the code's own:
+/// `self`, `this`, `Tool()`, `new Tool()`, or a variable given one.
+fn is_own_object(text: &str, before: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let made = |value: &str| {
+        let value = value.trim_start();
+        let class = value.strip_prefix("new ").unwrap_or(value);
+        let end = class.find(|c: char| !word(c)).unwrap_or(class.len());
+        let known = |after: &str| text.contains(&format!("class {}{after}", &class[..end]));
+        end > 0 && class[end..].starts_with('(') && [":", "(", " "].iter().any(|after| known(after))
+    };
+    if before.ends_with(')') {
+        let open = before.rfind('(').unwrap_or(0);
+        return made(&before[before[..open].trim_end_matches(word).len()..]);
+    }
+    let name = &before[before.trim_end_matches(word).len()..];
+    let own = matches!(name, "self" | "this" | "cls");
+    let given = || value_of(text, name, before.len() - name.len());
+    own || (is_name(name) && !before[..before.len() - name.len()].ends_with('.'))
+        && given().is_some_and(made)
 }
 
 /// The body of `local`, its lines' common indent taken off, with each parameter given the call's
 /// argument for it (`args`): by place, or a keyword argument by its name (`check=True`); a rest
 /// parameter the list of the arguments left, its items and tail resolved (`a[0]`, `a[1:]`,
-/// `a.slice(1)`). A parameter the call does not give is its default, or [`NOT_GIVEN`]. Only in the
-/// body's code: not in its strings, but in an f-string's braces and a template's `${…}`.
+/// `a.slice(1)`), and a `**` one the keyword arguments left. A parameter the call does not give is its
+/// default, or [`NOT_GIVEN`]. Only in the body's code: not in its strings, but in an f-string's braces and
+/// a template's `${…}`.
 fn substituted(code: &str, kind: Kind, local: &Local, args: &[&str]) -> String {
     let body = dedented(&code[local.body.clone()]);
     fn keyword(arg: &str) -> Option<(&str, &str)> {
@@ -583,14 +779,22 @@ fn substituted(code: &str, kind: Kind, local: &Local, args: &[&str]) -> String {
     let positional: Vec<&str> = args
         .iter()
         .copied()
-        .filter(|arg| kind != Kind::Python || keyword(arg).is_none())
+        .filter(|arg| kind != Kind::Python || !(keyword(arg).is_some() || arg.starts_with("**")))
         .collect();
     let named: Vec<(&str, &str)> = match kind {
         Kind::Python => args.iter().filter_map(|arg| keyword(arg)).collect(),
         _ => Vec::new(),
     };
-    // Each parameter's value, and a rest parameter's items.
-    let mut values: Vec<(&str, String, Option<Vec<String>>)> = Vec::new();
+    let mut values: Vec<(&str, Value)> = Vec::new();
+    let taken = |name: &str| {
+        local
+            .params
+            .iter()
+            .flatten()
+            .any(|param| param.name == name)
+    };
+    // After a rest parameter only a keyword gives one.
+    let mut after_rest = false;
     for (place, param) in local.params.iter().enumerate() {
         let Some(param) = param else {
             continue;
@@ -601,17 +805,27 @@ fn substituted(code: &str, kind: Kind, local: &Local, args: &[&str]) -> String {
                 .skip(place)
                 .map(|a| a.to_string())
                 .collect();
-            values.push((param.name, format!("[{}]", items.join(", ")), Some(items)));
+            after_rest = true;
+            values.push((param.name, Value::List(items)));
+            continue;
+        }
+        if param.keywords {
+            let left = args.iter().filter(|arg| match keyword(arg) {
+                Some((name, _)) => !taken(name),
+                None => arg.starts_with("**"),
+            });
+            let left: Vec<&str> = left.copied().collect();
+            values.push((param.name, Value::Keywords(left.join(", "))));
             continue;
         }
         let given = named
             .iter()
             .find(|(name, _)| *name == param.name)
             .map(|(_, value)| *value)
-            .or_else(|| positional.get(place).copied())
+            .or_else(|| positional.get(place).copied().filter(|_| !after_rest))
             .or(param.default)
             .unwrap_or(NOT_GIVEN);
-        values.push((param.name, given.to_string(), None));
+        values.push((param.name, Value::Is(given.to_string())));
     }
     replace_names(&body, kind, &values)
 }
@@ -630,9 +844,18 @@ fn dedented(text: &str) -> String {
         .join("\n")
 }
 
+/// What stands for a name in a body ([`replace_names`]).
+enum Value {
+    Is(String),
+    /// A rest parameter's items.
+    List(Vec<String>),
+    /// The keyword arguments that stand for `**name`.
+    Keywords(String),
+}
+
 /// `text`, code in `kind`, with each name of `values` in its code given its value: the value, a
 /// rest parameter's item (`a[0]`) or tail (`a[1:]`, `a.slice(1)`), not a member's name (`x.a`).
-fn replace_names(text: &str, kind: Kind, values: &[(&str, String, Option<Vec<String>>)]) -> String {
+fn replace_names(text: &str, kind: Kind, values: &[(&str, Value)]) -> String {
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let code = code_parts(text, kind);
     let mut out = String::with_capacity(text.len());
@@ -652,14 +875,21 @@ fn replace_names(text: &str, kind: Kind, values: &[(&str, String, Option<Vec<Str
         let name = &text[at..at + len];
         let after_name = text[at + len..].trim_start();
         let given = after_name.starts_with('=') && !after_name.starts_with("==");
-        let member = text[..at].trim_end().ends_with('.') || given;
-        let Some((_, value, items)) = values.iter().find(|(n, ..)| *n == name).filter(|_| !member)
-        else {
+        // `...a` is a list taken in.
+        let before = text[..at].trim_end();
+        let member = given || (before.ends_with('.') && !before.ends_with("..."));
+        let Some((_, value)) = values.iter().find(|(n, _)| *n == name).filter(|_| !member) else {
             out.push_str(name);
             at += len;
             continue;
         };
         let after = &text[at + len..];
+        // Which item is not known where one of them is a list taken in: `sh(*cmd)`.
+        let plain = |items: &&Vec<String>| !items.iter().any(|item| item.starts_with(['*', '.']));
+        let items = match value {
+            Value::List(items) => Some(items).filter(plain),
+            _ => None,
+        };
         if let Some(items) = items {
             // `a[0]`, `a[1:]`, `a.slice(1)`.
             let index = |rest: &str| -> Option<(usize, bool, usize)> {
@@ -692,7 +922,18 @@ fn replace_names(text: &str, kind: Kind, values: &[(&str, String, Option<Vec<Str
                 continue;
             }
         }
-        out.push_str(value);
+        match value {
+            Value::Is(value) => out.push_str(value),
+            Value::List(items) => out.push_str(&format!("[{}]", items.join(", "))),
+            Value::Keywords(given) if out.ends_with("**") => {
+                out.truncate(out.len() - 2);
+                if given.is_empty() {
+                    out.truncate(out.trim_end().trim_end_matches(',').len());
+                }
+                out.push_str(given);
+            }
+            Value::Keywords(_) => out.push_str(name),
+        }
         at += len;
     }
     out

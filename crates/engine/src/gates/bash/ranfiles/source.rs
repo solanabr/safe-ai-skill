@@ -482,6 +482,56 @@ pub(super) fn reassigned(code: &str, name: &str, at: usize) -> bool {
 /// `del`, another name given it (`a = cmd`), or a function given it other than a built-in one that
 /// only reads it ([`reads_only`]). A string given to a function stays as it is.
 pub(super) fn changed_after(code: &str, name: &str, given: usize, used: usize) -> bool {
+    let Some(between) = code.get(given..used) else {
+        return true;
+    };
+    let mutable = between.trim_start().starts_with(['[', '{']);
+    let mut uses = between.match_indices(name);
+    uses.any(|(at, _)| changed_at(code, name, given + at, mutable))
+}
+
+/// What code adds to a list: words, or the words of another list, each with where it stands in the code.
+pub(super) enum Added<'c> {
+    Words(usize, &'c str),
+    List(usize, &'c str),
+}
+
+/// What `code` adds to the list `name` between where it is given (`given`) and its use at `used`, whether or
+/// not under a condition: `cmd.append(x)`, `args.push(a, b)`, `cmd.extend(more)`, `cmd += more`. None where it
+/// may change it in another way ([`changed_after`]).
+pub(super) fn added_after<'c>(
+    code: &'c str,
+    name: &str,
+    given: usize,
+    used: usize,
+) -> Option<Vec<Added<'c>>> {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+    let mut out = Vec::new();
+    for (at, _) in code.get(given..used)?.match_indices(name) {
+        let end = given + at + name.len();
+        let after = &code[end..];
+        let own = !code[..given + at].ends_with(part);
+        let call = [".append(", ".push(", ".extend("];
+        if let Some(call) = call.iter().find(|call| own && after.starts_with(**call)) {
+            let words = inside(code, end + call.len())?;
+            let start = end + call.len();
+            out.push(match *call {
+                ".extend(" => Added::List(start, words),
+                _ => Added::Words(start, words),
+            });
+        } else if let Some(more) = after.trim_start().strip_prefix("+=").filter(|_| own) {
+            let more = statement_of(more.trim_start());
+            out.push(Added::List(offset_of(code, more)?, more));
+        } else if changed_at(code, name, given + at, true) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Whether the code may change the value of `name` where that stands at `at` ([`changed_after`]), a list or an
+/// object where `mutable`.
+fn changed_at(code: &str, name: &str, at: usize, mutable: bool) -> bool {
     const CHANGES: &[&str] = &[
         ".push(",
         ".append(",
@@ -499,65 +549,59 @@ pub(super) fn changed_after(code: &str, name: &str, given: usize, used: usize) -
         ".copyWithin(",
         ".__",
     ];
-    let Some(between) = code.get(given..used) else {
-        return true;
-    };
-    let mutable = between.trim_start().starts_with(['[', '{']);
     let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let sets = |rest: &str| {
         let rest = rest.trim_start();
         rest.starts_with('=') && !rest.starts_with("==")
     };
-    between.match_indices(name).any(|(at, _)| {
-        let before = between[..at].chars().next_back();
-        let after = &between[at + name.len()..];
-        if before.is_some_and(|c| part(c) || c == '.') || after.starts_with(part) {
-            return false;
-        }
-        let after = after.trim_start_matches([' ', '\t']);
-        let compound = after.chars().next().is_some_and(|c| "+-*/%|&^".contains(c))
-            && after[1..].starts_with('=');
-        if compound {
-            return true;
-        }
-        if !mutable {
-            return false;
-        }
-        if CHANGES.iter().any(|change| after.starts_with(change)) {
-            return true;
-        }
-        let lead = between[..at].trim_end_matches([' ', '\t']);
-        // `del cmd[5:7]`, `delete args[2]`.
-        let removed = ["del", "delete"].iter().any(|word| {
-            lead.strip_suffix(word)
-                .is_some_and(|rest| rest.chars().next_back().is_none_or(|c| !part(c)))
-        });
-        if removed {
-            return true;
-        }
-        if let Some(index) = after.strip_prefix('[') {
-            return index
-                .find(']')
-                .is_some_and(|close| sets(&index[close + 1..]));
-        }
-        if let Some(member) = after.strip_prefix('.') {
-            let end = member.find(|c: char| !part(c)).unwrap_or(member.len());
-            return sets(&member[end..]);
-        }
-        // `a = cmd`: another name for it.
-        if lead.ends_with('=') && !["==", "!=", "<=", ">="].iter().any(|op| lead.ends_with(op)) {
-            return true;
-        }
-        // `f(cmd)`: a function given it.
-        let argument = (lead.ends_with('(') || lead.ends_with(','))
-            && (after.starts_with(')') || after.starts_with(','));
-        argument && {
-            let brackets = calls::around(code, given + at);
-            !brackets
-                .first()
-                .is_some_and(|bracket| reads_only(code, bracket))
-        }
-    })
+    let (between, after) = (&code[..at], &code[at + name.len()..]);
+    let before = between.chars().next_back();
+    if before.is_some_and(|c| part(c) || c == '.') || after.starts_with(part) {
+        return false;
+    }
+    let after = after.trim_start_matches([' ', '\t']);
+    let compound =
+        after.chars().next().is_some_and(|c| "+-*/%|&^".contains(c)) && after[1..].starts_with('=');
+    if compound {
+        return true;
+    }
+    if !mutable {
+        return false;
+    }
+    if CHANGES.iter().any(|change| after.starts_with(change)) {
+        return true;
+    }
+    let lead = between.trim_end_matches([' ', '\t']);
+    // `del cmd[5:7]`, `delete args[2]`.
+    let removed = ["del", "delete"].iter().any(|word| {
+        lead.strip_suffix(word)
+            .is_some_and(|rest| rest.chars().next_back().is_none_or(|c| !part(c)))
+    });
+    if removed {
+        return true;
+    }
+    if let Some(index) = after.strip_prefix('[') {
+        return index
+            .find(']')
+            .is_some_and(|close| sets(&index[close + 1..]));
+    }
+    if let Some(member) = after.strip_prefix('.') {
+        let end = member.find(|c: char| !part(c)).unwrap_or(member.len());
+        return sets(&member[end..]);
+    }
+    // `a = cmd`: another name for it.
+    if lead.ends_with('=') && !["==", "!=", "<=", ">="].iter().any(|op| lead.ends_with(op)) {
+        return true;
+    }
+    // `f(cmd)`: a function given it.
+    let argument = (lead.ends_with('(') || lead.ends_with(','))
+        && (after.starts_with(')') || after.starts_with(','));
+    argument && {
+        let brackets = calls::around(code, at);
+        !brackets
+            .first()
+            .is_some_and(|bracket| reads_only(code, bracket))
+    }
 }
 
 /// Whether the call `bracket` of `code` only reads what it is given: a built-in printer or joiner
