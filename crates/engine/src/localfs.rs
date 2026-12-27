@@ -1001,6 +1001,8 @@ struct LineListings {
     prefixes: std::collections::HashMap<std::ffi::OsString, PathBuf>,
     /// What [`program_once`] was told of a program's name on a search path.
     programs: std::collections::HashMap<(String, std::ffi::OsString), bool>,
+    /// What [`root_once`] was told of the folder a session runs in.
+    roots: std::collections::HashMap<std::ffi::OsString, Option<PathBuf>>,
     /// What [`text_once`] read, by path and limit.
     texts: std::collections::HashMap<(PathBuf, u64), Option<Rc<str>>>,
     /// What [`below_once`] listed, by folder, with the most entries it was asked for.
@@ -1207,6 +1209,22 @@ fn walk_links(folder: &Path, mut take: impl FnMut() -> bool) -> Option<Vec<LinkB
         }
     }
     Some(out)
+}
+
+/// The root of the session in `cwd` that `look` finds, asked once a line: each guard asks it for each of the
+/// line's statements, and the answer looks through every folder above it.
+pub(crate) fn root_once(cwd: &Path, look: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    let known = LISTINGS.with(|cache| cache.borrow().as_ref()?.roots.get(cwd.as_os_str()).cloned());
+    if let Some(known) = known {
+        return known;
+    }
+    let root = look();
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            line.roots.insert(cwd.into(), root.clone());
+        }
+    });
+    root
 }
 
 /// What `look` says of the program `name` that the search path `path` leads to, asked once a line: each
@@ -2203,6 +2221,29 @@ mod tests {
         }
         assert_eq!(canonicalize(&below).unwrap(), below);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session's root is looked for once while a listing lives, also where there is none, and each time
+    /// where none does.
+    #[test]
+    fn a_sessions_root_is_looked_for_once_a_line() {
+        let looks = std::cell::Cell::new(0);
+        let ask = |cwd: &str, root: Option<&str>| {
+            root_once(Path::new(cwd), || {
+                looks.set(looks.get() + 1);
+                root.map(PathBuf::from)
+            })
+        };
+        {
+            let _listings = Listings::enter();
+            for _ in 0..2 {
+                assert_eq!(ask("/a/b", Some("/a")), Some(PathBuf::from("/a")));
+                assert_eq!(ask("/c", None), None);
+            }
+            assert_eq!(looks.replace(0), 2);
+        }
+        assert_eq!(ask("/a/b", None), None);
+        assert_eq!(looks.get(), 1);
     }
 
     /// A program is looked up once while a listing lives, again for another name or search path, and each

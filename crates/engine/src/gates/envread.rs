@@ -317,8 +317,12 @@ pub fn is_project_env_name(name: &str) -> bool {
 /// `CLAUDE_PROJECT_DIR` when it names a directory, else of the hook `cwd`; without a git
 /// toplevel, that directory itself). Fixed for the session: a `cd` never makes another project.
 /// `None` when the root is `/`, a home directory or above one: then no file is a project env
-/// file (the 1.1.0 rule applies).
+/// file (the 1.1.0 rule applies). Looked for once a line.
 pub fn session_root(cwd: &Path) -> Option<PathBuf> {
+    crate::localfs::root_once(cwd, || root_looked_for(cwd))
+}
+
+fn root_looked_for(cwd: &Path) -> Option<PathBuf> {
     let root = tier::session_root(cwd);
     let too_broad = root.parent().is_none()
         || secretpath::homes_resolved()

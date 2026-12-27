@@ -173,15 +173,11 @@ pub(crate) fn in_effect(command: &str, held: bool) -> Vec<(String, String)> {
             })
             .collect();
         // A prefix is read by the scripts its command starts, and is gone after it.
-        let seen = match sets {
-            true => current.clone(),
-            false => current.iter().chain(&given).cloned().collect(),
-        };
-        if program.is_some() {
-            for (name, value) in seen {
-                let pair = (name, value);
-                if uses_variable(statement, &pair.0) && !read.contains(&pair) {
-                    read.push(pair);
+        let own = given.iter().filter(|_| !sets);
+        if program.is_some() && statement.contains('$') {
+            for pair in current.iter().chain(own) {
+                if uses_variable(statement, &pair.0) && !read.contains(pair) {
+                    read.push(pair.clone());
                 }
             }
         }
@@ -196,6 +192,9 @@ pub(crate) fn in_effect(command: &str, held: bool) -> Vec<(String, String)> {
 /// `value`, one the line gives a variable, with the values `given` in it: one, or for zsh's modifiers
 /// (`D=${D:h}`) what each shell reads ([`cut_readings`]).
 fn valued(value: &str, given: &[(String, String)]) -> Vec<String> {
+    if !value.contains('$') {
+        return vec![value.to_string()];
+    }
     let put = given.iter().fold(value.to_string(), |value, (n, v)| {
         put_variable(&value, n, v)
     });
@@ -1527,7 +1526,8 @@ fn values_put(
                 given.len() - 1
             }
         };
-        let is_home = tilde_home(command, &given[at].0);
+        let tilde = readings.iter().any(|reading| reading.starts_with('~'));
+        let is_home = tilde && tilde_home(command, &given[at].0);
         let before = home_before(command, &given[at].0);
         for reading in readings {
             let reading = home_spelled(reading, is_home, before.as_deref());
@@ -1806,16 +1806,22 @@ pub(crate) fn one_name(value: &str) -> bool {
 /// Whether `text` expands the variable `name`: `$name`, not followed by a letter of a longer
 /// name, `${name}`, or `${name}` with a cut ([`Cut`]: `${name#x}`, `${name/x/y}`, `${name:1}`).
 pub(crate) fn uses_variable(text: &str, name: &str) -> bool {
-    let open = format!("${{{name}");
     let cut = |rest: &str| Cut::of(rest.split('}').next().unwrap_or_default()).is_some();
-    text.contains(&format!("${{{name}}}"))
-        || text
-            .match_indices(&open)
-            .any(|(at, _)| cut(&text[at + open.len()..]))
-        || text.match_indices(&format!("${name}")).any(|(at, plain)| {
-            let after = text[at + plain.len()..].chars().next();
-            !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
+    named_in(text, name).any(|(braced, rest)| match braced {
+        true => rest.starts_with('}') || cut(rest),
+        false => !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'),
+    })
+}
+
+/// What follows each `$name` and `${name` in `text`, and whether that one has the brace: also those that
+/// begin a longer name.
+fn named_in<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = (bool, &'t str)> {
+    text.match_indices('$').filter_map(move |(at, _)| {
+        let after = &text[at + 1..];
+        let inner = after.strip_prefix('{');
+        let rest = inner.unwrap_or(after).strip_prefix(name)?;
+        Some((inner.is_some(), rest))
+    })
 }
 
 /// The trims of a parameter expansion: a prefix (`#`) or a suffix (`%`) that matches a pattern
@@ -2975,6 +2981,9 @@ fn number(text: &str, vars: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
 /// of it ([`Cut`]: `${name#x}`, `${name/x/y}`, `${name:1}`) by `value` so cut, where the hook
 /// reads it as one text ([`read_cut`]); others as written, for [`cut_readings`].
 pub(crate) fn put_variable(text: &str, name: &str, value: &str) -> String {
+    if named_in(text, name).next().is_none() {
+        return text.to_string();
+    }
     let braced = format!("${{{name}}}");
     let plain = format!("${name}");
     let text = text.replace(&braced, value);
