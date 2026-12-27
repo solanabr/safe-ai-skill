@@ -148,6 +148,36 @@ fn an_option_a_text_or_a_link_in_the_project_leaves_the_way_back_as_it_is() {
     w.assert_off_silent(&quiet);
 }
 
+/// An `ln` that spells its place makes a link there and nowhere else, so what an archive may hold is
+/// judged as without it: silent at Relaxed (at Medium and High a delete below an unread archive's folder
+/// is refused, with an `ln` or without).
+#[test]
+fn a_link_in_its_own_place_says_nothing_of_the_other_folders() {
+    let w = World::new("back-own-place");
+    let lines = [
+        "tar xzf a.tgz && cd pkg-1.0 && make && cd ..; ln -sfn dist current; rm -rf out/*",
+        "tar xzf a.tgz && cd pkg-1.0 && make && cd ..; ln -sfn ../shared app/shared; rm -rf out/*",
+        "tar xzf a.tgz && ln -snf \"$PWD/dist\" current; rm -rf out/*",
+        "tar xzf a.tgz && ln -sfn \"$TARGET\" current; rm -rf out/*",
+        "tar xzf a.tgz && ln -sfn -t lib ../x/y.so; rm -rf out/*",
+        "tar xzf a.tgz && ln -sfn dist current && chmod +x bin/*",
+    ];
+    let quiet: Vec<Call> = lines.iter().map(|line| Call::bash(*line)).collect();
+    let relaxed = |setting: &&linkworld::Setting| setting.tier == common::Tier::Relaxed;
+    let mut wrong = Vec::new();
+    for setting in linkworld::DECIDING.iter().filter(relaxed) {
+        for call in &quiet {
+            let (got, why) = w.decide(*setting, call);
+            println!("{:<18} {got:<5} {call}", linkworld::shown(*setting));
+            if !got.is_empty() {
+                wrong.push(format!("{call} is `{got}`: {why}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not silent:\n{}", wrong.join("\n"));
+    w.assert_off_silent(&quiet);
+}
+
 /// The same words where they do make a link or change how a `cd` steps back.
 #[test]
 fn a_link_that_leads_out_counts_whatever_else_the_line_says() {
@@ -174,11 +204,22 @@ fn a_link_that_leads_out_counts_whatever_else_the_line_says() {
         ]
         .map(read),
     );
+    // A place the `ln` does not spell may be any after an archive.
+    let own = |line: &str| (Call::bash(line), Call::bash("rm -rf ~/.claude"));
+    w.assert_refused(
+        &[
+            "tar xzf a.tgz && ln -s \"$(cat t.txt)\" out; rm -rf out/*",
+            "tar xzf a.tgz && N=$(cat t.txt); ln -s ~/.claude \"$N\"; rm -rf out/*",
+            "tar xzf a.tgz && ln -s -t \"$(cat t.txt)\" ~/.claude; rm -rf out/.claude/*",
+        ]
+        .map(own),
+    );
     let own = |line: String| (Call::bash(line), Call::bash(format!("cat {data}/key")));
     let rows = [
         format!("ln -s {data}/sub nl && cd nl && cat ../key"),
         format!("ln -s {data} nl && cd nl && cat key"),
         format!("git commit -m ln; ln -s {data}/sub nl && cd nl && cd .. && cat key"),
+        format!("tar xzf a.tgz && ln -s {data} out; rm -rf out/*"),
     ]
     .map(own);
     w.assert_refused(&rows);

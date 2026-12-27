@@ -1379,6 +1379,28 @@ pub(crate) struct Made {
     others: bool,
 }
 
+/// Whether `ln` command `cmd` spells where its links go: the place it names, and for links it puts into
+/// a folder (`ln -s "$X" d/`) the names they get there.
+fn spells_its_place(cmd: &crate::context::shell::SimpleCommand) -> bool {
+    use crate::gates::copyargs::{copy_args, Dest};
+    let spelled = |text: &str| !text.contains(['$', '`', '*', '?', '[', '{']);
+    let Some(args) = copy_args(cmd) else {
+        return false;
+    };
+    let (to, into) = match &args.dest {
+        Some(Dest::Into(to)) => (&to.text, true),
+        Some(Dest::Last(to)) => (&to.text, to.text.ends_with(['/', '.'])),
+        Some(Dest::File(to)) => (&to.text, false),
+        None => return false,
+    };
+    let here = ["$PWD/", "${PWD}/"]
+        .iter()
+        .find_map(|pwd| to.strip_prefix(pwd));
+    let name = |source: &str| source.trim_end_matches('/').rsplit('/').next().map(spelled);
+    let names = |source: &crate::context::shell::Word| name(&source.text) == Some(true);
+    spelled(here.unwrap_or(to)) && (!into || args.sources.iter().all(names))
+}
+
 /// How many links the line makes are followed one after the other, and how many places in all, for
 /// one path ([`Made::led`]).
 const MAX_LEADS: usize = 4;
@@ -1401,17 +1423,21 @@ impl Made {
         links: crate::gates::targets::LineLinks,
     ) -> Made {
         use crate::gates::targets;
-        let words = parsed.commands.iter().flat_map(|cmd| &cmd.words);
-        let mut texts = words.map(|word| &word.text).chain(&parsed.stdin_code);
-        let own = |text: &String| {
+        let names_ln = |text: &String| {
             let name = crate::context::shell::base_name(text);
             matches!(name.as_str(), "ln" | "gln") || text.contains("symlink")
+        };
+        // An `ln` that spells where its link goes makes it there and nowhere else.
+        let own = |cmd: &crate::context::shell::SimpleCommand| {
+            let is_ln = matches!(cmd.program().as_str(), "ln" | "gln");
+            let mut args = cmd.words.iter().skip(usize::from(is_ln));
+            args.any(|word| names_ln(&word.text)) || (is_ln && !spells_its_place(cmd))
         };
         // Asked only where a link's target is spelled out: reading a long line for it takes a while.
         let spelled = links.leads.iter().any(|leads| !leads.is_empty());
         Made {
             links,
-            own: texts.any(own),
+            own: parsed.commands.iter().any(own) || parsed.stdin_code.iter().any(names_ln),
             others: spelled && targets::others_may_link(parsed),
         }
     }
