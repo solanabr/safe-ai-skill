@@ -1410,8 +1410,9 @@ fn expand_matched_one(
         return Err(refused_pattern());
     }
     let part = glob::Pattern::new(last)?;
-    let dir = Path::new(dir);
-    let Some(listed) = listed(dir) else {
+    // One separator throughout, as the walk's own paths have it.
+    let dir: PathBuf = Path::new(dir).components().collect();
+    let Some(listed) = listed(&dir) else {
         return Ok((Vec::new(), true));
     };
     let walk = glob::MatchOptions {
@@ -1613,17 +1614,28 @@ fn walk_pattern(pattern: &str, options: glob::MatchOptions, limit: usize) -> (Ve
 
 /// The folder and the last part of `pattern`, when it is absolute, only its last part has a
 /// wildcard (not `**`, and no leading dot, which the walk matches with `.` and `..`), and its folder
-/// is spelled plainly (no `.`, `..` or empty part); `None` for any other, and on Windows.
+/// is spelled plainly (no `.`, `..` or empty part); `None` for any other.
 pub(crate) fn last_part(pattern: &str) -> Option<(&str, &str)> {
-    if cfg!(windows) || !pattern.starts_with('/') {
-        return None;
-    }
-    let (dir, last) = pattern.rsplit_once('/')?;
+    last_part_on(pattern, cfg!(windows))
+}
+
+/// [`last_part`] as it reads on Windows (`windows`) or elsewhere, so a test on any system reaches both.
+/// On Windows an absolute pattern starts with a drive (`C:\x\*.txt`), and `/` and `\` both end a part.
+fn last_part_on(pattern: &str, windows: bool) -> Option<(&str, &str)> {
+    let ends = |c: char| c == '/' || (windows && c == '\\');
+    let root = match (windows, pattern.as_bytes()) {
+        (false, [b'/', ..]) => 1,
+        (true, [drive, b':', b'/' | b'\\', ..]) if drive.is_ascii_alphabetic() => 3,
+        _ => return None,
+    };
+    let at = pattern.rfind(ends)?;
+    let (folder, last) = (pattern.get(..at.max(root))?, pattern.get(at + 1..)?);
     let wild = |text: &str| text.contains(['*', '?', '[']);
     let plain = |part: &str| !part.is_empty() && part != "." && part != "..";
-    let dir_plain = dir.is_empty() || dir.split('/').skip(1).all(plain);
+    let inside = folder.get(root..).filter(|parts| !parts.is_empty());
+    let folder_plain = inside.is_none_or(|parts| parts.split(ends).all(plain));
     let last_ok = wild(last) && !last.contains("**") && !last.starts_with('.');
-    (dir_plain && !wild(dir) && last_ok).then_some((if dir.is_empty() { "/" } else { dir }, last))
+    (folder_plain && !wild(folder) && last_ok).then_some((folder, last))
 }
 
 /// What [`glob_with`] finds.
@@ -1968,6 +1980,35 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pattern with a wildcard in its last part only is matched in one listing of its folder, on Windows
+    /// too, where a drive leads it and both separators end a part.
+    #[test]
+    fn a_patterns_folder_and_last_part_are_told_on_each_system() {
+        for (pattern, unix, windows) in [
+            ("/a/b/*.txt", Some(("/a/b", "*.txt")), None),
+            ("/*.txt", Some(("/", "*.txt")), None),
+            ("C:/a/*.txt", None, Some(("C:/a", "*.txt"))),
+            (r"C:\a\b/*.txt", None, Some((r"C:\a\b", "*.txt"))),
+            (r"C:\a\f?", None, Some((r"C:\a", "f?"))),
+            (r"C:\*", None, Some((r"C:\", "*"))),
+            (r"/a\b/*", Some((r"/a\b", "*")), None),
+            ("C:*.txt", None, None),
+            (r"\\?\C:\a\*.txt", None, None),
+            (r"\\host\share\*.txt", None, None),
+            (r"C:\a\..\*.txt", None, None),
+            (r"C:\a\\*.txt", None, None),
+            (r"C:\a*\*.txt", None, None),
+            ("/a/../*.txt", None, None),
+            ("/a//*.txt", None, None),
+            ("/a/**", None, None),
+            ("/a/.*", None, None),
+            ("a/*.txt", None, None),
+        ] {
+            assert_eq!(last_part_on(pattern, false), unix, "{pattern}");
+            assert_eq!(last_part_on(pattern, true), windows, "{pattern}");
+        }
+    }
 
     /// A folder of its own for one test.
     fn folder(tag: &str) -> PathBuf {
