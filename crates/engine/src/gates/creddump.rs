@@ -3417,24 +3417,36 @@ fn is_left_unexpanded(command: &str, word: &Word) -> bool {
 pub(crate) fn search_patterns(words: &[&str]) -> Option<Vec<usize>> {
     /// Long options without a value.
     const FLAGS: &[&str] = &[
+        "all-match",
+        "and",
+        "break",
         "cached",
         "case-sensitive",
+        "column",
         "count",
         "extended-regexp",
         "files-with-matches",
         "files-without-match",
         "fixed-strings",
+        "function-context",
+        "heading",
         "hidden",
         "ignore-case",
         "invert-match",
         "line-number",
+        "name-only",
         "no-heading",
         "no-ignore",
+        "no-index",
         "no-messages",
+        "not",
         "only-matching",
+        "or",
         "perl-regexp",
         "quiet",
+        "recurse-submodules",
         "recursive",
+        "show-function",
         "smart-case",
         "untracked",
         "with-filename",
@@ -3503,6 +3515,23 @@ pub(crate) fn search_patterns(words: &[&str]) -> Option<Vec<usize>> {
     } else {
         given
     })
+}
+
+/// Whether the shell may make an option of `word`, by what the line gives it or a source that may print
+/// anything: with `A='-e x'` the first operand of `git grep a $A` is a file it searches, not its pattern.
+fn may_be_option(word: &Word) -> bool {
+    let option = |text: &str| match word.splits {
+        true => text.split_whitespace().any(|part| part.starts_with('-')),
+        false => text.starts_with('-'),
+    };
+    word.dynamic
+        && (word.text == "$XARGS"
+            || expand_known(&word.text)
+                .iter()
+                .any(|text| match text.contains(['$', '`']) {
+                    true => !names_nothing(text),
+                    false => option(text),
+                }))
 }
 
 /// How a command uses a file it names.
@@ -4196,6 +4225,10 @@ fn env_check(
         ) && !words
             .iter()
             .any(|w| matches!(*w, "-e" | "-f" | "--regexp" | "--file"));
+        let patterns = match cmd.words.iter().any(may_be_option) {
+            true => Vec::new(),
+            false => search_patterns(&words).unwrap_or_default(),
+        };
         let mut skip_pattern = pattern_first;
         let mut skip_value = false;
         let program_path = words.first().is_some_and(|w| w.contains(['/', '\\']));
@@ -4214,7 +4247,7 @@ fn env_check(
             if std::mem::take(&mut skip_pattern) {
                 continue;
             }
-            if loads.contains(&i) || unpicked.contains(&i) {
+            if loads.contains(&i) || unpicked.contains(&i) || patterns.contains(&i) {
                 continue;
             }
             for operand in operands.get(i).into_iter().flatten() {

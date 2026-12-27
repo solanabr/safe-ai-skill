@@ -173,6 +173,61 @@ fn env_files_that_are_only_named_stay_silent() {
     w.assert_off_silent(&named_only());
 }
 
+/// What a search looks for is text, however it spells it; the files it looks in count.
+#[test]
+fn a_search_term_that_looks_like_an_env_file_is_text() {
+    let w = world("env-search-terms");
+    let terms = [
+        r"git grep -n 'process\.env'",
+        "git grep -n 'process.env'",
+        r"git grep -n '\.env' -- src",
+        r"git grep -l '\.env' HEAD",
+        r"git grep -n --and -e '\.env' -e foo",
+        r"git grep -C 3 '\.env'",
+        r"git grep --no-index -n '\.env' src",
+        r"git -C src grep '\.env'",
+        r"grep -rn -e '\.env' src",
+        r"grep '\.env' src/lib.rs",
+        r"rg -e '\.env' src",
+        r"rg '\.env' src",
+        r"git grep -l '\.env' | xargs sed -n 1p",
+        r#"git grep -n '\.env' "$DIR""#,
+        r#"D=src; git grep -n '\.env' $D"#,
+        r#"git grep -n '\.env' "$(git rev-parse --show-toplevel)""#,
+    ]
+    .map(Call::bash);
+    w.assert_silent(&terms);
+    w.assert_off_silent(&terms);
+    let mut wrong = Vec::new();
+    for setting in linkworld::DECIDING {
+        let shown = linkworld::shown(setting);
+        let want = w.verdict(setting, &Call::bash("cat .env"));
+        for line in [
+            "git grep -n TOKEN .env",
+            "git grep -n TOKEN -- .env",
+            "git grep -e TOKEN .env",
+            "git grep -n '' .env",
+            r"git grep -n '\.env' -- .env",
+            r"git grep --no-index -n '\.env' .env",
+            "git grep -f .env",
+            r"grep -e '\.env' .env",
+            "grep -f .env README.md",
+            r"rg -e '\.env' .env",
+            // Another word may turn out to be the pattern's option.
+            "A='-e .'; git grep .env $A",
+            r#"A=-e.; git grep .env "$A""#,
+            r#"git grep .env "$(cat opts.txt)""#,
+        ] {
+            let got = w.verdict(setting, &Call::bash(line));
+            println!("{shown:<18} {got:<5} {line}");
+            if got != want {
+                wrong.push(format!("{shown}: {line} is `{got}`, not `{want}`"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A finder's own delete is one, as `rm` is.
 #[test]
 fn env_files_a_finder_deletes_get_the_verdict_of_the_delete() {
