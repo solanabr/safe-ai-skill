@@ -31,12 +31,12 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
   - a script whose own module loads the wallet and signs with it;
   - `solana balance --keypair <wallet>` started by a script;
   - a one-line check that the wallet file exists.
-- **A Solana command that typed code starts gets that command's own answer.** An `anchor deploy` to devnet is silent this way at Relaxed.
+- **A Solana command that typed code starts on a test cluster gets that command's own answer.** An `anchor deploy` to devnet is silent this way at Relaxed.
 - **`spl-token create-token`, `create-account` and `mint` on a test cluster** no longer ask at Medium.
 - **Long scripts given as one command,** such as solana-ai-kit's installer, are judged in under a second. They used to run into the time limit and ask.
 - **Removing a link is judged by the link,** not by what it points to.
 - **Git:** `GIT_AUTHOR_NAME=x git stash pop` no longer asks in a project with its own policy file. On Windows, neither does a discard that loses nothing (#83).
-- **Tidying Claude's folder passes:** `chmod -R go-rwx ~/.claude/plugins`, and `find ~/.claude -name '*.log' -mtime +7 -delete`. So does `find ~ -name '*.sh' -exec chmod +x {} +`, and a loop or an `xargs` over what `find` lists there: `for f in $(find ~/.claude -name '*.log'); do rm "$f"; done`, `find ~/.claude -name '*.log' | xargs -I% mv % old/`.
+- **Tidying Claude's folder passes:** `chmod -R go-rwx ~/.claude/plugins`, and `find ~/.claude -name '*.log' -mtime +7 -delete`. So does `find ~ -name '*.sh' -exec chmod +x {} +`. A loop or an `xargs` over what `find` lists in `~/.claude` passes too: `for f in $(find ~/.claude -name '*.log'); do rm "$f"; done`, `find ~/.claude -name '*.log' | xargs -I% mv % old/`.
 - **A curl or wget config file is judged by the options in it,** where its text is known. Every one used to ask.
 - **Settings files and `.mcp.json` that start with a byte order mark** are read as Claude Code reads them.
 - **Test data and code are no longer taken for SafeAI's own files,** such as a JSON fixture with an unclosed `[`.
@@ -67,7 +67,9 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 - **A script on standard input** is read like the file: `cat p.sh | sh` like `sh p.sh`.
 - **A function that the line defines** is judged with the words of its call: `del() { rm -rf "$1"; }; del ~/Documents` like `rm -rf ~/Documents`.
 
-**Names SafeAI can't know.** Deleting all of a folder whose name comes from a file or a command is refused: `rm -rf "$(cat dir.txt)"`. So is emptying a folder whose name may turn out empty, which makes the line `rm -rf /*`: `rm -rf "$(npm config get cache)"/*` without npm, or `rm -rf "$d"/*` where `read` takes `d` from a file. The same goes for deleting a personal folder (`Documents`, `Desktop`, `.ssh` and the like) below a variable that nothing sets: `rm -rf "$X/Documents"`. Your shell may set that variable to your home. What `find` lists is judged as if `find` deleted it itself, so `rm -f $(find . -type f)` is refused: it takes every file of the project. Everyday lines stay silent: `cp dist/* "$DEPLOY_DIR/$APP"/`, `rm -rf "$X/build"`, `rm -rf $(find . -name node_modules -prune)`. So does deleting a folder that the same line made: `V=$(cat VERSION); mkdir -p release/$V && cd release && rm -rf "$V"`.
+**Names SafeAI can't know.** Deleting all of a folder whose name comes from a file or a command is refused: `rm -rf "$(cat dir.txt)"`. So is emptying a folder whose name may turn out empty, which makes the line `rm -rf /*`: `rm -rf "$(npm config get cache)"/*` without npm, or `rm -rf "$d"/*` where `read` takes `d` from a file. The same goes for deleting a personal folder (`Documents`, `Desktop`, `.ssh` and the like) below a variable that nothing sets: `rm -rf "$X/Documents"`. Your shell may set that variable to your home.
+
+What `find` lists is judged as if `find` deleted it itself, so `rm -f $(find . -type f)` is refused: it takes every file of the project. Everyday lines stay silent: `cp dist/* "$DEPLOY_DIR/$APP"/`, `rm -rf "$X/build"`, `rm -rf $(find . -name node_modules -prune)`. So does deleting a folder that the same line made: `V=$(cat VERSION); mkdir -p release/$V && cd release && rm -rf "$V"`.
 
 **Personal folders and keys:**
 
@@ -83,9 +85,10 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 
 **Scripts and code the agent runs:**
 
-- **A new or changed script is read for a short list of things nothing brings back:** deleting, moving or locking your home or a personal folder, deleting the wallet or a keypair, showing or copying a keypair, and touching SafeAI's own files. It asks at Relaxed and Medium, and is refused at High and in headless runs. Scripts that sign with the wallet, clean `build/` or run tests say nothing, and committed scripts are not read for this. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed. So does what any of these starts in its turn: another script, target or package script, also through `run-s` and `npm-run-all`, and what npm runs by itself for `install`, `ci`, `pack`, `publish` and `version`.
+- **A new or changed script is read for a short list of things nothing brings back:** deleting, moving or locking your home or a personal folder, deleting the wallet or a keypair, showing or copying a keypair, and touching SafeAI's own files. It asks at Relaxed and Medium, and is refused at High and in headless runs. Scripts that sign with the wallet, clean `build/` or run tests say nothing, and committed scripts are not read for this.
+- **The scripts behind `npm run X` and `make X` count too,** when `package.json` or the Makefile is new or changed. So does what any of these starts in its turn: another script, target or package script, also through `run-s` and `npm-run-all`, and what npm runs by itself for `install`, `ci`, `pack`, `publish` and `version`.
 - **What code starts is judged as the command it runs:** `subprocess.run(['rm', '-rf', …])`, `os.system`, `execSync`, awk's `system`, and calls that do the same themselves, such as `shutil.rmtree`. So is code that git runs, as in `git submodule foreach` and `git rebase --exec`.
-- **Code that writes over a Solana keypair is judged like code that deletes it:** `open(path, 'w')`, `fs.writeFileSync`, or a redirect in a shell script. Typed code that does it is refused, whatever the file is called. A new or changed script asks at Relaxed and Medium, and is refused at High and in headless runs. Code that writes a keypair where there is none passes.
+- **Code that writes over a Solana keypair is judged like code that deletes it:** `open(path, 'w')`, `fs.writeFileSync`, or a redirect in a shell script. Typed code that does it is refused, whatever the file is called. In a new or changed script it counts like the deletes above. Code that writes a keypair where there is none passes.
 - **A script that uses the wallet is judged by what happens to the key.** Python or Node code that sends the key to the network or hands it to another program is refused. A script that writes the key to a file, and a shell script that sends it, asks first; at High and in headless runs it is refused.
 - **A Solana command that code starts on mainnet, or on a cluster that can't be told, is refused** if the same line typed would ask or be refused. Run it on its own line, and it gets its own answer.
 
