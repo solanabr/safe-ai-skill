@@ -146,17 +146,17 @@ fn list_name(text: &str) -> Option<&str> {
 
 /// What the variable `name` was given by now: the last value it gets for sure and those after it, the
 /// latest first.
-fn recent<'p>(parsed: &'p Parsed, name: &str) -> impl Iterator<Item = &'p Variable> {
+fn recent<'n, 'p: 'n>(
+    parsed: &'p Parsed,
+    name: &'n str,
+) -> impl Iterator<Item = &'p Variable> + 'n {
     let mut older = false;
-    let given: Vec<&Variable> = parsed
+    let given = parsed
         .variables
         .iter()
         .rev()
-        .filter(|v| v.name == name)
-        .collect();
-    given
-        .into_iter()
-        .take_while(move |v| !std::mem::replace(&mut older, v.always))
+        .filter(move |v| v.name == name);
+    given.take_while(move |v| !std::mem::replace(&mut older, v.always))
 }
 
 /// The words the list `name` may hold at this point of the line, as whole lists; `None` when the line
@@ -256,7 +256,7 @@ pub(super) fn is_line(parsed: &Parsed, text: &str) -> bool {
         .strip_prefix('{')
         .and_then(|n| n.strip_suffix('}'))
         .unwrap_or(name);
-    recent(parsed, name).next().is_some_and(|v| v.line)
+    is_name(name) && recent(parsed, name).next().is_some_and(|v| v.line)
 }
 
 /// Where `read` finds its line.
@@ -470,15 +470,22 @@ pub(super) fn filled(parsed: &Parsed, text: &str) -> Vec<Code> {
         };
         let values = name.and_then(|name| current(parsed, name)).or_else(list);
         let values = values.unwrap_or_else(|| vec![as_written()]);
-        let before = Code {
-            text: before.to_string(),
-            open: false,
-        };
-        found = found
-            .iter()
-            .map(|start| start.then(&before))
-            .flat_map(|start| values.iter().map(move |v| start.then(v)))
-            .collect();
+        for code in &mut found {
+            code.text.push_str(before);
+        }
+        match &values[..] {
+            // In place: a text of thousands of expansions is not copied for each of them.
+            [value] => {
+                for code in &mut found {
+                    code.text.push_str(&value.text);
+                    code.open |= value.open;
+                }
+            }
+            values => {
+                let each = |start: &Code| values.iter().map(|v| start.then(v)).collect::<Vec<_>>();
+                found = found.iter().flat_map(each).collect();
+            }
+        }
         let bytes: usize = found.iter().map(|code| code.text.len()).sum();
         if found.len() > MAX_VALUES || bytes > MAX_SCRIPT {
             return vec![Code {
