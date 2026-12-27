@@ -48,6 +48,7 @@
 //! judged, so an ordinary test run is never stopped for its size. Git is never run: `HEAD`'s tree
 //! is read from the object store ([`gitobj`]).
 
+mod awk;
 mod checks;
 mod discovery;
 mod functions;
@@ -1487,12 +1488,12 @@ const MAX_LAUNCHED: usize = 64;
 /// own and is not read.
 pub(crate) fn launched_lines(parsed: &shell::Parsed) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for (program, code) in typed_code(parsed) {
+    for (program, code, given) in typed_code(parsed) {
         let tongues = match program_tongue(&program) {
             Some(tongue) => vec![tongue],
             None => vec![Tongue::Python, Tongue::Node, Tongue::Perl, Tongue::Ruby],
         };
-        let read = read_as(&program, code);
+        let read = read_as(&program, code, &given);
         let spelled = |line: &&String| line.split_whitespace().any(|word| word != CODE_PART);
         for tongue in tongues {
             for line in started(&read, tongue).launched.iter().filter(spelled) {
@@ -1531,7 +1532,7 @@ pub(crate) fn typed_code_pieces(parsed: &shell::Parsed) -> Vec<TypedCode<'_>> {
     }
     typed_code(parsed)
         .into_iter()
-        .filter_map(|(program, code)| {
+        .filter_map(|(program, code, given)| {
             let tongue = match program_tongue(&program)? {
                 Tongue::Python | Tongue::Node if !matches!(program.as_str(), "anchor" | "zx") => {
                     return None
@@ -1541,15 +1542,19 @@ pub(crate) fn typed_code_pieces(parsed: &shell::Parsed) -> Vec<TypedCode<'_>> {
             Some(TypedCode {
                 tongue,
                 text: code,
-                read: read_as(&program, code),
+                read: read_as(&program, code, &given),
             })
         })
         .collect()
 }
 
 /// `code` that `program` runs as the reader of what code starts reads it: zx's with zx's shebang,
-/// so that its `$` runs a command ([`zx_shebang`]), as zx's globals have it.
-fn read_as<'a>(program: &str, code: &'a str) -> Cow<'a, str> {
+/// so that its `$` runs a command ([`zx_shebang`]), as zx's globals have it; and after the code that says what
+/// the line has `given` its variables (awk's `-v`).
+fn read_as<'a>(program: &str, code: &'a str, given: &str) -> Cow<'a, str> {
+    if !given.is_empty() {
+        return Cow::Owned(format!("{given}{code}"));
+    }
     match program == "zx" && !zx_shebang(code) {
         true => Cow::Owned(format!("#!/usr/bin/env zx\n{code}")),
         false => Cow::Borrowed(code),
@@ -1561,7 +1566,7 @@ fn read_as<'a>(program: &str, code: &'a str) -> Cow<'a, str> {
 /// parse.
 fn may_hold_code(text: &str) -> bool {
     const NAMES: &[&str] = &[
-        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby", "zx", "anchor", "uv",
+        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby", "zx", "anchor", "uv", "awk",
     ];
     let lower = text.to_ascii_lowercase();
     NAMES.iter().any(|name| lower.contains(name))
@@ -1577,8 +1582,9 @@ fn anchor_shell(words: &[Word]) -> bool {
 
 /// The code the line `parsed` types for interpreters, each with the interpreter's name: the words
 /// after an interpreter's `-c`, `-e`, `-E`, `-p`, `--eval` or `--print`, and the code standard
-/// input feeds one, with the name of the line's only interpreter (else none).
-fn typed_code(parsed: &shell::Parsed) -> Vec<(String, &str)> {
+/// input feeds one, with the name of the line's only interpreter (else none); and an awk's program, with what
+/// the line gives its variables ([`awk::program_of`]).
+fn typed_code(parsed: &shell::Parsed) -> Vec<(String, &str, String)> {
     let mut out = Vec::new();
     let mut programs = Vec::new();
     for cmd in &parsed.commands {
@@ -1586,6 +1592,20 @@ fn typed_code(parsed: &shell::Parsed) -> Vec<(String, &str)> {
         if anchor_shell(&cmd.words) {
             programs.push("anchor".to_string());
             continue;
+        }
+        match awk::program_of(cmd) {
+            Some(awk::Program::Word(at, given)) => {
+                out.push((cmd.program(), cmd.words[at].text.as_str(), given));
+                continue;
+            }
+            Some(awk::Program::File(at)) => {
+                let on_input = |word: &Word| fetchexec::is_stdin_path(&word.text);
+                if cmd.words.get(at).is_some_and(on_input) {
+                    programs.push(cmd.program());
+                }
+                continue;
+            }
+            None => {}
         }
         let Some(at) = shell::interpreter_at(&cmd.words) else {
             if shell::uv_reads_code(&cmd.words) {
@@ -1599,7 +1619,7 @@ fn typed_code(parsed: &shell::Parsed) -> Vec<(String, &str)> {
         let mut code_next = false;
         for word in words.iter().skip(1) {
             if code_next {
-                out.push((program.clone(), word.text.as_str()));
+                out.push((program.clone(), word.text.as_str(), String::new()));
             }
             code_next = matches!(
                 word.text.as_str(),
@@ -1613,7 +1633,7 @@ fn typed_code(parsed: &shell::Parsed) -> Vec<(String, &str)> {
         _ => String::new(),
     };
     for code in &parsed.stdin_code {
-        out.push((program.clone(), code.as_str()));
+        out.push((program.clone(), code.as_str(), String::new()));
     }
     out
 }
@@ -1631,6 +1651,8 @@ fn program_tongue(program: &str) -> Option<Tongue> {
         Some(Tongue::Perl)
     } else if program.starts_with("ruby") {
         Some(Tongue::Ruby)
+    } else if awk::AWKS.contains(&program) {
+        Some(Tongue::Awk)
     } else {
         None
     }
@@ -2391,7 +2413,9 @@ fn refused_typed(line: &str, dir: &Path, typed: &Policy) -> Option<(String, Stri
     if let Some(reason) = ruinous(line, dir, typed) {
         return Some((line.to_string(), reason));
     }
-    const INTERPRETERS: &[&str] = &["python", "node", "perl", "ruby", "bun", "deno", "tsx", "zx"];
+    const INTERPRETERS: &[&str] = &[
+        "python", "node", "perl", "ruby", "bun", "deno", "tsx", "zx", "awk",
+    ];
     let lower = line.to_ascii_lowercase();
     if !INTERPRETERS.iter().any(|name| lower.contains(name)) {
         return None;

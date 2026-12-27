@@ -724,6 +724,7 @@ pub(crate) enum Tongue {
     Node,
     Perl,
     Ruby,
+    Awk,
 }
 
 impl Tongue {
@@ -741,12 +742,12 @@ impl Tongue {
     }
 
     /// The kind of code Python's and Node's reader reads it as ([`program_starts`]); None for Perl
-    /// and Ruby, which [`super::perl_ruby`] reads.
+    /// and Ruby, which [`super::perl_ruby`] reads, and awk ([`super::awk`]).
     pub(super) fn kind(self) -> Option<Kind> {
         match self {
             Tongue::Python => Some(Kind::Python),
             Tongue::Node => Some(Kind::Node),
-            Tongue::Perl | Tongue::Ruby => None,
+            Tongue::Perl | Tongue::Ruby | Tongue::Awk => None,
         }
     }
 
@@ -757,6 +758,7 @@ impl Tongue {
             Tongue::Node => "node -e",
             Tongue::Perl => "perl -e",
             Tongue::Ruby => "ruby -e",
+            Tongue::Awk => "awk",
         };
         format!("{program} '{}'", code.replace('\'', r"'\''"))
     }
@@ -819,7 +821,10 @@ pub(super) fn started(code: &str, tongue: Tongue) -> Rc<Started> {
             }
         }
         None => {
-            let starts = super::perl_ruby::starts(code, tongue);
+            let starts = match tongue {
+                Tongue::Awk => super::awk::starts(code),
+                _ => super::perl_ruby::starts(code, tongue),
+            };
             let ends = line_starts(code);
             Started {
                 partly: starts

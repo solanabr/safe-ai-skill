@@ -98,7 +98,7 @@ fn built_name_aside<'a>(line: &'a str, command: &str) -> Cow<'a, str> {
 /// Whether `command` may run an interpreter whose code could launch a command.
 fn runs_interpreter(command: &str) -> bool {
     [
-        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby",
+        "python", "pypy", "node", "bun", "deno", "tsx", "perl", "ruby", "awk",
     ]
     .iter()
     .any(|name| command.contains(name))

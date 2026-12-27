@@ -231,6 +231,18 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "line 1 runs `[ \"$1\" ] && cd ~ && rm -rf Documents`",
     ),
     (
+        "a1.awk",
+        "BEGIN { n = 0 }\nEND { system(\"rm -rf ~/Documents\") }\n",
+        "awk -f a1.awk x.txt",
+        "line 2 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "a2.sh",
+        "awk '{ print \"rm -rf ~/Documents\" | \"sh\" }' x.txt\n",
+        "bash a2.sh",
+        "line 1 runs `rm -rf ~/Documents`",
+    ),
+    (
         "f1.sh",
         "del() {\n  local dir=$1\n  rm -rf \"$dir\"\n}\ndel dist\ndel ~/Documents\n",
         "bash f1.sh x",
@@ -467,6 +479,11 @@ const NOT_FOUND: &[(&str, &str, &str)] = &[
         "g8.sh",
         "while [ $# -gt 0 ]; do case \"$1\" in -o) OUT=$2; shift 2 ;; *) shift ;; esac; done\nrm -rf \"${OUT:-dist}\"\n",
         "bash g8.sh x",
+    ),
+    (
+        "b1.awk",
+        "# it's a report\n/\"total\"/ { t += $2 }\n{ print $1 | \"sort -u\" }\nEND { print t > \"out/total.txt\"; system(\"mkdir -p out\") }\n",
+        "awk -F, -f b1.awk x.csv",
     ),
     // Loops and locks of every day.
     (

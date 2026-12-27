@@ -587,11 +587,11 @@ fn a_value_is_read_as_the_line_leaves_it() {
         ("declare -n R=HOME; rm -rf \"$R\"", spelled.clone()),
         // A cut that takes a substitution with it leaves what the line spells.
         (
-            "D=$(cat s.txt)/x$HOME; rm -rf \"${D##*/x}\"",
+            "D=$(cat s.txt)/@@$HOME; rm -rf \"${D##*/@@}\"",
             spelled.clone(),
         ),
         (
-            "D=$HOME/x/$(cat s.txt); rm -rf \"${D%%/x*}\"",
+            "D=$HOME/@@/$(cat s.txt); rm -rf \"${D%%/@@*}\"",
             spelled.clone(),
         ),
         (

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::awk;
 use super::programs::Tongue;
 use super::reader::File;
 use crate::context;
@@ -66,7 +67,10 @@ pub(super) fn may_run_a_script(text: &str) -> bool {
     ];
     let lower = text.to_ascii_lowercase();
     NAMES.iter().any(|name| lower.contains(name))
-        || (super::SCRIPT_FINDINGS && (lower.contains("perl") || lower.contains("ruby")))
+        || (super::SCRIPT_FINDINGS
+            && ["perl", "ruby", "awk"]
+                .iter()
+                .any(|name| lower.contains(name)))
 }
 
 /// The script file `cmd` runs: what to call the run, the word that names the file, and how its
@@ -109,6 +113,14 @@ pub(super) fn ran_script(cmd: &SimpleCommand) -> Option<(String, &Word, Option<K
 pub(super) fn tongue_script(cmd: &SimpleCommand) -> Option<(String, &Word, Tongue)> {
     let program = cmd.program();
     let tongue = tongue_named(&program)?;
+    if tongue == Tongue::Awk {
+        let Some(awk::Program::File(at)) = awk::program_of(cmd) else {
+            return None;
+        };
+        let word = cmd.words.get(at)?;
+        let named = !fetchexec::is_stdin_path(&word.text);
+        return named.then(|| (format!("{program} -f {}", word.text), word, tongue));
+    }
     // Options whose value is the next word when it is not joined to them.
     let valued: &[&str] = match tongue {
         Tongue::Ruby => &["-I", "-r", "-E"],
@@ -148,6 +160,9 @@ fn tongue_named(name: &str) -> Option<Tongue> {
     if name.strip_prefix("perl").is_some_and(versioned) {
         return Some(Tongue::Perl);
     }
+    if awk::AWKS.contains(&name) {
+        return Some(Tongue::Awk);
+    }
     name.strip_prefix("ruby")
         .is_some_and(versioned)
         .then_some(Tongue::Ruby)
@@ -167,6 +182,7 @@ pub(super) fn tongue_of(named: &str, file: &File) -> Option<Tongue> {
     match ext.as_str() {
         "pl" => Some(Tongue::Perl),
         "rb" => Some(Tongue::Ruby),
+        "awk" => Some(Tongue::Awk),
         _ => None,
     }
 }

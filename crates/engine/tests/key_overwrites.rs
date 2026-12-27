@@ -188,6 +188,10 @@ const SHELL: &[(&str, &str)] = &[
         "line 2 writes over `~/.config/solana/id.json`",
     ),
     (
+        "awk 'BEGIN { print \"x\" > \"keys/main.json\" }'",
+        "line 2 writes over `keys/main.json`",
+    ),
+    (
         "ruby -e 'File.write(\"target/deploy/app-keypair.json\", \"x\")'",
         "app-keypair.json",
     ),

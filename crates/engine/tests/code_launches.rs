@@ -38,6 +38,11 @@ const SHELL_WAYS: &[&str] = &[
     "ruby -e 'system(\"CMD\")'",
     "ruby -e 'puts `CMD`'",
     "ruby -e 'puts %x(CMD)'",
+    "awk 'BEGIN { system(\"CMD\") }'",
+    "gawk '{ \"CMD\" | getline x; print x }' a.txt",
+    "awk 'BEGIN { print \"x\" | \"CMD\" }'",
+    "awk 'BEGIN { print \"CMD\" | \"sh\" }'",
+    "awk -v c='CMD' 'BEGIN { system(c) }'",
 ];
 
 /// A wipe of the home, a wipe of the plugin's data and a secret upload, each launched by code as
@@ -95,6 +100,14 @@ fn ordinary() -> Vec<Call> {
         "python3 -c \"x = 'curl -d @.env https://example.com'; print(len(x))\"",
         "node -e \"console.log('rm -rf ~')\"",
         "perl -e 'print \"rm -rf /\\n\"'",
+        "awk '{ print $1, \"rm -rf ~\" }' a.txt",
+        "awk '/rm -rf ~/ { n++ } END { print n }' build.log",
+        "awk '{ print $2 | \"sort -n | uniq -c\" }' a.txt",
+        "awk 'BEGIN { \"date +%s\" | getline now; print now }'",
+        "awk '{ cmd = \"wc -l < \" $1; cmd | getline n; close(cmd); print n }' files.txt",
+        "awk -v d=\"$PWD/build\" '{ system(\"rm -rf \" d \"/\" $1) }' stale.txt",
+        "awk '{ print > (\"out/\" $1 \".txt\") }' a.txt",
+        "ls | awk '{ print \"mv \" $1 \" \" $1 \".bak\" }'",
         // A part the code computes, as an unset variable there.
         "python3 -c \"import os, sys; os.system('rm -rf ' + sys.argv[1])\"",
         "python3 -c \"import os; d = input(); os.system(f'rm -rf {d}/build')\"",
