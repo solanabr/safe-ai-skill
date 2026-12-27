@@ -209,6 +209,29 @@ pub(crate) fn acting(cmd: &SimpleCommand, run: &[Word]) -> SimpleCommand {
     }
 }
 
+/// Whether `cmd` is a finder that prints the paths it finds, and does nothing else: it runs no program on
+/// them, deletes none, and prints no text of its own (`-ls`, `-printf` but for `%p`, fd's `--format`).
+pub(crate) fn only_lists(cmd: &SimpleCommand) -> bool {
+    const OWN: &[&str] = &[
+        "-printx",
+        "-ls",
+        "-files0-from",
+        "-l",
+        "--list-details",
+        "--format",
+    ];
+    let own = |w: &Word| OWN.contains(&w.text.split('=').next().unwrap_or_default());
+    let formats = cmd
+        .words
+        .windows(2)
+        .filter(|pair| pair[0].text == "-printf");
+    let mut formats = formats.map(|pair| pair[1].text.as_str());
+    let plain = |format| matches!(format, "%p\\n" | "%p\\0" | "%p " | "%p\n");
+    let other = |act: &Act| !matches!(act, Act::Print | Act::Prune);
+    let finder = Finder::read(cmd).filter(|finder| !finder.worst && !finder.expr.has(&other));
+    finder.is_some() && !cmd.words.iter().any(own) && formats.all(plain)
+}
+
 /// The finder `cmd` with the action `starts` that runs `run`, up to `ends`, in place of what it prints.
 fn with_action(cmd: &SimpleCommand, starts: &str, run: &[Word], ends: &[&str]) -> SimpleCommand {
     let mut action = vec![Word::spelled(starts)];

@@ -70,6 +70,7 @@ use crate::gates::secretpath::Made;
 use crate::gates::targets::{self, Scope, Text};
 use crate::gates::unknowns::LineNames;
 use crate::headless::{self, Unattended};
+use crate::io::Decision;
 use crate::lists::{self, CredClass};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
@@ -480,9 +481,9 @@ pub fn decide_in(command: &str, session: &Session, runtime: &TierContext) -> Opt
         return None;
     }
     let tier = runtime.tier;
-    let (found, unread) = hits(command, session, tier);
+    let (found, asked) = hits(command, session, tier);
     let Some((hit, how)) = found.into_iter().min_by_key(|(hit, _)| hit.rank()) else {
-        return unread.then(|| Verdict::Ask(UNREAD.to_string()));
+        return asked.map(Verdict::Ask);
     };
     let reason = refusal(&hit, how);
     // A runner's checkout holds nobody's work, as for a git discard over the whole tree.
@@ -541,14 +542,15 @@ pub(crate) fn home_refusal(command: &str, cwd: &Path) -> Option<String> {
 }
 
 /// What `command` deletes that cannot be had back at `tier` ([`decide_in`]): each target and how,
-/// and whether it deletes more files than the guard reads.
-fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool) {
+/// and what there is to ask about where nothing is found: it deletes more files than the guard reads.
+fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, Option<String>) {
     let env = |k: &str| std::env::var(k).ok();
     let home = session.homes.first().map(PathBuf::as_path);
     let root = session.root.as_deref();
     let parsed = shell::parse(command);
     let start = || Scope::new(&env, home, root, &session.cwd, session.part);
     let mut places = Places::new(session);
+    places.tier = tier;
     // At Relaxed a folder the line unpacks, clones or makes is judged by its name: only what is sure
     // to make a link counts.
     places.links = targets::LinksByThen::new(&parsed, &start(), tier > Tier::Relaxed);
@@ -625,7 +627,8 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
     targets::walk(&parsed, start(), &mut judge);
     // Where a `cd` to a folder that is not there leaves the shell.
     targets::walk_failed_cds(&parsed, start(), &mut judge);
-    (found, reads.unread)
+    let unread = reads.unread.then(|| UNREAD.to_string());
+    (found, unread.or(places.asked.into_inner()))
 }
 
 /// The worst hit of what `cmd` moves away ([`mover`]).
@@ -652,6 +655,7 @@ fn deleted(
     let operands = || rm_operands(args).1;
     match how {
         How::Rm => rm(args, scope, places)
+            .or_else(|| all_listed(args, scope, places))
             .or_else(|| ignored(&operands(), scope))
             .or_else(|| keypair(&operands(), scope, places, reads))
             .map(|hit| (hit, how)),
@@ -660,6 +664,23 @@ fn deleted(
         How::Rsync => rsync(args, scope, places).map(|hit| (hit, how)),
         How::Move | How::Remove => None,
     }
+}
+
+/// The hit of an `rm` with no `-r` of what a finder lists (`rm -f $(find . -type f)`), as the finder that runs
+/// it on what it finds: all the files of a folder.
+fn all_listed(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
+    let (recursive, operands) = rm_operands(args);
+    if recursive {
+        return None;
+    }
+    let run = ["rm", "-f", "{}"].map(Word::spelled);
+    let listed = |word: &&Word| loops::shown(word, &|program| scope.renames(program));
+    let items = operands.iter().filter_map(listed).flatten();
+    let hits = items.filter_map(|item| match item {
+        Item::Finder(finder, some) => find(&finddelete::acting(&finder, &run), scope, places, some),
+        Item::Name(_) | Item::Listing(_) => None,
+    });
+    hits.map(|(hit, _)| hit).min_by_key(Hit::rank)
 }
 
 /// What the line has put into git by then.
@@ -748,9 +769,40 @@ struct Places {
     named: Vec<(PathBuf, String)>,
     /// What the line's names say.
     names: LineNames,
+    tier: Tier,
+    /// What another guard asks about a finder whose names the line hands on ([`Places::kept_elsewhere`]).
+    asked: std::cell::OnceCell<String>,
 }
 
 impl Places {
+    /// Whether another guard keeps the finder `run` from what it could take: a key, a transcript, a file of
+    /// safe-ai-skill's own. That guard reads a finder that acts by itself, and not the names a `$(…)` hands
+    /// on, so for those this one answers. Also where the hook does not know where the finder runs.
+    fn kept_elsewhere(&self, run: &SimpleCommand, scope: &Scope) -> bool {
+        use crate::gates::{creddump, tamper, wallet};
+        let dir = scope.dir.as_deref().filter(|_| !scope.unplaced_dir());
+        let (Some(line), Some(dir)) = (run.spelled(), dir) else {
+            return true;
+        };
+        let policy = Policy::default();
+        let own = tamper::Protected::from_env().with_session_cwd(dir);
+        let own = || match tamper::decide_bash(&line, &own) {
+            Decision::Deny { reason } => Some(Verdict::Deny(reason)),
+            Decision::Ask { reason } => Some(Verdict::Ask(reason)),
+            _ => None,
+        };
+        let keys = || creddump::decide(&line, dir, &policy, self.tier);
+        let wallets = || wallet::decide_bash(&line, dir, &policy, self.tier);
+        let said = [&own as &dyn Fn() -> Option<Verdict>, &keys, &wallets];
+        said.iter().any(|said| match said() {
+            Some(Verdict::Ask(reason)) => {
+                self.asked.get_or_init(|| reason);
+                false
+            }
+            said => matches!(said, Some(Verdict::Deny(_))),
+        })
+    }
+
     fn new(session: &Session) -> Places {
         let temp = std::env::var_os("TMPDIR").map(PathBuf::from);
         let deep = |p: &PathBuf| p.has_root() && p.components().count() > 2;
@@ -772,6 +824,8 @@ impl Places {
             made: None,
             named: Vec::new(),
             names: LineNames::NEW,
+            tier: Tier::Relaxed,
+            asked: std::cell::OnceCell::new(),
         }
     }
 
@@ -1043,7 +1097,9 @@ impl Places {
                         };
                         let run: Vec<Word> = run.iter().map(|w| Word::spelled(w)).collect();
                         let run = finddelete::acting(finder, &run);
-                        find(&run, scope, self, *some).map(|(hit, _)| hit)
+                        let hit = find(&run, scope, self, *some).map(|(hit, _)| hit);
+                        let kept = || self.kept_elsewhere(&run, scope);
+                        hit.or_else(|| kept().then(|| Hit::unnamed(&word.text)))
                     }
                     Item::Listing(_) => None,
                 });
@@ -1224,7 +1280,7 @@ impl Places {
                     words,
                     ..cmd.clone()
                 };
-                return find(&deletes, scope, self, false).map(|(hit, _)| hit);
+                return find(&deletes, scope, self, listing.some).map(|(hit, _)| hit);
             }
             let given = |letter: char| {
                 let has = |w: &Word| w.text.starts_with('-') && w.text.contains(letter);
@@ -4263,6 +4319,8 @@ mod tests {
             made: None,
             named: Vec::new(),
             names: LineNames::NEW,
+            tier: Tier::Relaxed,
+            asked: std::cell::OnceCell::new(),
         };
         let kind = |p: &str| places.classify_one(Path::new(p), false);
         assert_eq!(kind("/"), Some(Kind::Root));

@@ -328,9 +328,10 @@ fn printed(
 }
 
 /// What the substitution that starts `word` prints, with what follows it there, where the line shows all of
-/// it: the words of an `echo` or a `printf`, the folders a `du` sizes, what an `fd` finds, past commands
-/// that only pick lines. `None` for any other, and where `renames` says that the line gives one of those
-/// names to something else. What a `find` or an `ls` lists is [`crate::gates::targets::Scope::listing`]'s.
+/// it: the words of an `echo` or a `printf`, the folders a `du` sizes, what a `find` or an `fd` finds, past
+/// commands that only pick lines. `None` for any other, and where `renames` says that the line gives one of
+/// those names to something else. What an `ls` lists, or a `find` that stays where the line spells it out,
+/// is [`crate::gates::targets::Scope::listing`]'s.
 pub(crate) fn shown(word: &Word, renames: &dyn Fn(&str) -> bool) -> Option<Vec<Item>> {
     let quotes = ['"', '\''];
     let text = word.text.trim_start_matches(quotes);
@@ -349,10 +350,16 @@ pub(crate) fn shown(word: &Word, renames: &dyn Fn(&str) -> bool) -> Option<Vec<I
         return None;
     }
     let pipelines = pipelines(&parsed, 0..parsed.commands.len());
-    // One of a substitution among their words prints what the line does not show. The parse has no command
-    // for some (`command -v foo`).
+    // One of a substitution among their words prints what the line does not show; a finder's reader knows
+    // that of its starts. The parse has no command for some (`command -v foo`).
     let read = pipelines.iter().map(Vec::len).sum::<usize>();
-    if read == 0 || read != parsed.commands.len() {
+    let finds = || match &pipelines[..] {
+        [only] => only
+            .first()
+            .is_some_and(|at| finddelete::only_lists(&parsed.commands[*at])),
+        _ => false,
+    };
+    if read == 0 || (read != parsed.commands.len() && !finds()) {
         return None;
     }
     let mut items = Vec::new();
@@ -402,7 +409,6 @@ fn all_printed(first: &SimpleCommand, picks: &[&SimpleCommand]) -> Option<Vec<It
     let args = first.words.get(1..).unwrap_or_default();
     let options = |w: &&Word| w.text.starts_with('-') && w.text.len() > 1;
     let program = first.program();
-    let picking = |cmd: &&&SimpleCommand| picks_lines(cmd);
     match program.as_str() {
         "echo" | "printf" | "print" if picks.iter().all(|cmd| picks_lines(cmd)) => {
             let mut words = args.iter().skip_while(options);
@@ -435,9 +441,9 @@ fn all_printed(first: &SimpleCommand, picks: &[&SimpleCommand]) -> Option<Vec<It
             }
             folders.into_iter().map(plain_name).collect()
         }
-        name if finddelete::FDS.contains(&name) => {
-            Finder::read(first).filter(|_| picks.iter().filter(picking).count() == picks.len())?;
-            Some(vec![Item::Finder(first.clone(), !picks.is_empty())])
+        name if finddelete::FDS.contains(&name) || finddelete::FINDS.contains(&name) => {
+            let listed = finddelete::only_lists(first) && picks.iter().all(|cmd| picks_lines(cmd));
+            listed.then(|| vec![Item::Finder(first.clone(), !picks.is_empty())])
         }
         _ => None,
     }
@@ -595,6 +601,9 @@ mod tests {
             ("$(echo \"$HOME/a\" | head -1)", Some("$HOME/a")),
             ("$(du -sh a b | sort -h | cut -f2)", Some("a b")),
             ("$(fd -d 1 x a)", Some("fd")),
+            ("$(find -L a -name x | head -1)", Some("find")),
+            ("$(find \"$(cat l)\" -name x)", Some("find")),
+            ("$(find a -printf '%p\\n')", Some("find")),
             // It may print nothing.
             ("$(echo)", None),
             ("$(printf '%s\\n')/*", None),
@@ -611,7 +620,10 @@ mod tests {
             ("$(echo 'a b')", None),
             ("$(printf 'a%s' b)", None),
             ("$(./fd x a)", None),
-            ("$(find a)", None),
+            ("$(fd x a -x cat)", None),
+            ("$(find a -exec cat {} +)", None),
+            ("$(find a -printf x)", None),
+            ("$(find a | xargs cat)", None),
             ("$X", None),
             ("a", None),
         ] {
