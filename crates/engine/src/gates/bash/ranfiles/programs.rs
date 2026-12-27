@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::checks::REQUIRED_FS;
+use super::cuts::{part_of, searched};
 use super::discovery::Kind;
 use super::key_use::{last_name, MAKES_A_PATH};
 use super::lists::{all_inside, on_one_line, one_of, taken_from};
@@ -180,6 +181,9 @@ fn value_parts(
     }
     if let Some(parts) = words_put_in(code, from, expr, value, path, depth + 1) {
         return Some(parts);
+    }
+    if let Some(part) = cut_out(code, from, expr, value, path, depth + 1) {
+        return Some(vec![Piece::Text(part)]);
     }
     // A variable of the environment that may not be set, and the keypair's path that stands for it then.
     // A program's name that does is not known: the variable may name another.
@@ -2191,6 +2195,28 @@ fn list_parts(
     let inner = list.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
     let inner = inner.or_else(|| tuple_inside(list))?;
     Some(words_at(from + 1, inner))
+}
+
+/// The part that the expression `expr` at `from` of `code` takes out of a text of the code ([`part_of`]), also
+/// through a variable that holds what a pattern found in it (`m = re.search(…)`, then `m.group()`).
+fn cut_out(
+    code: &str,
+    from: usize,
+    expr: &str,
+    value: (usize, usize),
+    path: &str,
+    depth: u8,
+) -> Option<String> {
+    let part = part_of(expr)?;
+    let (at, text) = match part.found {
+        true => {
+            let given = statement_of(value_of(code, part.text, from)?.trim_start());
+            let (_, text) = searched(given)?;
+            (offset_of(code, text)?, text)
+        }
+        false => (from + part.at, part.text),
+    };
+    part.of(&rebuilt_text(code, at, text, value, path, depth)?)
 }
 
 /// The parts of the line that the code makes of the words of a list ([`on_one_line`]), and of the one word it

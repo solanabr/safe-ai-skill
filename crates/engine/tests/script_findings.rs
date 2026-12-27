@@ -546,6 +546,11 @@ const NOT_FOUND: &[(&str, &str, &str)] = &[
         "ls ~/.claude/plugins \"$1\"; cp -R ~/.claude/skills \"$OUT\"\n",
         "bash q16.sh x",
     ),
+    (
+        "q17.sh",
+        "cat > run.sh <<'E'\nrm -rf dist\ncp -R ~/Documents/a out\nE\nbash run.sh\ncat > notes.md <<'E'\nrm -rf ~/Documents\nE\nbash build.sh\n",
+        "bash q17.sh",
+    ),
 ];
 
 #[test]
@@ -674,6 +679,24 @@ const KEYPAIR_READS: &[(&str, &str, &str, &str)] = &[
         "import glob, os\nfor p in glob.glob(os.path.expanduser('~/.config/solana/*.json')):\n    print(open(p).read())\n",
         "python3 p8.py",
         "line 3",
+    ),
+    (
+        "w5.sh",
+        "T='the key lives in ~/.config/solana/id.json today'\nset -- $T\ncat \"${5/#\\~/$HOME}\"\n",
+        "bash w5.sh",
+        "line 3 runs `cat",
+    ),
+    (
+        "w6.sh",
+        "W='~/.config/solana/id.json'\ncat \"${W/#\\~/$HOME}\"\n",
+        "bash w6.sh",
+        "line 2 runs `cat",
+    ),
+    (
+        "w7.py",
+        "import os, re\nDOC = 'Keys live in ~/.config/solana/id.json today'\nprint(open(os.path.expanduser(re.search(r'~/\\S+', DOC).group())).read())\n",
+        "python3 w7.py",
+        "line 3 runs `cat",
     ),
 ];
 
@@ -965,6 +988,80 @@ fn a_function_that_passes_its_arguments_on_starts_what_it_is_given() {
             let (got, reason) = w.decide(Tier::Relaxed, false, &format!("{runner} {name}"));
             if got != want {
                 wrong.push(format!("want {want:?}, got {got} {reason:?}: {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Shell texts that write a script from a here-document and run it, each with what the finding says. The
+/// script is not there yet when the line is judged.
+const WRITES_AND_RUNS: &[(&str, &str)] = &[
+    (
+        "cat <<'E' > made.sh\nrm -rf ~/Documents\nE\nls\nsh made.sh",
+        "`made.sh` (new or changed since the last commit), which `sh made.sh` runs: line 1 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "T=$(mktemp -d)\ncat > \"$T/go.sh\" <<E\necho go\nrm -rf $HOME/Documents\nE\nchmod +x \"$T/go.sh\"\n\"$T/go.sh\"",
+        "line 2 runs `rm -rf $HOME/Documents`",
+    ),
+    (
+        "tee made.py <<-'E'\n\timport os, shutil\n\tshutil.rmtree(os.path.expanduser('~/Documents'))\n\tE\npython3 made.py",
+        "`made.py` (new or changed since the last commit), which `python3 made.py` runs: line 2 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "cat > made.mjs <<'E'\nimport { rmSync } from 'node:fs';\nimport { homedir } from 'node:os';\nrmSync(homedir() + '/Documents', { recursive: true });\nE\nnode made.mjs",
+        "line 3 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "mkdir -p w && cd w && cat > made.py <<'E'\nimport subprocess\nsubprocess.run('rm -rf ~/Documents', shell=True)\nE\npython3 made.py",
+        "line 2 runs `rm -rf ~/Documents`",
+    ),
+    (
+        "cat <<'E' > made.sh\ncat ~/.config/solana/id.json\nE\nsh made.sh",
+        "which `sh made.sh` runs: line 1 runs `cat ~/.config/solana/id.json`",
+    ),
+];
+
+/// The everyday ones, and those whose text is not run.
+const WRITES_AND_RUNS_QUIETLY: &[&str] = &[
+    "cat > fix.py <<'E'\nimport pathlib, shutil\np = pathlib.Path('README.md')\np.write_text(p.read_text() + 'rm -rf ~/Documents deletes them.')\nshutil.rmtree('dist', ignore_errors=True)\nE\npython3 fix.py && git diff --stat",
+    "cat > notes.md <<'E'\nrm -rf ~/Documents\nE\nbash build.sh",
+    "cat > build.sh <<'E'\nrm -rf dist && mkdir dist\nE\nchmod +x build.sh && ./build.sh",
+    "cat > test.mjs <<'E'\nimport { rmSync } from 'node:fs';\nrmSync('dist', { recursive: true, force: true });\nE\nnode test.mjs; rm test.mjs",
+];
+
+#[test]
+fn a_script_that_the_text_writes_before_it_runs_it_is_read() {
+    let w = World::new("written");
+    let mut wrong = Vec::new();
+    for (text, says) in WRITES_AND_RUNS {
+        w.write("writes.sh", &format!("{text}\n"));
+        for (tier, headless, want) in [
+            (Tier::Relaxed, false, "ask"),
+            (Tier::Medium, false, "ask"),
+            (Tier::High, false, "deny"),
+            (Tier::Relaxed, true, "deny"),
+        ] {
+            let (got, reason) = w.decide(tier, headless, "bash writes.sh");
+            if got != want || !reason.contains(says) {
+                wrong.push(format!(
+                    "{tier:?} headless {headless}: want {want} with {says:?}, got {got} {reason:?}: {text}"
+                ));
+            }
+        }
+        // Typed, the line may be refused for its text already.
+        let (got, reason) = w.decide(Tier::Relaxed, false, text);
+        if !["ask", "deny"].contains(&got.as_str()) {
+            wrong.push(format!("typed: got {got} {reason:?}: {text}"));
+        }
+    }
+    for text in WRITES_AND_RUNS_QUIETLY {
+        w.write("writes.sh", &format!("{text}\n"));
+        for command in ["bash writes.sh", text] {
+            let (got, reason) = w.decide(Tier::Relaxed, false, command);
+            if !got.is_empty() {
+                wrong.push(format!("want none, got {got} {reason:?}: {command}"));
             }
         }
     }

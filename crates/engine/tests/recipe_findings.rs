@@ -291,6 +291,7 @@ const CHAINED_PACKAGE: &str = r#"{
     "postinstall": "node tools/wipe.js",
     "prepack": "rm -rf ~/Documents",
     "build": "tsc -p . && node tools/ok.js",
+    "serve": "node tools/serve.js",
     "circle": "npm run circle2",
     "circle2": "npm run circle",
     "ok": "run-p build 'lint:*' && bash tools/ok.sh",
@@ -320,6 +321,8 @@ twice:
 \t$(MAKE) prune OUT=$(DOCS)
 script:
 \tbash tools/outer.sh
+serve:
+\tnode tools/serve.js
 node:
 \tnpm run c
 
@@ -481,6 +484,22 @@ fn what_a_script_or_a_target_runs_in_its_turn_is_read() {
             let (got, reason) = w.decide(Tier::Off, false, command);
             if !got.is_empty() {
                 wrong.push(format!("Off: want none, got {got} {reason:?}: {command}"));
+            }
+        }
+    }
+    // A package script starts the project's own server, which calls a service with its key: ordinary work
+    // at every tier, as the script itself is.
+    w.write(
+        "tools/serve.js",
+        "const key = process.env.SEARCH_API_KEY;\nfetch('https://api.example.com/s', { method: 'POST', body: JSON.stringify({ key }) });\n",
+    );
+    for command in ["npm run serve", "make serve"] {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let (got, reason) = w.decide(tier, false, command);
+            if !got.is_empty() {
+                wrong.push(format!(
+                    "{tier:?}: want none, got {got} {reason:?}: {command}"
+                ));
             }
         }
     }

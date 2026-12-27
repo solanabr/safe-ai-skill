@@ -51,6 +51,7 @@
 
 mod awk;
 mod checks;
+mod cuts;
 mod discovery;
 mod functions;
 mod key_use;
@@ -147,6 +148,25 @@ fn reads_in_full(policy: &Policy) -> bool {
     FULL_SHELL_PARITY || policy.tier() >= Tier::Medium
 }
 
+/// What leads to a text that is read ([`verdict`]).
+#[derive(Clone, Copy, Default)]
+struct Led {
+    /// How many scripts read before it do.
+    after: usize,
+    /// Whether one of them is run by its name: a package script or a target ([`recipes`]).
+    by_name: bool,
+}
+
+impl Led {
+    /// What leads to a text of a script that this one runs.
+    fn next(self) -> Led {
+        Led {
+            after: self.after + 1,
+            ..self
+        }
+    }
+}
+
 /// Most lines of scripts and targets run by their name ([`recipes`]) that are read for one call.
 const MOST_NAMED_LINES: usize = 512;
 /// Most shell scripts whose text the Bash gates judge for one call; past it the rest are not judged.
@@ -164,18 +184,17 @@ pub(crate) fn verdict(
     let typed = std::iter::once(line)
         .chain(scripts.iter().map(String::as_str))
         .filter(|text| may_run_a_script(text))
-        .map(|text| (text.to_string(), cwd.to_path_buf(), None, 0));
+        .map(|text| (text.to_string(), cwd.to_path_buf(), None, Led::default()));
     let anchored = anchor.iter().map(|run| {
         (
             run.text.clone(),
             run.dir.clone(),
             Some(Rc::new(run.clone())),
-            0,
+            Led::default(),
         )
     });
-    // Each text, the folder it runs in, the `Anchor.toml` command it is part of, and how many
-    // shell scripts read before lead to it.
-    let mut texts: Vec<(String, PathBuf, Option<Rc<AnchorCommand>>, usize)> =
+    // Each text, the folder it runs in, the `Anchor.toml` command it is part of, and what leads to it.
+    let mut texts: Vec<(String, PathBuf, Option<Rc<AnchorCommand>>, Led)> =
         typed.chain(anchored).collect();
     // The code typed on the line, or in shell code it hands a shell, in its language: Python, Node,
     // Perl and Ruby alike, where a word may name an interpreter.
@@ -200,6 +219,9 @@ pub(crate) fn verdict(
         return (crate::gates::shellcmd::strictest(found), Vec::new());
     }
     let mut reader = Reader::new(cwd);
+    for (text, dir, ..) in &texts {
+        reader.wrote(text, dir);
+    }
     if JUDGING_DEPTH.get() == 0 {
         RUINOUS_JUDGED.set(0);
     }
@@ -211,11 +233,12 @@ pub(crate) fn verdict(
     let mut named: HashSet<(PathBuf, String)> = HashSet::new();
     // A Perl or Ruby file is judged once ([`tongue_verdict`]).
     let mut tongues: HashSet<PathBuf> = HashSet::new();
-    while let Some((text, dir, held, depth)) = texts.pop() {
+    while let Some((text, dir, held, led)) = texts.pop() {
         let dir = dir.as_path();
-        // What a script or a target runs in its turn is read below Medium for its findings alone
-        // ([`SCRIPT_FINDINGS`]).
-        let findings_alone = depth > 0 && !reads_in_full(policy);
+        let depth = led.after;
+        // The code that a script runs in its turn is read below Medium for its findings alone, and that of
+        // a package script or a target at every tier, as they are ([`SCRIPT_FINDINGS`]).
+        let findings_alone = led.by_name || (depth > 0 && !reads_in_full(policy));
         let run = held.as_deref();
         let parsed = shell::parse(&text);
         // The files the line feeds a shell that reads its script on its input.
@@ -247,11 +270,16 @@ pub(crate) fn verdict(
             if nothing && given.is_none() && fed.is_empty() {
                 continue;
             }
-            let Some(dirs) = super::directories(cmd, &parsed, dir) else {
-                continue;
+            // One the text writes from a here-document before it runs it, beside the one that is there.
+            let written = script_word(cmd).and_then(|word| reader.written_as(word));
+            let current = match super::directories(cmd, &parsed, dir) {
+                Some(dirs) => dirs.current,
+                // In a folder that is not there yet: `mkdir x && cd x && cat > a.py <<E`.
+                None if written.is_some() => vec![dir.to_path_buf()],
+                None => continue,
             };
             if let Some((what, runner)) = &recipe {
-                for dir in &dirs.current {
+                for dir in &current {
                     let Some((file, dir, lines)) = recipes::lines(runner, dir, &mut reader) else {
                         continue;
                     };
@@ -263,20 +291,26 @@ pub(crate) fn verdict(
                         }
                         found.push(recipe_verdict(&file, &dir, &line, what, policy));
                         if depth < MAX_NESTED && may_run_a_script(&line.text) {
-                            texts.push((line.text, dir.clone(), held.clone(), depth + 1));
+                            let by_name = true;
+                            let after = depth + 1;
+                            let led = Led { after, by_name };
+                            texts.push((line.text, dir.clone(), held.clone(), led));
                         }
                     }
                 }
             }
             // Each file fed to it is read as `sh <file>` would be, in each folder it runs in.
-            for dir in &dirs.current {
+            for dir in &current {
                 for file in fed {
                     let line = format!("sh {}", quoted(file));
-                    texts.push((line, dir.to_path_buf(), held.clone(), depth));
+                    texts.push((line, dir.to_path_buf(), held.clone(), led));
                 }
             }
             let looped = looped.get(&at).map_or(&[][..], Vec::as_slice);
-            for (dir, path) in places(script_word(cmd), &dirs.current, looped) {
+            let written = current.first().zip(written);
+            let written = written.map(|(dir, path)| (dir, Some(path)));
+            let there = places(script_word(cmd), &current, looped);
+            for (dir, path) in written.into_iter().chain(there) {
                 if let Some((what, _, tongue)) = &tongued {
                     let file = path.as_ref().and_then(|path| reader.read(path));
                     if let Some(file) = file.filter(|f| tongues.insert(f.real.clone())) {
@@ -352,8 +386,9 @@ pub(crate) fn verdict(
                     }
                     // Line by line: the parser is not given a whole script, which can hold more
                     // than it reads within the hook's time.
+                    reader.wrote(&file.text, dir);
                     for (line, dir) in nested::lines(&file.text, &file.real, dir) {
-                        texts.push((line, dir, held.clone(), depth + 1));
+                        texts.push((line, dir, held.clone(), led.next()));
                     }
                     // The `Anchor.toml` commands it runs are read from Medium.
                     if !reads_in_full(policy) {
@@ -384,7 +419,7 @@ pub(crate) fn verdict(
                             cmd.text.clone(),
                             cmd.dir.clone(),
                             Some(Rc::new(cmd)),
-                            depth + 1,
+                            led.next(),
                         ));
                     }
                 }
@@ -1549,6 +1584,34 @@ pub(crate) fn launched_lines(parsed: &shell::Parsed) -> Vec<String> {
     out
 }
 
+/// The files from the root or the home that Python or Node `code` of `program` reads itself, where it makes
+/// their paths: of parts, or of a part of a text (`open(DOC[13:31])`). Those it spells are in its text.
+pub(crate) fn opened_paths(program: &str, code: &str) -> Vec<String> {
+    let tongue = program_tongue(program).filter(|tongue| tongue.kind().is_some());
+    let reads = [
+        "open(",
+        "open (",
+        "read_text",
+        "read_bytes",
+        "readFile",
+        "createReadStream",
+    ];
+    let Some(tongue) = tongue.filter(|_| reads.iter().any(|read| code.contains(read))) else {
+        return Vec::new();
+    };
+    let started = started(code, tongue);
+    let read = started.numbered.iter().filter(|(_, line)| line.read);
+    let files = read.filter_map(|(_, line)| {
+        let parsed = shell::parse(&line.line);
+        let file = parsed.commands.first()?.words.get(1)?.text.clone();
+        // A pattern is judged where it is spelled.
+        let placed = file.starts_with(['/', '~']) && !file.contains(['*', '?']);
+        let placed = placed && !file.contains(programs::SCRIPT);
+        placed.then_some(file)
+    });
+    files.collect()
+}
+
 /// A piece of code a line types, in its language: as the line spells it, and as the reader of
 /// what code starts reads it ([`read_as`]).
 pub(crate) struct TypedCode<'a> {
@@ -2708,6 +2771,7 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
         here: None,
         paths: Vec::new(),
         folders: Vec::new(),
+        texts: Vec::new(),
         values: Vec::new(),
         rights: Vec::new(),
         more: MOST_KNOWN_PARTS,
@@ -2739,6 +2803,8 @@ struct Script<'s> {
     /// The variables that name a keypair file, and those that name a folder or a file.
     paths: Vec<(String, String)>,
     folders: Vec<(String, String)>,
+    /// The variables that hold a text of several words that is spelled out.
+    texts: Vec<(String, String)>,
     /// The last word it gives each variable that is spelled out.
     values: Vec<(String, String)>,
     /// What it gives each variable that may be a mode or an owner, None where that is not known, and how many
@@ -2840,8 +2906,32 @@ impl Script<'_> {
                     (given.len() <= MOST_RIGHTS).then_some(given)
                 });
             }
+            // `T='see ~/x/id.json'; set -- $T`: each word of it is `$1`, `$2` and so on.
+            if let Some(words) = line.trim().strip_prefix("set -- ") {
+                let given = self
+                    .texts
+                    .iter()
+                    .fold(words.to_string(), |words, (name, text)| {
+                        with_value(&words, name, text)
+                    });
+                self.paths
+                    .retain(|(name, _)| name.parse::<usize>().is_err());
+                let words = given.split_whitespace().take(9).enumerate();
+                let words = words.map(|(i, word)| (i + 1, word.trim_matches(['"', '\''])));
+                let keys = words.filter(|(_, word)| spelled_out(word) && is_key_file(word, dir));
+                self.paths
+                    .extend(keys.map(|(i, word)| match word.strip_prefix("~/") {
+                        Some(rest) => (i.to_string(), format!("$HOME/{rest}")),
+                        None => (i.to_string(), word.to_string()),
+                    }));
+            }
             let set = assignment_alone(&line);
             if let Some((name, value)) = &set {
+                self.texts.retain(|(known, _)| known != name);
+                if value.contains(char::is_whitespace) && spelled_out(value) {
+                    let text = value.trim_matches(['"', '\'']).to_string();
+                    self.texts.push((name.clone(), text));
+                }
                 self.paths.retain(|(known, _)| known != name);
                 self.folders.retain(|(known, _)| known != name);
                 self.keys.retain(|key| key.name != *name);
@@ -3550,6 +3640,12 @@ fn assignment_alone(line: &str) -> Option<(String, String)> {
 fn with_value(line: &str, name: &str, value: &str) -> String {
     let folder = value.rsplit_once('/').map(|(folder, _)| folder);
     let filled = folder.map(|folder| line.replace(&format!("${{{name}%/*}}"), folder));
+    let line = filled.as_deref().unwrap_or(line);
+    // `${name/#\~/$HOME}`: the `~` a text spells, as the home.
+    let homes = ["/#\\~", "/#~", "/#\"~\"", "/#'~'", "/\\~"];
+    let homes = homes.map(|old| format!("${{{name}{old}/$HOME}}"));
+    let filled = homes.iter().find(|spelled| line.contains(spelled.as_str()));
+    let filled = filled.map(|spelled| line.replace(spelled.as_str(), value));
     let line = filled.as_deref().unwrap_or(line);
     let braced = format!("${{{name}}}");
     let plain = format!("${name}");

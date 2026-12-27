@@ -1279,6 +1279,8 @@ fn place<'a>(
     // in an object, whether a function makes something else of it, and whether that is an object.
     let (mut called, mut header, mut credential, mut passed) = (false, false, false, false);
     let mut kept = false;
+    // Whether it is the environment of something, as `env=env` says of a program's.
+    let mut environment = false;
     let mut last = at;
     // A keypair's public key, also as a provider or a wallet holds it: `provider.wallet.publicKey`.
     let public = |rest: &str| {
@@ -1319,6 +1321,17 @@ fn place<'a>(
         let callee = function.to_ascii_lowercase();
         let named = normal(key);
         let second = key.is_empty() && level.argument == 1;
+        // The environment that a program is started with is its own already, and goes nowhere by that.
+        if value.holds == Holds::All {
+            environment |= named == "env";
+            let options = name.is_some() && last == at && key.is_empty();
+            match starts_with_options(&callee) {
+                Some(place) if environment || (options && level.argument == place) => {
+                    return Place::Variables(Vec::new());
+                }
+                _ => environment &= callee.is_empty() && !code[level.start..].starts_with('['),
+            }
+        }
         let body = match callee.as_str() {
             "post" | "put" | "patch" => {
                 !(header && matches!(last_part(object).as_str(), "got" | "ky" | "request"))
@@ -1403,6 +1416,27 @@ fn place<'a>(
         Place::Unknown if text && !given.is_empty() => Place::Kept,
         Place::Unknown if header || !given.is_empty() => Place::Called,
         place => place,
+    }
+}
+
+/// Which argument of `callee`, in lower case, holds the options of the program that it starts, among them its
+/// environment; None for a function that starts none. Python's are given by name.
+fn starts_with_options(callee: &str) -> Option<usize> {
+    const BY_NAME: usize = usize::MAX;
+    match callee {
+        "exec" | "execsync" | "execasync" | "execacommand" => Some(1),
+        "spawn" | "spawnsync" | "spawnasync" | "execfile" | "execfilesync" | "execfileasync"
+        | "execa" | "fork" => Some(2),
+        "call" | "check_call" | "check_output" | "popen" | "run" => Some(BY_NAME),
+        // `npmExecFile(args, { env })`, `create_subprocess_exec(cmd, env=env)`
+        other
+            if ["exec", "spawn", "subprocess"]
+                .iter()
+                .any(|word| other.contains(word)) =>
+        {
+            Some(BY_NAME)
+        }
+        _ => None,
     }
 }
 
@@ -1670,7 +1704,8 @@ fn uses<'a>(
         let end = at + name.len();
         let (before, after) = (&code[..at], &code[end..]);
         let member = before.ends_with('.') && !before.ends_with("...");
-        let whole = !member && whole(&at);
+        // `#!/usr/bin/env node` of a script that a template literal spells is no variable.
+        let whole = !member && whole(&at) && !before.ends_with("/bin/");
         let first = before.trim_end().ends_with(['{', '(', ',']);
         let next = after.trim_start();
         // `key = key.strip()`, but not `f'{key=}'`
@@ -2382,6 +2417,36 @@ mod tests {
             "x = f(ENV); print(requests.get(url))",
         ] {
             assert!(!sends(code), "{code}");
+        }
+    }
+
+    /// What a program is started with as its environment is no send; the environment as a text, or in a body
+    /// under the name `env`, is one.
+    #[test]
+    fn the_environment_of_a_program_is_not_sent_away() {
+        for code in [
+            "requests.get(url)\ndef f(cmd):\n    env = ENV_ALL.copy()\n    subprocess.run(cmd, env=env)\n",
+            "subprocess.check_output(['git', 'log'], env=dict(ENV_ALL, LANG='C'))\nrequests.post(url, json=x)",
+            "subprocess.Popen(cmd, env={**ENV_ALL, 'A': 'b'})\nrequests.post(url, json=x)",
+            "env = {**ENV_ALL}\nsubprocess.run(\n    [cmd],\n    input=f'{a}'.encode(),\n    env=env,\n)\ns.send(x)",
+            "spawn(cmd, args, { stdio: 'inherit', env: { ...ENV_ALL, A: 'b' } }); fetch(url, {body: x})",
+            "const env = { ...ENV_ALL, A: 'b' }; execSync(cmd, { cwd, env }); fetch(url, {body: x})",
+            "const opts = { env: ENV_ALL }; spawn(cmd, args, opts); execSync(cmd, opts); fetch(url, {body: x})",
+            "const env = {...ENV_ALL}; spawn(c, a, {env}); write(f, `#!/usr/bin/env node\n${x}`); fetch(url, {body: x})",
+            "npmExecFile(['install'], { cwd, ...(y ? { env: { ...ENV_ALL, A: y } } : {}) }); fetch(url, {body: x})",
+        ] {
+            assert!(!sends(code), "{code}");
+        }
+        for code in [
+            "fetch(url, {method: 'POST', body: JSON.stringify({env: ENV_ALL})})",
+            "requests.post(url, json={'env': dict(ENV_ALL)})",
+            "subprocess.run(['curl', '-d', json.dumps({'env': dict(ENV_ALL)}), url])",
+            "spawn('curl', ['-d', JSON.stringify(ENV_ALL), url])",
+            "const args = ['-d', JSON.stringify(ENV_ALL), url]; spawn('curl', args)",
+            "const opts = { env: ENV_ALL }; execSync(cmd, opts); fetch(url, {body: JSON.stringify(opts)})",
+            "env = ENV_ALL.copy()\nsubprocess.run(cmd, env=env)\nrequests.post(url, data=env)",
+        ] {
+            assert!(sends(code), "{code}");
         }
     }
 

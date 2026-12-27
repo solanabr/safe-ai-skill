@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use super::discovery::may_run_a_script;
 use super::functions::closing;
-use super::{assignment_alone, logical_lines, loop_text, moves_on, spelled_out, with_value};
+use super::{
+    assignment_alone, heredoc_ends, logical_lines, loop_text, moves_on, numbered_lines,
+    spelled_out, with_value,
+};
 use crate::context::shell;
 use crate::gates::{bash, targets};
 
@@ -70,6 +73,36 @@ pub(super) fn lines(text: &str, script: &Path, dir: &Path) -> Vec<(String, PathB
         if moves_on(&line) {
             folders = entered(&line, &folders);
         }
+    }
+    out
+}
+
+/// The files that the shell `text` writes from here-documents, by the words that name them, each with what goes
+/// into it: `cat > x.py <<'E'`, `tee x.sh <<E`.
+pub(super) fn here_documents(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if !text.contains("<<") {
+        return out;
+    }
+    let all: Vec<&str> = text.lines().collect();
+    for (at, line) in numbered_lines(text) {
+        let Some((end, tabs)) = heredoc_ends(&line).into_iter().next() else {
+            continue;
+        };
+        let bare = |raw: &&str| match tabs {
+            true => raw.trim_start_matches('\t').to_string(),
+            false => raw.to_string(),
+        };
+        let body = all.iter().skip(at).map(bare);
+        let body: Vec<String> = body.take_while(|raw| *raw != end).collect();
+        let body = format!("{}\n", body.join("\n"));
+        // The line alone: what it is given goes to its last command.
+        let parsed = shell::parse(&format!("{line}\n{end}"));
+        let teed = parsed.commands.iter().filter(|cmd| cmd.program() == "tee");
+        let teed = teed.flat_map(|cmd| cmd.words.iter().skip(1).map(|word| &word.text));
+        let files = teed.chain(&parsed.output_files);
+        let files = files.filter(|file| !file.starts_with('-') && !file.starts_with("/dev/"));
+        out.extend(files.map(|file| (file.clone(), body.clone())));
     }
     out
 }
@@ -149,6 +182,14 @@ fn printed(inner: &str, top: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::with_places;
+
+    #[test]
+    fn the_files_of_here_documents_are_read() {
+        let text = "cd x\ncat <<'E' > \"$T/a.py\"\nprint(1)\nE\ntee b.sh <<-X\n\tls\n\tX\ncat <<E\nno\nE\n";
+        let file = |name: &str, text: &str| (name.to_string(), text.to_string());
+        let want = [file("$T/a.py", "print(1)\n"), file("b.sh", "ls\n")];
+        assert_eq!(super::here_documents(text), want);
+    }
 
     #[test]
     fn the_places_a_script_works_out_are_put_in() {

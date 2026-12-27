@@ -63,6 +63,7 @@ mod writes;
 
 pub(crate) use memo::memo_verdict;
 pub(crate) use ranfiles::launched_lines;
+pub(crate) use ranfiles::opened_paths;
 pub(crate) use ranfiles::typed_default_sent;
 pub(crate) use ranfiles::typed_keypair_kept;
 pub(crate) use ranfiles::typed_started_lines;

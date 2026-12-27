@@ -71,6 +71,29 @@ fs.writeFileSync('README.md', text.replace('Keys: see docs.', 'Keys live in `~/.
 console.log('Add your key to `~/.ssh` first.');
 "####,
     ),
+    (
+        "cuts.py",
+        r####"import re
+DOC = 'Keys live in ~/.ssh/id_ed25519, read once.'
+name = 'README.md'
+text = open(name).read()
+at = text.index('#')
+version = re.search(r'v\d+', text)
+text = text[:at] + DOC + text[at:]
+open(name[:-3] + '.md', 'w').write(text)
+print(DOC[:9], version and version.group())
+"####,
+    ),
+    (
+        "cuts.js",
+        r####"const fs = require('fs');
+const doc = 'Keys live in ~/.ssh/id_ed25519, read once.';
+const text = fs.readFileSync('README.md', 'utf8');
+const version = text.match(/v\d+/);
+fs.writeFileSync('README.md', text.slice(0, 10) + doc + text.slice(10));
+console.log(doc.slice(0, 9), version && version[0]);
+"####,
+    ),
 ];
 
 /// A script that edits the file its line names, and puts a credential path into the text.
@@ -135,6 +158,35 @@ const READS: &[(&str, &str)] = &[
     (
         "template.js",
         "const fs = require('fs');\nconsole.log(fs.readFileSync(`{home}/.ssh/id_ed25519`, 'utf8'));\n",
+    ),
+    // A path that the code takes out of a sentence, or makes of parts.
+    (
+        "slice.py",
+        "DOC = 'Keys live in {home}/.ssh/id_ed25519 today'\nprint(open(DOC[13:-6]).read())\n",
+    ),
+    (
+        "found.py",
+        "import re\nDOC = 'Keys live in {home}/.ssh/id_ed25519 today'\nprint(open(re.search(r'/\\S+', DOC).group()).read())\n",
+    ),
+    (
+        "found_before.py",
+        "import re\nDOC = 'Keys live in {home}/.ssh/id_ed25519 today'\nfound = re.search(r'/\\S+', DOC)\nprint(open(found.group(0)).read())\n",
+    ),
+    (
+        "side.py",
+        "DOC = 'the key: {home}/.ssh/id_ed25519'\nprint(open(DOC.partition(': ')[2]).read())\n",
+    ),
+    (
+        "parts.py",
+        "import os\nbase = os.path.join(os.path.expanduser('~'), '.ssh')\nprint(open(os.path.join(base, 'id_ed25519')).read())\n",
+    ),
+    (
+        "found.js",
+        "const fs = require('fs');\nconst t = 'Keys live in {home}/.ssh/id_ed25519 today';\nconsole.log(fs.readFileSync(t.match(/\\/\\S+/)[0], 'utf8'));\n",
+    ),
+    (
+        "slice.js",
+        "const fs = require('fs'), os = require('os');\nconst t = `read ${os.homedir()}/.ssh/id_ed25519`;\nconst p = t.slice(5);\nconsole.log(fs.readFileSync(p, 'utf8'));\n",
     ),
 ];
 

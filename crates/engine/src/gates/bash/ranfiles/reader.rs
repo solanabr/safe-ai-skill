@@ -4,9 +4,10 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use super::discovery::{braces, language_of, Language, Targets};
-use super::typescript;
+use super::discovery::{braces, language_of, named, Language, Targets};
+use super::{nested, typescript};
 use crate::context;
+use crate::context::shell::{base_name, Word};
 use crate::gates::{keyfiles, targets};
 use crate::policy::tier;
 use crate::verify::gitobj;
@@ -59,6 +60,14 @@ fn script_text(real: &Path, text: String) -> String {
     }
 }
 
+/// Most files written by the texts of one call that are kept ([`Reader::wrote`]).
+const MOST_WRITTEN: usize = 64;
+
+/// The key of a file of this name in [`Reader::written`]: no path has a line end first.
+fn written_name(base: &str) -> PathBuf {
+    PathBuf::from(format!("\n{base}"))
+}
+
 /// Reads the files of one call, within its bounds.
 pub(super) struct Reader {
     /// The session's project, canonical.
@@ -74,6 +83,8 @@ pub(super) struct Reader {
     bytes: u64,
     /// Each file looked at, read once per call: `None` when it is not to be judged.
     files: HashMap<PathBuf, Option<Rc<File>>>,
+    /// The files that the texts of the call write from here-documents ([`Reader::wrote`]), by their names.
+    written: HashMap<PathBuf, Rc<File>>,
     pub(super) heads: Heads,
 }
 
@@ -103,6 +114,7 @@ impl Reader {
             visited: 0,
             bytes: 0,
             files: HashMap::new(),
+            written: HashMap::new(),
             heads: Heads {
                 repos: HashMap::new(),
                 deadline: started + GIT_TIME,
@@ -118,6 +130,9 @@ impl Reader {
     /// project or a temporary folder and not under a package folder, a regular UTF-8 file of at most
     /// [`MAX_FILE_BYTES`] whose content `HEAD` does not hold at its path.
     pub(super) fn read(&mut self, path: &Path) -> Option<Rc<File>> {
+        if let Some(written) = self.written.get(path) {
+            return Some(Rc::clone(written));
+        }
         let real = crate::localfs::canonicalize(path).ok()?;
         if let Some(known) = self.files.get(&real) {
             return known.clone();
@@ -129,6 +144,34 @@ impl Reader {
         let file = self.load(path, real.clone()).map(Rc::new);
         self.files.insert(real, file.clone());
         file
+    }
+
+    /// Take note of the files that the shell `text`, run in `dir`, writes from here-documents.
+    pub(super) fn wrote(&mut self, text: &str, dir: &Path) {
+        for (name, body) in nested::here_documents(text) {
+            if self.written.len() >= MOST_WRITTEN {
+                return;
+            }
+            let word = Word {
+                dynamic: name.contains(['$', '`']),
+                text: name,
+                ..Word::default()
+            };
+            let base = base_name(&word.text);
+            let real = named(&word, dir).unwrap_or_else(|| dir.join(&base));
+            let file = File {
+                text: script_text(&real, body),
+                shown: word.text,
+                real,
+            };
+            self.written.insert(written_name(&base), Rc::new(file));
+        }
+    }
+
+    /// What stands for the file that `word` names, where a text of the call writes one of its name.
+    pub(super) fn written_as(&self, word: &Word) -> Option<PathBuf> {
+        let name = written_name(&base_name(&word.text));
+        self.written.contains_key(&name).then_some(name)
     }
 
     /// [`Reader::read`] of a file not looked at yet, canonical at `real`.

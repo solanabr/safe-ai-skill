@@ -5222,12 +5222,16 @@ fn paths_in_code(
                 let language = if own { program.as_str() } else { "" };
                 let text = blank_patterns(text, language, put_in);
                 scan_code(&text, typed, members, cwd, &mut seen)?;
+                for file in crate::gates::bash::opened_paths(language, &word.text) {
+                    keep_path(&file, cwd, &mut seen)?;
+                }
             }
             after_flag = gives_code(text);
         }
         programs.push(program);
     }
-    for text in &parsed.stdin_code {
+    for code in &parsed.stdin_code {
+        let text = code;
         // An awk program is a word.
         let mut takers = programs
             .iter()
@@ -5251,8 +5255,11 @@ fn paths_in_code(
             && programs.iter().any(|p| member_code(p));
         // Data for code given in another place has no patterns.
         let language = taker.filter(|_| reads_code).map_or("", String::as_str);
-        let text = blank_patterns(text, language, false);
-        scan_code(&text, typed, members, &listed, &mut seen)?;
+        let blanked = blank_patterns(text, language, false);
+        scan_code(&blanked, typed, members, &listed, &mut seen)?;
+        for file in crate::gates::bash::opened_paths(language, code) {
+            keep_path(&file, &listed, &mut seen)?;
+        }
     }
     Ok(seen.into_iter().collect())
 }
