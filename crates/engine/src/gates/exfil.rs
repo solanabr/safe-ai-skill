@@ -50,6 +50,7 @@ use crate::{bip39, redact, seedphrase};
 pub(crate) mod folders;
 mod netaddr;
 mod sends;
+mod stores;
 mod weburl;
 
 /// Shortest base64 or hex run treated as an encoded blob.

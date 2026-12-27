@@ -44,10 +44,12 @@ use std::path::{Path, PathBuf};
 
 use crate::context::shell::{self, Parsed, Redirection, SimpleCommand};
 use crate::gate::Verdict;
+use crate::gates::copyargs;
 use crate::gates::creddump::records;
 use crate::gates::creddump::{
     picked_key, raw_words, relocation_destinations, split_statements, substitutions, unquoted,
 };
+use crate::gates::exfil::folders::only_fetches;
 use crate::gates::secretpath::{self, Class};
 use crate::gates::tamper;
 use crate::io::Decision;
@@ -147,7 +149,8 @@ pub fn is_socket_path(target: &str) -> bool {
 /// - `openssl` only with `s_client`/`s_server`; `gh` only with `api`, `gist`, `secret set`,
 ///   `release upload` or a `--body-file`; `dig`/`host`/`nslookup` only with an expansion in
 ///   their words (`dynamic`: data can ride in a looked-up name); `rsync` only with a remote
-///   (`host:path`, `rsync://`);
+///   (`host:path`, `rsync://`), and neither it nor `scp` where it only fetches
+///   ([`crate::gates::exfil::folders::only_fetches`]);
 /// - every other [`NETWORK_PROGRAMS`] entry always, unless all its destinations are this
 ///   machine ([`all_local`]).
 pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
@@ -177,11 +180,11 @@ pub fn is_network_sink(words: &[&str], dynamic: bool) -> bool {
                 || rest.iter().any(|w| w.starts_with("--body-file"))
         }
         "dig" | "host" | "nslookup" => dynamic,
-        "rsync" => rest.iter().any(|w| {
-            !w.starts_with('-')
-                && (w.starts_with("rsync://")
-                    || w.split_once(':').is_some_and(|(h, _)| h.len() > 1))
-        }),
+        "rsync" => {
+            let away = |w: &&str| !w.starts_with('-') && copyargs::remote_path(w).is_some();
+            rest.iter().any(away) && !only_fetches("rsync", rest)
+        }
+        "scp" => !only_fetches("scp", rest),
         _ => true,
     };
     ok && !all_local(rest)

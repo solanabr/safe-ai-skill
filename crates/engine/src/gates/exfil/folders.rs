@@ -4,12 +4,13 @@
 //! found by the archive rule's own look below a path ([`secrets::secret_below`]). A relative path is
 //! looked at from the folder the line is in at that point ([`targets::walk`]); after a `cd` the hook
 //! cannot place it says nothing. What the line itself has copied into it by then counts under the
-//! name it has where it comes from (`cp .env dist/config.txt && scp -r dist host:`).
+//! name it has where it comes from (`cp .env dist/config.txt && scp -r dist host:`). A folder that
+//! goes to a cloud store is [`super::stores`]'.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{normalize_host, parse_url, positionals};
+use super::{normalize_host, parse_url, positionals, stores};
 use crate::context::shell::{Parsed, SimpleCommand, Streams, Word};
 use crate::gate::Verdict;
 use crate::gates::secrets::{self, Below};
@@ -19,20 +20,24 @@ use crate::policy::Policy;
 
 /// What a command sends of this machine to another host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Sent {
+pub(super) struct Sent {
     /// The files and folders it is given.
-    paths: Vec<String>,
+    pub(super) paths: Vec<String>,
     /// The patterns of what it leaves out.
-    left_out: Vec<String>,
-    host: String,
+    pub(super) left_out: Vec<String>,
+    /// What a cloud store's copy takes and leaves out.
+    pub(super) filters: Vec<stores::Filter>,
+    pub(super) host: String,
     /// The folder the command runs in; `None` when that cannot be known.
-    dir: Option<PathBuf>,
+    pub(super) dir: Option<PathBuf>,
     /// What the line has copied by then.
-    copies: Vec<Copied>,
+    pub(super) copies: Vec<Copied>,
 }
 
 /// Programs one of whose words starts a folder upload this reads.
-const SENDERS: &[&str] = &["scp", "rsync", "lftp", "tar"];
+const SENDERS: &[&str] = &[
+    "scp", "rsync", "lftp", "tar", "aws", "gsutil", "gcloud", "rclone",
+];
 
 /// The ask for a folder that `command`, run in `cwd`, sends to another host while it holds an env
 /// file or a key file that it does not leave out.
@@ -54,7 +59,14 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
                 }
                 let full = cwd.join(secrets::expand_tilde(&targets::native(path)));
                 let host = &sent.host;
-                match secret_in(&full, &sent.left_out, &sent.copies, policy) {
+                let root = targets::lexical(&full);
+                let takes = |file: &Path| {
+                    let below = targets::lexical(file);
+                    let below = below.strip_prefix(&root).unwrap_or(&below);
+                    // A file that is sent by its own name is no part of a folder.
+                    below.as_os_str().is_empty() || stores::take(&sent.filters, below)
+                };
+                match secret_in(&full, &sent.left_out, &takes, &sent.copies, policy) {
                     Below::Nothing => None,
                     Below::Secret(name) => Some(Verdict::Ask(format!(
                         "safe-ai-skill: this sends `{shown}` to `{host}`, and `{name}` is in it; \
@@ -77,35 +89,55 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
 const MOST_ORIGINS: usize = 64;
 const MOST_TIME: Duration = Duration::from_millis(2500);
 
-/// [`secrets::secret_below`] of `path`, and of what `copies` put there or below it: a file under the
-/// name it comes from, a copy of a copy too. `left_out` goes by the name each has where it is sent
-/// from.
+/// [`secrets::secret_below`] of `path`, and of what `copies` put there or below it
+/// ([`copied_secret_in`]). `left_out` goes by the name each has where it is sent from, and `takes` says
+/// of a file's place there whether it goes along.
 pub(crate) fn secret_in(
     path: &Path,
     left_out: &[String],
+    takes: &dyn Fn(&Path) -> bool,
+    copies: &[Copied],
+    policy: &Policy,
+) -> Below {
+    match secrets::secret_taken_below(path, left_out, takes, policy) {
+        Below::Nothing => copied_secret_in(path, left_out, takes, copies, policy),
+        found => found,
+    }
+}
+
+/// The env or key file that `copies` put at `path` or below it: a file under the name it comes from, a
+/// copy of a copy too.
+pub(crate) fn copied_secret_in(
+    path: &Path,
+    left_out: &[String],
+    takes: &dyn Fn(&Path) -> bool,
     copies: &[Copied],
     policy: &Policy,
 ) -> Below {
     let started = Instant::now();
-    let found = secrets::secret_below(path, left_out, policy);
-    if found != Below::Nothing || copies.is_empty() {
-        return found;
-    }
     let path = targets::lexical(path);
+    // Where a pattern's matches are.
+    let top = match targets::is_pattern(&path.to_string_lossy()) {
+        true => path.parent().unwrap_or(&path).to_path_buf(),
+        false => path.clone(),
+    };
     let mut seen: Vec<PathBuf> = Vec::new();
-    let mut open = vec![path.clone()];
-    while let Some(place) = open.pop() {
+    // Each place to look for a copy at, and where what is there goes to at `path`.
+    let mut open = match copies.is_empty() {
+        true => Vec::new(),
+        false => vec![(path.clone(), top.clone())],
+    };
+    while let Some((place, at)) = open.pop() {
         for copy in copies {
             let Some((from, below)) = copy.puts_at(&place) else {
                 continue;
             };
-            let first = place == path;
-            let stays = |pattern: &String| leaves_out(pattern.trim_start_matches("./"), &below);
+            let at = at.join(&below);
+            let sent_as = at.strip_prefix(&top).unwrap_or(&below);
+            let stays = |pattern: &String| leaves_out(pattern.trim_start_matches("./"), sent_as);
             let name = Path::new(from.file_name().unwrap_or_default());
             let skips = |pattern: &String| leaves_out(pattern.trim_start_matches("./"), name);
-            if (first && left_out.iter().any(stays))
-                || copy.left_out.iter().any(skips)
-                || seen.contains(&from)
+            if left_out.iter().any(stays) || copy.left_out.iter().any(skips) || seen.contains(&from)
             {
                 continue;
             }
@@ -117,12 +149,17 @@ pub(crate) fn secret_in(
                 true => Vec::new(),
                 false => [left_out, &copy.left_out].concat(),
             };
-            match secrets::secret_below(&from, &left_out, policy) {
+            let folder = match targets::is_pattern(&from.to_string_lossy()) {
+                true => from.parent().unwrap_or(&from),
+                false => from.as_path(),
+            };
+            let goes = |file: &Path| takes(&at.join(file.strip_prefix(folder).unwrap_or(file)));
+            match secrets::secret_taken_below(&from, &left_out, &goes, policy) {
                 Below::Nothing => {}
                 found => return found,
             }
             seen.push(from.clone());
-            open.push(from);
+            open.push((from, at));
         }
     }
     Below::Nothing
@@ -154,8 +191,9 @@ fn walk(
     });
 }
 
-/// Add what `cmd` copies, moves, installs or packs to `copies`, and take out what it removes of it.
-fn follow_copies(
+/// Add what `cmd` copies, moves, installs, packs or writes elsewhere as it is (`cat .env > x`) to
+/// `copies`, and take out what it removes of it.
+pub(crate) fn follow_copies(
     cmd: &SimpleCommand,
     streams: Option<&Streams>,
     scope: &targets::Scope<'_>,
@@ -204,6 +242,24 @@ fn follow_copies(
         }
         // What goes to another machine is no copy on this one.
         None if uploads() => Vec::new(),
+        None if matches!(cmd.program().as_str(), "cat" | "dd") => {
+            let (mut from, mut to) = (Vec::new(), Vec::new());
+            for word in words.iter().skip(1) {
+                match (word.strip_prefix("if="), word.strip_prefix("of=")) {
+                    (Some(file), _) => from.extend(places(file)),
+                    (_, Some(file)) => to.extend(places(file)),
+                    _ if word.starts_with('-') => {}
+                    _ => from.extend(places(word)),
+                }
+            }
+            let written = streams.into_iter().flat_map(|s| s.written());
+            to.extend(written.flat_map(|word| places(&word.text)));
+            let new = to.iter().flat_map(|to| {
+                let from = from.iter().cloned();
+                from.map(|from| Copied::of(from, to.clone(), Vec::new()))
+            });
+            new.collect()
+        }
         None => every_copy(cmd, dots, &places),
     };
     copies.extend(
@@ -228,6 +284,9 @@ fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
             "scp" => scp(&words),
             "rsync" => rsync(&words, scope.dir.as_deref().unwrap_or(cwd)),
             "lftp" => lftp(&words),
+            program if stores::sent(program, &words).is_some() => {
+                stores::sent(program, &words).into_iter().collect()
+            }
             _ => {
                 let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
                 if secrets::packed(&words).is_some() {
@@ -318,6 +377,37 @@ fn upload(operands: &[&str], left_out: Vec<String>) -> Vec<Sent> {
 
 /// scp's options that take a value.
 const SCP_VALUES: &[&str] = &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"];
+
+/// Whether the `scp` or `rsync` `program` with `words` only fetches: what it names on this machine is
+/// where a file from another one goes, and no option of it runs a command here that could read one.
+pub(crate) fn only_fetches(program: &str, words: &[&str]) -> bool {
+    let mut runs = false;
+    let values = match program {
+        "scp" => SCP_VALUES,
+        "rsync" => RSYNC_VALUES,
+        _ => return false,
+    };
+    // `-avze 'ssh -p 22'`: the shell is the next word, which comes first among the operands.
+    let mut shell_first = false;
+    let mut operands = positionals(words, values, |flag, value| {
+        let value = value.unwrap_or_default();
+        runs |= match flag {
+            "-o" => value.to_ascii_lowercase().contains("command"),
+            "-S" | "-F" => program == "scp",
+            "-e" | "--rsh" => !secrets::is_plain_ssh(value),
+            _ => false,
+        };
+        shell_first |= program == "rsync" && !flag.starts_with("--") && flag.ends_with('e');
+    });
+    if shell_first && !words.contains(&"-e") && !operands.is_empty() {
+        runs |= !secrets::is_plain_ssh(operands.remove(0));
+    }
+    let away = |word: &&str| copyargs::remote_path(word).is_some();
+    match operands.split_last() {
+        Some((to, from)) => !runs && !away(to) && !from.is_empty() && from.iter().all(away),
+        None => false,
+    }
+}
 
 fn scp(words: &[&str]) -> Vec<Sent> {
     upload(&positionals(words, SCP_VALUES, |_, _| {}), Vec::new())
@@ -615,7 +705,7 @@ mod tests {
             left_out: left_out.iter().map(|p| p.to_string()).collect(),
             host: host.to_string(),
             dir: Some(PathBuf::from("/nonexistent-folders")),
-            copies: Vec::new(),
+            ..Sent::default()
         };
         assert_eq!(
             sent_by("scp -r -P 22 . me@host:/srv"),

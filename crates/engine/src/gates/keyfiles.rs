@@ -41,6 +41,7 @@
 pub mod clean;
 pub(crate) mod discard;
 
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,7 +49,10 @@ use std::time::{Duration, Instant};
 use crate::context::shell::{self, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::MAX_PARSE_BYTES;
+use crate::gates::exfil::folders::{copied_secret_in, follow_copies};
 use crate::gates::secretpath::{self, Class, Sniffed, Suspect};
+use crate::gates::secrets::Below;
+use crate::gates::tamper::folders::{dotglob, Copied};
 use crate::policy::tier::Tier;
 use crate::verify::gittracked::{self, IndexFile};
 use clean::Clean;
@@ -1065,19 +1069,19 @@ struct Stage {
 /// Decide a Bash `command` that stages files with git (see the module docs). `None` when it
 /// stages no key file.
 pub fn decide_bash(command: &str, cwd: &Path, tier: Tier) -> Option<Verdict> {
-    first_git(command, cwd, |dir, sub, rest| {
-        judge_git(dir, sub, rest, tier)
+    first_git(command, cwd, |dir, sub, rest, copies| {
+        judge_git(dir, sub, rest, tier, copies)
     })
 }
 
-/// The first thing that `judge` says about a git command in `command`. It gets the directory git runs in,
-/// the subcommand and the words after it. Where git runs follows the line's directory changes with the
-/// shared reader every guard uses: as the shell spells the folder and where it is for the system, and in
-/// each worst folder where the hook cannot place it.
+/// The first thing that `judge` says about a git command in `command`. It gets the directory git runs in, the subcommand, the
+/// words after it and what the line has copied by then. Where git runs follows the line's directory changes with the shared
+/// reader every guard uses: as the shell spells the folder and where it is for the system, and in each worst folder where the
+/// hook cannot place it.
 fn first_git<T>(
     command: &str,
     cwd: &Path,
-    judge: impl Fn(&Path, &str, &[Word]) -> Option<T>,
+    judge: impl Fn(&Path, &str, &[Word], &[Copied]) -> Option<T>,
 ) -> Option<T> {
     use crate::gates::targets;
     if command.len() > MAX_PARSE_BYTES || !shell::either_spelling(command, may_concern) {
@@ -1094,8 +1098,14 @@ fn first_git<T>(
         .chain([cwd.to_path_buf(), PathBuf::from("/")])
         .collect();
     let mut said = None;
-    targets::walk(&parsed, start, &mut |cmd, _, scope| {
-        if said.is_some() || cmd.program() != "git" {
+    let mut copies: Vec<Copied> = Vec::new();
+    let dots = dotglob(&parsed.commands);
+    targets::walk(&parsed, start, &mut |cmd, streams, scope| {
+        if said.is_some() {
+            return;
+        }
+        if cmd.program() != "git" {
+            follow_copies(cmd, streams, scope, dots, &mut copies);
             return;
         }
         let dirs: Vec<PathBuf> = match scope.unplaced_dir() || scope.dir.is_none() {
@@ -1107,7 +1117,8 @@ fn first_git<T>(
         };
         said = dirs.iter().find_map(|dir| {
             let (places, sub, rest) = git_call(&cmd.words, dir, &worst)?;
-            places.iter().find_map(|place| judge(place, sub, rest))
+            let mut places = places.iter();
+            places.find_map(|place| judge(place, sub, rest, &copies))
         });
     });
     said
@@ -1199,14 +1210,23 @@ fn git_call<'a>(
     (!dirs.is_empty()).then_some((dirs, sub, &words[i + 1..]))
 }
 
-fn judge_git(dir: &Path, sub: &str, rest: &[Word], tier: Tier) -> Option<Verdict> {
+fn judge_git(
+    dir: &Path,
+    sub: &str,
+    rest: &[Word],
+    tier: Tier,
+    copies: &[Copied],
+) -> Option<Verdict> {
     let stage = match sub {
         "add" | "stage" => stage_add(rest)?,
         "commit" => stage_commit(rest)?,
         "stash" => stage_stash(rest)?,
         _ => return None,
     };
-    let hits = staged_keys(&stage, dir);
+    let mut hits = staged_keys(&stage, dir);
+    if hits.is_empty() && !copies.is_empty() {
+        hits.extend(staged_copy(&stage, dir, copies));
+    }
     let first = hits.first()?;
     let tail = match hits.len() - 1 {
         0 => ", a key or secret file".to_string(),
@@ -1538,6 +1558,55 @@ fn staged_keys(stage: &Stage, dir: &Path) -> Vec<(String, &'static str)> {
         }
     }
     out
+}
+
+/// The copy of an env or key file that `stage` would stage, which the line itself puts there first
+/// (`cp .env x.txt && git add x.txt`): where it is, and what.
+fn staged_copy(stage: &Stage, dir: &Path, copies: &[Copied]) -> Option<(String, &'static str)> {
+    let base = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root = find_root(&base)?;
+    let repo = Repo::open(&root);
+    // The root as the line spells it: a copy's place is not resolved.
+    let depth = base
+        .strip_prefix(&root)
+        .map_or(0, |below| below.components().count());
+    let spelled = dir.ancestors().nth(depth).unwrap_or(dir);
+    let spelled = match std::fs::canonicalize(spelled).is_ok_and(|real| real == root) {
+        true => spelled,
+        false => root.as_path(),
+    };
+    let mut scopes = Vec::new();
+    if stage.whole {
+        scopes.push(Scope::default());
+    }
+    let named = stage.paths.iter();
+    scopes.extend(named.filter_map(|p| Scope::of(&root, &base, p)));
+    let policy = crate::policy::Policy::default();
+    let found = RefCell::new(None);
+    for scope in &scopes {
+        let goes = |file: &Path| {
+            let Ok(rel) = file.strip_prefix(spelled) else {
+                return false;
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let staged = match repo.tracked_entry(&rel) {
+                Some(_) => stage.tracked,
+                None => stage.untracked && (stage.ignored || !repo.ignored(&rel)),
+            };
+            let goes = staged && scope.holds(&rel);
+            if goes {
+                found.replace(Some(rel));
+            }
+            goes
+        };
+        let place = spelled.join(&scope.rel);
+        if let Below::Secret(_) = copied_secret_in(&place, &[], &goes, copies, &policy) {
+            return found
+                .take()
+                .map(|rel| (rel, "a copy of an env or key file"));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -6616,7 +6616,8 @@ impl Line {
                 let (line, cwd) = &self.start;
                 exfil::folders::copies_of(&crate::context::shell::parse(line), cwd)
             });
-            match exfil::folders::secret_in(&path, &packed.left_out, copies, policy) {
+            let all = |_: &Path| true;
+            match exfil::folders::secret_in(&path, &packed.left_out, &all, copies, policy) {
                 Below::Nothing => None,
                 Below::Secret(secret) => {
                     Some(format!("on a line that packs `{secret}` into an archive"))
@@ -7488,9 +7489,20 @@ pub(crate) enum Below {
 /// ([`crate::gates::wipe::named_keypair`]), in the line's reads where they are kept; files left
 /// unread count as more than is looked at.
 pub(crate) fn secret_below(path: &Path, left_out: &[String], policy: &Policy) -> Below {
+    secret_taken_below(path, left_out, &|_| true, policy)
+}
+
+/// [`secret_below`] of the files `takes` says go along.
+pub(crate) fn secret_taken_below(
+    path: &Path,
+    left_out: &[String],
+    takes: &dyn Fn(&Path) -> bool,
+    policy: &Policy,
+) -> Below {
     let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
-    let secret =
-        |path: &Path| is_secret_file(path, policy) || crate::gates::wipe::named_keypair(path);
+    let secret = |path: &Path| {
+        takes(path) && (is_secret_file(path, policy) || crate::gates::wipe::named_keypair(path))
+    };
     secret_below_within(path, left_out, &secret, MAX_LOOK)
 }
 
@@ -8812,7 +8824,7 @@ pub(crate) fn takes_remote_shell(program: &str, option: &str) -> bool {
 }
 
 /// Whether `text` runs `ssh` alone, and gives it no command to run on this machine (`ProxyCommand`).
-fn is_plain_ssh(text: &str) -> bool {
+pub(crate) fn is_plain_ssh(text: &str) -> bool {
     let parsed = crate::context::shell::parse(text);
     let reads = !parsed.input_files.is_empty() || text.contains(['`', '$', '<', '|']);
     let [cmd] = parsed.commands.as_slice() else {

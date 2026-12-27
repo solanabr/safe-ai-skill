@@ -215,7 +215,7 @@ fn left_out(spec: &str) -> Option<&str> {
 /// --exclude-standard`), which is what that takes. `None` where it lists other files, or the line says
 /// itself what is ignored.
 pub(crate) fn listed_keys(code: &str, cwd: &Path) -> Option<bool> {
-    first_git(code, cwd, |dir, sub, rest| {
+    first_git(code, cwd, |dir, sub, rest, _| {
         let (mut others, mut ignored, mut standard) = (false, false, false);
         let mut clean = Clean {
             folders: true,
@@ -250,7 +250,7 @@ pub fn loses_keys(command: &str, cwd: &Path) -> Option<String> {
     if !command.contains("clean") || !command.contains('X') {
         return None;
     }
-    let lost = first_git(command, cwd, |dir, sub, rest| {
+    let lost = first_git(command, cwd, |dir, sub, rest, _| {
         let clean = Clean::parse(rest);
         match sub == "clean" && clean.ignored_only && !clean.dry {
             true => clean.keys(dir),

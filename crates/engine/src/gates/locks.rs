@@ -177,6 +177,19 @@ pub(crate) fn given_in(
     if let Some(given) = argument_given(parsed, &word.text) {
         return given;
     }
+    // `. ./env.sh; chown "$USER"`: what the hook's environment has for it is not what the line reads.
+    let name = word.text.trim_start_matches(['$', '{']);
+    let name = name.trim_end_matches('}');
+    let steps = parsed.steps.iter().flat_map(|step| match step {
+        shell::Step::Assign(word) => std::slice::from_ref(word),
+        shell::Step::Prefix(words) => words,
+        _ => &[],
+    });
+    let assigned = steps.filter_map(|word| word.text.split_once('='));
+    let assigned: Vec<(&str, &str)> = assigned.filter(|(set, _)| *set == name).collect();
+    if assigned.is_empty() && names.may_give_anything(&word.text) {
+        return Given::Anything;
+    }
     let texts = scope.texts(word);
     let sure = texts.iter().all(|t| t.empty.is_empty() && t.any.is_empty());
     let mut values: Vec<String> = match !texts.is_empty() && sure {
@@ -190,15 +203,7 @@ pub(crate) fn given_in(
         }
     };
     // `MODE=000; [ -n "$X" ] && MODE=755`: each value the line gives it, whichever is the last.
-    let name = word.text.trim_start_matches(['$', '{']);
-    let name = name.trim_end_matches('}');
-    let steps = parsed.steps.iter().flat_map(|step| match step {
-        shell::Step::Assign(word) => std::slice::from_ref(word),
-        shell::Step::Prefix(words) => words,
-        _ => &[],
-    });
-    let assigned = steps.filter_map(|word| word.text.split_once('='));
-    for (_, value) in assigned.filter(|(set, _)| *set == name) {
+    for (_, value) in assigned {
         let value = Word::spelled(value.trim_matches(['"', '\'']));
         // Its own old value (`MODE=${MODE:-755}`) is another one's.
         if value.dynamic && (left == 0 || value.text.contains(name)) {
@@ -451,6 +456,26 @@ fn gives_to_owner(spec: &str) -> bool {
         || owner
             .split_once('.')
             .is_some_and(|(name, _)| is_owner(name))
+}
+
+/// The owner in `spec` (`nobody:"$(id -gn)"`), which decides alone: what comes before the first `:` that
+/// is in no expansion.
+fn owner_word(spec: &Word) -> Word {
+    let text = spec.text.as_str();
+    let mut at = 0;
+    while let Some(next) = text[at..].find(['$', '`', ':']) {
+        at += next;
+        if text[at..].starts_with(':') {
+            let owner = &text[..at];
+            return Word {
+                text: owner.to_string(),
+                dynamic: spec.dynamic && owner.contains(['$', '`']),
+                ..spec.clone()
+            };
+        }
+        at += secretpath::expansion_at(&text[at..]).map_or(1, |expansion| expansion.len().max(1));
+    }
+    spec.clone()
 }
 
 /// What giving `spec` (`owner`, `owner:group`, `:group`) does.
@@ -786,7 +811,7 @@ fn change_of_words(
             }
         }
         "chown" => {
-            let change = match (reader.given)(first) {
+            let change = match (reader.given)(&owner_word(first)) {
                 Given::Shown(specs) => {
                     let changes = specs.iter().map(|spec| owner_change(spec));
                     let worst = changes.max_by_key(|change| change.effect(Kind::Folder));

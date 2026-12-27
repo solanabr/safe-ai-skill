@@ -66,6 +66,8 @@ fn a_mode_or_an_owner_that_nothing_sets_is_no_lock() {
         "chown -R \"$OWNER\" ~/Documents",
         "chown -R \"$OWNER:$GROUP\" ~/projects",
         "chown -R \":$GROUP\" ~/Documents",
+        "chown -R :\"$(cat mode.txt)\" ~/Documents",
+        "chown -R \"$(whoami)\":\"$(cat mode.txt)\" ~/Documents",
         "install -d -o \"$OWNER\" ~/Documents",
         // The names are not shown, the mode locks no file.
         "find ~/projects -name \"$1\" -exec chmod 644 {} +",
@@ -120,6 +122,10 @@ fn a_mode_or_an_owner_the_line_shows_or_a_file_gives_counts() {
             "chflags 2 ~/Documents",
             "OWNER=nobody; chown -R \"$OWNER\" ~/Documents",
             "chown -R \"nobody:$GROUP\" ~/Documents",
+            "chown -R nobody:\"$(id -gn)\" ~/Documents",
+            // What the hook's environment has for a name is not what a file on the line gives it.
+            ". ./env.sh; chown -R \"$USER\" ~/Documents",
+            "while read -r USER; do chown -R \"$USER\" ~/Documents; done < mode.txt",
             "chmod -R \"$(cat mode.txt)\" ~/Documents",
             "MODE=$(cat mode.txt); chmod \"$MODE\" ~/Documents",
             "MODE=755; [ -n \"$X\" ] && MODE=$(cat mode.txt); chmod \"$MODE\" ~/Documents",

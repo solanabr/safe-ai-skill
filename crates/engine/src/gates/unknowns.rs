@@ -362,6 +362,29 @@ impl LineNames {
             .unwrap_or_else(|| UNSET.to_string())
     }
 
+    /// Whether an expansion in `text` may give anything: what a `read` takes, a variable that a file the
+    /// line sources may set, a command the hook does not know.
+    pub(crate) fn may_give_anything(&self, text: &str) -> bool {
+        let mut rest = text;
+        while let Some(at) = rest.find(['$', '`']) {
+            let from = &rest[at..];
+            let Some(expansion) = secretpath::expansion_at(from) else {
+                return true;
+            };
+            let name = expansion.trim_start_matches(['$', '{']);
+            let name = name.trim_end_matches('}');
+            let mut reads = self.taken.iter().flat_map(|taken| taken.iter());
+            if reads.any(|(_, taken)| taken.names.iter().any(|read| read == name)) {
+                return true;
+            }
+            if expansion != "$" && self.part(expansion) == Says::Anything {
+                return true;
+            }
+            rest = &from[expansion.len().max(1)..];
+        }
+        false
+    }
+
     /// Whether the expansion `spelled` (`$F`, `${F:-x}`, `$(date)`), which the hook cannot fill in,
     /// names nothing by itself.
     #[cfg(test)]

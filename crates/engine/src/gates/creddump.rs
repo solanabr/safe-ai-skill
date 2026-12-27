@@ -3676,6 +3676,7 @@ fn operands(cmd: &SimpleCommand) -> Vec<Vec<Operand>> {
     let unopened = unopened(&words);
     let given = crate::gates::secrets::request_files(&words)
         .or_else(|| remote_files(&words))
+        .or_else(|| fetched_files(&words))
         .or_else(|| field_files(&words))
         .unwrap_or_default();
     for (i, word) in cmd.words.iter().enumerate().take(own) {
@@ -3761,6 +3762,19 @@ fn remote_files(words: &[&str]) -> Option<Files> {
     };
     let remote = remote.iter().enumerate();
     Some(remote.map(|(i, word)| (at + i, named(word))).collect())
+}
+
+/// For an `scp` or `rsync` that only fetches ([`exfil::folders::only_fetches`]), the files on the other
+/// machine, which are none of this one's: `scp host:/srv/.env .env`. Not where they are printed.
+fn fetched_files(words: &[&str]) -> Option<Files> {
+    let (program, args) = words.split_first()?;
+    let printed = args.last().is_some_and(|to| to.starts_with("/dev/"));
+    if printed || !exfil::folders::only_fetches(&shell::base_name(program), args) {
+        return None;
+    }
+    let there = args.iter().enumerate();
+    let there = there.filter(|(_, word)| copyargs::remote_path(word).is_some());
+    Some(there.map(|(at, _)| (at + 1, Vec::new())).collect())
 }
 
 /// Commands that read no content of a file they name, or keep it on their own machine.
