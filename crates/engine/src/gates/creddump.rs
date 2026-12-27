@@ -2368,7 +2368,8 @@ fn loader_to_network(
             env_word_hit(&file.text, spelled, &cwds, &homes, policy)
         };
         let read = |files: &Vec<Operand>| {
-            let mut read = files.iter().filter(|file| file.used != Use::Write);
+            let here = |file: &&Operand| !matches!(file.used, Use::Write | Use::Fetched);
+            let mut read = files.iter().filter(here);
             read.find_map(hit)
         };
         let Some((at, file)) = operands(cmd)
@@ -3763,6 +3764,9 @@ pub(crate) enum Use {
     Write,
     /// It reads the file of that name on another machine.
     Remote,
+    /// It brings the file from another machine: an env file there is none of this one's, a credential
+    /// store counts wherever it is.
+    Fetched,
 }
 
 /// A file a word of a command names.
@@ -3875,16 +3879,39 @@ fn remote_files(words: &[&str]) -> Option<Files> {
 }
 
 /// For an `scp` or `rsync` that only fetches ([`exfil::folders::only_fetches`]), the files on the other
-/// machine, which are none of this one's: `scp host:/srv/.env .env`. Not where they are printed.
+/// machine ([`Use::Fetched`]): `scp host:/srv/.env .env`. Not where they are printed.
 fn fetched_files(words: &[&str]) -> Option<Files> {
     let (program, args) = words.split_first()?;
     let printed = args.last().is_some_and(|to| to.starts_with("/dev/"));
     if printed || !exfil::folders::only_fetches(&shell::base_name(program), args) {
         return None;
     }
-    let there = args.iter().enumerate();
-    let there = there.filter(|(_, word)| copyargs::remote_path(word).is_some());
-    Some(there.map(|(at, _)| (at + 1, Vec::new())).collect())
+    let there = args.iter().enumerate().filter_map(|(at, word)| {
+        let paths = paths_there(word)?.into_iter();
+        Some((at + 1, paths.map(|path| (path, Use::Fetched)).collect()))
+    });
+    Some(there.collect())
+}
+
+/// The paths on another machine that `word` of an `scp` or `rsync` may name, one that starts in the home
+/// there with a `~`: `box:/srv/x`, `box:.ssh/x`, `scp://box/x`, and `box::module/x` or `rsync://box/module/x`,
+/// where a module may be any folder.
+fn paths_there(word: &str) -> Option<Vec<String>> {
+    let path = copyargs::remote_path(word)?;
+    let scheme = word.split_once("://").map(|(scheme, _)| scheme);
+    let url =
+        scheme.is_some_and(|s| s.eq_ignore_ascii_case("scp") || s.eq_ignore_ascii_case("rsync"));
+    let below = match (url, path.strip_prefix(':')) {
+        (true, _) => path
+            .strip_prefix("//")
+            .and_then(|p| Some(p.split_once('/')?.1)),
+        (false, module) => module,
+    };
+    Some(match below {
+        Some(below) => vec![format!("/{below}"), format!("~/{below}")],
+        None if path.starts_with(['/', '~', '$', '`']) => vec![path.to_string()],
+        None => vec![format!("~/{path}")],
+    })
 }
 
 /// Commands that read no content of a file they name, or keep it on their own machine.
@@ -4511,7 +4538,7 @@ fn env_check(
                 continue;
             }
             for operand in operands.get(i).into_iter().flatten() {
-                if spared_delete(&program, &operand.text, &cwds) {
+                if operand.used == Use::Fetched || spared_delete(&program, &operand.text, &cwds) {
                     continue;
                 }
                 let spelled = Spelled::Word {
@@ -6880,7 +6907,8 @@ fn path_check(
                         true => !identity.is_empty(),
                         false => identity.contains(&i),
                     };
-                    let takes = reads && !signs_in && strays::takes_files(&program);
+                    let here = file.used != Use::Fetched;
+                    let takes = reads && here && !signs_in && strays::takes_files(&program);
                     let key = || strays::named(text, file.expands, cwds);
                     if let Some(key) = takes.then(key).flatten() {
                         return Ok(Some((format!("{program} {key}"), Matched::CredentialStore)));
