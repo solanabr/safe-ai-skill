@@ -3529,6 +3529,61 @@ fn is_left_unexpanded(command: &str, word: &Word) -> bool {
     }
 }
 
+/// Where the options of a `grep`, `rg` or `git grep` start, its short options without a value, and those
+/// that take any.
+fn search_letters(words: &[&str]) -> Option<(usize, &'static str, &'static str)> {
+    Some(match *words.first()? {
+        "grep" | "egrep" | "fgrep" => (1, "EFGHILPRachilnoqrsvwxz", ""),
+        "rg" => (1, "FHILNPSUachilnopqsuvwxz0.", "ETgrt"),
+        "git" if subcommand("git", words) == Some("grep") => {
+            let at = words.iter().position(|w| *w == "grep")?;
+            (at + 1, "EFGHILPWachilnopqvwz", "")
+        }
+        _ => return None,
+    })
+}
+
+/// The value in `word` itself of the short option `letter` or the long one `long`, past the options
+/// without a value (`flags`) that stand before it: `f` of `-nf.env`, `--file=.env`. Empty where the next
+/// word is it.
+fn attached<'a>(word: &'a str, letter: char, long: &str, flags: &str) -> Option<&'a str> {
+    if let Some(name) = word.strip_prefix("--") {
+        let (name, value) = name.split_once('=').unwrap_or((name, ""));
+        return (name == long).then_some(value);
+    }
+    let letters = word
+        .strip_prefix('-')?
+        .trim_start_matches(|c| flags.contains(c));
+    letters.strip_prefix(letter)
+}
+
+/// Whether an option of a search gives its pattern or a file of them (`-eKEY`, `-f keys`), or one of `awk`
+/// its program, so that its first operand is a file.
+fn pattern_by_option(words: &[&str]) -> bool {
+    let (from, flags) = match search_letters(words) {
+        Some((from, flags, _)) => (from, flags),
+        None => (1, ""),
+    };
+    let options = words.iter().skip(from).take_while(|word| **word != "--");
+    let mut options = options.filter(|word| word.len() > 1);
+    options.any(|word| {
+        attached(word, 'e', "regexp", flags).is_some()
+            || attached(word, 'f', "file", flags).is_some()
+    })
+}
+
+/// The file of patterns that a search has in an option's own word: `grep -f.env`, `rg --file=.env`.
+fn pattern_files(words: &[&str]) -> Option<Files> {
+    let (from, flags, _) = search_letters(words)?;
+    let options = words.iter().enumerate().skip(from);
+    let options = options.take_while(|(_, word)| **word != "--");
+    let files = options.filter_map(|(at, word)| {
+        let file = attached(word, 'f', "file", flags).filter(|file| !file.is_empty())?;
+        Some((at, vec![(file.to_string(), Use::Read)]))
+    });
+    Some(files.collect())
+}
+
 /// The words of a `grep`, `rg` or `git grep` that are its patterns: what `-e` takes, else the first
 /// operand. `None` with an option that is not known here: it may take the next word, or a file of patterns.
 pub(crate) fn search_patterns(words: &[&str]) -> Option<Vec<usize>> {
@@ -3578,16 +3633,7 @@ pub(crate) fn search_patterns(words: &[&str]) -> Option<Vec<usize>> {
         "type",
         "type-not",
     ];
-    // The short options without a value, and those that take any.
-    let (mut i, flags, valued) = match *words.first()? {
-        "grep" | "egrep" | "fgrep" => (1, "EFGHILPRachilnoqrsvwxz", ""),
-        "rg" => (1, "FHILNPSUachilnopqsuvwxz0.", "ETgrt"),
-        "git" if subcommand("git", words) == Some("grep") => {
-            let at = words.iter().position(|w| *w == "grep")?;
-            (at + 1, "EFGHILPWachilnopqvwz", "")
-        }
-        _ => return None,
-    };
+    let (mut i, flags, valued) = search_letters(words)?;
     let (mut given, mut operand) = (Vec::new(), None);
     let mut options = true;
     while let Some(word) = words.get(i) {
@@ -3682,8 +3728,45 @@ pub(crate) fn sed_words(cmd: &SimpleCommand) -> Vec<(Word, bool)> {
     named.flat_map(word).collect()
 }
 
+/// The file that the `w` of a `sed` substitution at the start of `text` writes: `s/x/y/gw out.txt`.
+fn substitution_file(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('s')?;
+    let mark = rest
+        .chars()
+        .next()
+        .filter(|c| !c.is_alphanumeric() && !c.is_whitespace())?;
+    // The marks after the pattern and after what is put in, past escapes and the pattern's sets.
+    let (mut marks, mut set, mut escaped) = (0, false, false);
+    let mut chars = rest.char_indices().skip(1);
+    let end = chars.find_map(|(at, c)| {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' if marks == 0 => set = true,
+            ']' => set = false,
+            c if c == mark && !set => marks += 1,
+            _ => {}
+        }
+        (marks == 2).then_some(at + mark.len_utf8())
+    })?;
+    let flags =
+        rest[end..].trim_start_matches(|c: char| c.is_ascii_digit() || "gpiImMe".contains(c));
+    flags.strip_prefix('w').map(str::trim)
+}
+
 /// The file that a command in the line `line` of a `sed` script reads or writes.
 fn sed_file(line: &str) -> Option<(String, Use)> {
+    let starts = line.match_indices([';', '{', '}']).map(|(at, _)| at + 1);
+    let written = std::iter::once(0).chain(starts).find_map(|at| {
+        let at_s = at + line[at..].find('s')?;
+        let address = line[at..at_s].trim();
+        let plain = address.chars().all(|c| "0123456789$,~!+I ".contains(c));
+        let addressed = plain || (address.starts_with('/') && address.ends_with(['/', 'I', '!']));
+        substitution_file(&line[at_s..]).filter(|file| addressed && !file.is_empty())
+    });
+    if let Some(file) = written {
+        return Some((file.to_string(), Use::Write));
+    }
     let mut commands = line.match_indices(['r', 'R', 'w', 'W']);
     commands.find_map(|(at, letter)| {
         let start = line[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
@@ -3792,6 +3875,7 @@ fn operands(cmd: &SimpleCommand) -> Vec<Vec<Operand>> {
         .or_else(|| fetched_files(&words))
         .or_else(|| field_files(&words))
         .or_else(|| sed_files(&words))
+        .or_else(|| pattern_files(&words))
         .unwrap_or_default();
     for (i, word) in cmd.words.iter().enumerate().take(own) {
         if unopened.get(i) == Some(&true) {
@@ -4504,9 +4588,7 @@ fn env_check(
         let pattern_first = matches!(
             program.as_str(),
             "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" | "ack" | "awk" | "jq"
-        ) && !words
-            .iter()
-            .any(|w| matches!(*w, "-e" | "-f" | "--regexp" | "--file"));
+        ) && !pattern_by_option(&words);
         let patterns = match cmd.words.iter().any(may_be_option) {
             true => Vec::new(),
             false => search_patterns(&words).unwrap_or_default(),
@@ -4522,13 +4604,16 @@ fn env_check(
             if std::mem::take(&mut skip_value) {
                 continue;
             }
-            // `sed -e'r f'` names a file in an option's own word ([`sed_files`]).
+            // `sed -e'r f'` and `grep -ff` name a file in an option's own word ([`sed_files`],
+            // [`pattern_files`]).
             let script = matches!(program.as_str(), "sed" | "gsed") && word.starts_with("-e");
-            if word.starts_with('-') && !word.contains('=') && !script {
+            let names = |(at, _): &(usize, _)| *at == i;
+            let own = script || pattern_files(&words).is_some_and(|files| files.iter().any(names));
+            if word.starts_with('-') && !word.contains('=') && !own {
                 skip_value = pattern_first && VALUE_FLAGS.contains(word);
                 continue;
             }
-            if std::mem::take(&mut skip_pattern) {
+            if !own && std::mem::take(&mut skip_pattern) {
                 continue;
             }
             if loads.contains(&i) || unpicked.contains(&i) || patterns.contains(&i) {
