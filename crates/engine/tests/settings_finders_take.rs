@@ -42,6 +42,11 @@ const TAKES: &[&str] = &[
     "for f in $(find ~/.claude -name 'set*'); do rm \"$f\"; done",
     "find .claude -name 'set*' | while read -r f; do mv \"$f\" old/; done",
     "while read -r f; do rm \"$f\"; done < <(find ~/.claude -name 'set*')",
+    "while read -r -u 3 f; do rm \"$f\"; done 3< <(find ~/.claude -name 'set*')",
+    "while read -r f <&3; do rm \"$f\"; done 3< <(find ~/.claude -name 'set*')",
+    "find ~/.claude -name 'set*' | xargs -I% mv % old/",
+    "find ~/.claude -name 'set*' | xargs -J % mv % old/",
+    "find . -name '*.json' | xargs -I @@ rm @@",
     // It does not.
     "find ~ -maxdepth 2 -name settings.json -delete",
     "find . -name '*.json' -delete",
@@ -107,6 +112,9 @@ fn what_a_finder_leaves_out_or_only_reads_is_no_question() {
         // It stays.
         "find ~/.claude -name 'set*' -exec cp {} old/ \\;",
         "find . -name '*.json' -exec wc -l {} +",
+        "find ~/.claude -name '*.log' | xargs -I% mv % old/",
+        "find ~/.claude -name 'set*' | xargs -I% cp % old/%.bak",
+        "while read -r -u 3 f; do rm \"$f\"; done 3< <(find ~/.claude -name '*.log')",
         "for f in $(find . -name '*.json'); do cat \"$f\"; done",
     ]));
 }
@@ -118,6 +126,10 @@ fn what_the_line_does_not_show_stays_a_question() {
     let w = world("finders-unshown", NO_RULES);
     w.assert_asked(&calls(&[
         "find src -name '*.json' -exec cp {} .claude/ \\;",
+        "find src -name '*.json' | xargs -I% cp % .claude/",
+        // Another descriptor than the one the finder writes to, and a file it does not show.
+        "while read -r -u 4 f; do rm \"$f\"; done 3< <(find .claude -name 'x*')",
+        "while read -r -u 3 f; do rm \"$f\"; done 3< more.txt # .claude",
         "for f in $(find .claude -name 'x*') $MORE; do rm \"$f\"; done",
         "for f in $(find .claude -name 'x*'); do f=$OTHER; rm \"$f\"; done",
         "{ find .claude -name 'x*'; cat more.txt; } | while read -r f; do rm \"$f\"; done",

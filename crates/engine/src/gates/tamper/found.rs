@@ -301,42 +301,11 @@ fn goes_over_lists(parsed: &Parsed, head: usize) -> bool {
                 .iter()
                 .all(|word| substituted(&word.text).is_some_and(all));
     }
-    // `while read -r f; do …; done < <(find …)`, or a pipe into it. A `read` with a descriptor of its own, or
-    // with more than one name, is not read here.
-    let mut words = cmd
-        .words
-        .iter()
-        .skip(1)
-        .filter(|w| !w.text.starts_with('-'));
-    let mut words = words.by_ref().filter(|w| !w.text.is_empty());
-    let (_, from) = (words.next(), words.next());
-    if words.next().is_some() || cmd.words.iter().any(|w| w.text.starts_with("-u")) {
-        return false;
-    }
-    if let Some(from) = from {
-        let code = from.text.strip_prefix("<(");
-        return code
-            .and_then(|code| code.strip_suffix(')'))
-            .is_some_and(all);
-    }
-    let given = parsed
-        .streams_of(head)
-        .is_some_and(|s| s.redirections.is_empty());
-    // What the loop around it is given comes first.
-    let holds = |[from, to]: [usize; 2]| (from..to).contains(&head);
-    let around = parsed.group_reads.iter();
-    let around = around.filter(|group| holds(group.commands));
-    if let Some(group) = around.max_by_key(|group| group.commands[0]) {
-        let input = &group.input;
-        let code = input
-            .target
-            .as_ref()
-            .filter(|_| input.op == "<" && input.fd.is_none());
-        let code = code.and_then(|w| w.text.strip_prefix("<(")?.strip_suffix(')'));
-        return given && code.is_some_and(all);
-    }
-    let Some([from, to]) = parsed.piped_from(head).filter(|_| given) else {
-        return false;
+    // `while read -r f; do …; done < <(find …)`, or a pipe into it.
+    let [from, to] = match loops::taken_by(parsed, head) {
+        Some(loops::From::Code(code)) => return all(&code),
+        Some(loops::From::Pipe(commands)) => commands,
+        None => return false,
     };
     let Some(([first], rest)) = parsed
         .commands

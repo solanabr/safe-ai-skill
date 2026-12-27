@@ -89,6 +89,29 @@ pub(crate) fn loops(parsed: &Parsed) -> Vec<Loop> {
     out
 }
 
+/// Where the lines come from that a `read` takes, all of them ([`taken_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum From {
+    /// What this code prints: `< <(find …)`.
+    Code(String),
+    /// What the commands from the first to the second print, through a pipe.
+    Pipe([usize; 2]),
+}
+
+/// Where the `read` `commands[at]` takes its lines from, each into one variable, on the descriptor it reads
+/// (`-u 3`, `<&3`): `None` for a file, a text, or what the line does not show.
+pub(crate) fn taken_by(parsed: &Parsed, at: usize) -> Option<From> {
+    let form = Form::of(parsed.commands.get(at)?).filter(|form| form.single)?;
+    match input_of(parsed, at, &form.fd)? {
+        Input::File(file, _) => {
+            let code = file.text.strip_prefix("<(")?.strip_suffix(')')?;
+            Some(From::Code(code.to_string()))
+        }
+        Input::Pipe(commands) => Some(From::Pipe(commands)),
+        Input::Text(_) | Input::Document(_) => None,
+    }
+}
+
 /// What a call gives the function whose body `commands[at]` is in on the descriptor `fd` (`d() { while
 /// read -r f; do …; done; }; find ~ | d`).
 fn of_call<'p>(parsed: &'p Parsed, at: usize, fd: &str) -> Option<Input<'p>> {

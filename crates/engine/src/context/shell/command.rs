@@ -549,11 +549,14 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 });
                 items.extend(own_items(fed, &handing, out, &mut lists));
                 out.lists.append(&mut lists);
+                if items.is_empty() && given.is_some() {
+                    words = handing.marked(words);
+                }
                 let mut runs = handing.runs(&words, &items);
+                words = runs.pop().unwrap_or_default();
                 if given.is_none() && items.is_empty() {
                     unfed = Some(handing);
                 }
-                words = runs.pop().unwrap_or_default();
                 for mut run in runs {
                     run.push(unshown.clone());
                     let run = Pending {

