@@ -1529,13 +1529,14 @@ impl Lexer<'_> {
                 word.text.push_str(&format!("${{{body}}}"));
                 word.dynamic = true;
             }
-            Some('=')
-                if self
-                    .peek_at(1)
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_') =>
+            Some(mark @ ('=' | '~'))
+                if (mark == '=' || !quoted)
+                    && self
+                        .peek_at(1)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_') =>
             {
                 // zsh's `$=X` splits X into words, as sh splits an unquoted `$X`; in double quotes
-                // too, which no word here can say.
+                // too, which no word here can say. `$~X` takes the value for a pattern.
                 self.i += 1;
                 if quoted {
                     unread(self.out);

@@ -27,6 +27,7 @@ use std::time::SystemTime;
 
 mod forms;
 
+pub(crate) use forms::takes_qualifiers;
 pub use forms::{glob_forms, glob_readings};
 
 /// Trust the share `path` lies on (the hook payload's `cwd`, a configured wallet). No effect

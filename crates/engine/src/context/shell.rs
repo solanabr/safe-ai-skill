@@ -674,7 +674,7 @@ pub fn resolved_text(command: &str) -> String {
         out.push_str(&word.text.to_lowercase());
         out.push(' ');
         // And the patterns a form the `glob` crate reads otherwise stands for (`.(ssh|aws)`).
-        if word.splits && word.text.contains(['(', '[']) {
+        if word.splits && (word.text.contains(['(', '[']) || word.text.contains("..")) {
             for form in crate::localfs::glob_readings(&word.text, word.plain_parens) {
                 out.push_str(&form.to_lowercase());
                 out.push(' ');

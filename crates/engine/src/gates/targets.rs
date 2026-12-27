@@ -7176,19 +7176,18 @@ pub(crate) fn is_pattern(text: &str) -> bool {
 }
 
 /// `text` without zsh's qualifiers behind a pattern (`*(N)`); with `D` among them it matches dot
-/// names too.
+/// names too. Behind a name (`Documents(N)`) both, for the parentheses may be the name's.
 fn unqualified(text: &str) -> Vec<String> {
     let whole = || vec![text.to_string()];
     let Some((pattern, qualifiers)) = text.strip_suffix(')').and_then(|t| t.rsplit_once('('))
     else {
         return whole();
     };
-    let are_qualifiers = !qualifiers.is_empty()
-        && qualifiers
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "./@^#%+-=,:".contains(c));
-    if !(are_qualifiers && is_pattern(pattern)) {
+    if !crate::localfs::takes_qualifiers(pattern, qualifiers) {
         return whole();
+    }
+    if !is_pattern(pattern) {
+        return vec![text.to_string(), pattern.to_string()];
     }
     let mut found = vec![pattern.to_string()];
     if qualifiers.contains('D') {
@@ -8103,7 +8102,11 @@ mod tests {
             ("~/*(N)", "~/*"),
             ("./*(DN)", "./* ./.*"),
             ("*(.)", "*"),
-            ("f(x)", "f(x)"),
+            ("f(x)", "f(x) f"),
+            ("~/Documents(N)", "~/Documents(N) ~/Documents"),
+            ("~/Documents(#q/)", "~/Documents(#q/) ~/Documents"),
+            ("app/(N)", "app/(N) app/"),
+            ("app/(auth)", "app/(auth)"),
             ("*(a|b)", "*(a|b)"),
             ("*", "*"),
         ] {

@@ -6,7 +6,10 @@
 //!   (`[[=s=]]`, `[[.s.]]`) is that character; a set with a class or symbol the reader does not
 //!   know is any character (`?`); a `^` that opens a set negates it, as `!` does;
 //! - a zsh group (`.(ssh|aws)`) stands for each of its alternatives, as braces do; with zsh's
-//!   qualifiers behind a pattern (`*(D)`), for the pattern, and its dot names with `D`;
+//!   qualifiers behind a pattern or a name (`*(D)`, `Documents(N)`), for what they stand behind, and the
+//!   dot names of a pattern with `D`;
+//! - zsh's flags (`(#i)`) are left out; what follows `(#i)` and `(#l)` matches in either case;
+//! - a brace sequence of letters (`{a..c}`) is the set of them;
 //! - bash's extglob groups are read always, whatever the line set before: `@(a|b)` is `a` or `b`,
 //!   `?(a|b)` is nothing, `a` or `b`, `+(a|b)` is `a*` or `b*`, and `*(…)` and `!(…)` are `*`. Each
 //!   is also read as zsh reads it, the mark before a group of its own (`@a`).
@@ -16,6 +19,8 @@
 //!
 //! Parentheses in quotes, and those of a folder's own name (`App (v2)`, Next.js's `app/(auth)`), are
 //! text: [`glob_readings`] keeps them.
+
+use std::borrow::Cow;
 
 /// Most patterns the forms of one text stand for; past them each further group is read as `*`.
 pub(crate) const MAX_FORMS: usize = 64;
@@ -115,12 +120,54 @@ pub fn glob_forms(text: &str) -> Vec<String> {
 /// may be in a folder's name.
 pub fn glob_readings(text: &str, plain_parens: bool) -> Vec<String> {
     match plain_parens {
-        true => vec![with_sets(&text.chars().collect::<Vec<char>>())],
+        true => {
+            let chars: Vec<char> = with_letter_sets(text).chars().collect();
+            vec![with_sets(&chars)]
+        }
         false => read(text, true),
     }
 }
 
+/// `text` with each brace sequence of letters (`{a..c}`, `{c..a}`, `{a..z..2}`) as the set of them.
+fn with_letter_sets(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(dots) = rest.find("..") {
+        let (before, after) = (&rest[..dots], &rest[dots + 2..]);
+        let from = before.strip_suffix(|c: char| c.is_ascii_alphabetic());
+        let from = from.and_then(|start| Some((start.strip_suffix('{')?, start.len())));
+        let letter = after.starts_with(|c: char| c.is_ascii_alphabetic());
+        let end = after.find('}').filter(|end| {
+            let step = after.get(1..*end).filter(|_| letter);
+            step.is_some_and(|step| {
+                let number = step
+                    .strip_prefix("..")
+                    .map(|n| n.strip_prefix('-').unwrap_or(n));
+                let digits = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+                step.is_empty() || number.is_some_and(digits)
+            })
+        });
+        match from.zip(end) {
+            Some(((head, first), end)) => {
+                let (a, b) = (&before[first..], &after[..1]);
+                let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                out.extend([head, "[", a, "-", b, "]"]);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[..dots + 1]);
+                rest = &rest[dots + 1..];
+            }
+        }
+    }
+    match out.is_empty() {
+        true => text.into(),
+        false => (out + rest).into(),
+    }
+}
+
 fn read(text: &str, or_itself: bool) -> Vec<String> {
+    let text = &*with_letter_sets(text);
     if !text.contains(['(', '[']) {
         return vec![text.to_string()];
     }
@@ -158,6 +205,13 @@ fn forms(text: &str, or_itself: bool, budget: &mut usize) -> Vec<String> {
     let head = at(0, group.open);
     let before = at(0, group.start);
     let after = at(group.close + 1, chars.len());
+    if let Some(flags) = flags_of(&group) {
+        let after = match flags.contains(['i', 'l']) {
+            true => in_either_case(&chars[group.close + 1..]),
+            false => after,
+        };
+        return forms(&format!("{head}{after}"), or_itself, budget);
+    }
     let mut alternatives: Vec<String> = Vec::new();
     let bare = group.alternatives.clone();
     match group.mark {
@@ -209,22 +263,62 @@ fn starred(mut chars: Vec<char>) -> Vec<char> {
     chars
 }
 
-/// The texts zsh reads `head(…)` as when the group is its qualifiers: at the end of the text,
-/// with no `|`, of qualifier characters, behind a pattern. The pattern, and with `D` its dot
-/// names too.
+/// The letters of zsh's flags where `group` is them (`(#i)`, not the qualifiers `(#q…)`).
+fn flags_of(group: &Group) -> Option<&str> {
+    let [only] = group.alternatives.as_slice() else {
+        return None;
+    };
+    let flags = only.strip_prefix('#').filter(|_| group.mark.is_none())?;
+    (!flags.starts_with('q')).then_some(flags)
+}
+
+/// `chars` with each letter outside a set as the set of its two cases.
+fn in_either_case(chars: &[char]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        let set = (c == '[').then(|| bracket(chars, i + 1)).flatten();
+        if let Some((_, end)) = set {
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        match c.is_ascii_alphabetic() {
+            true => out.extend(['[', c.to_ascii_lowercase(), c.to_ascii_uppercase(), ']']),
+            false => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether zsh reads `(qualifiers)` at the end of `head(qualifiers)` as its qualifiers: they are
+/// qualifier characters, behind a pattern or a name. A folder's name before them ends in a `/`
+/// (`app/(N)`), where only letters that take no more count: `app/(auth)` is a folder.
+pub(crate) fn takes_qualifiers(head: &str, qualifiers: &str) -> bool {
+    let flags = qualifiers.strip_prefix("#q").unwrap_or(qualifiers);
+    let all = |others: &str, letters: bool| {
+        let fits = |c: char| others.contains(c) || (letters && c.is_ascii_alphanumeric());
+        !flags.is_empty() && flags.chars().all(fits)
+    };
+    let name = !head.is_empty() && !head.ends_with(['@', '+', '!', '$', '<', '>', '=']);
+    match head.contains(['*', '?', '[']) || (name && !head.ends_with('/')) {
+        true => all("./@^#%+-=,:", true),
+        false => name && all("./@=*%NDFrwxAIERWXstST^-,", false),
+    }
+}
+
+/// The texts zsh reads `head(…)` as when the group is its qualifiers ([`takes_qualifiers`]), at the end of
+/// the text and with no `|`: what stands before it, and with `D` the dot names of a pattern too.
 fn qualifier_reading(head: &str, group: &Group, last: bool) -> Option<Vec<String>> {
     let [qualifiers] = group.alternatives.as_slice() else {
         return None;
     };
-    let are_qualifiers = !qualifiers.is_empty()
-        && qualifiers
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "./@^#%+-=,:".contains(c));
-    if !(last && are_qualifiers && head.contains(['*', '?', '['])) {
+    if !(last && takes_qualifiers(head, qualifiers)) {
         return None;
     }
     let mut found = vec![head.to_string()];
-    if qualifiers.contains('D') {
+    if qualifiers.contains('D') && head.contains(['*', '?', '[']) {
         let (dir, name) = head.split_at(head.rfind('/').map_or(0, |i| i + 1));
         found.push(format!("{dir}.{name}"));
     }
@@ -648,6 +742,43 @@ mod tests {
         assert!(forms.contains(&"/h/*".to_string()), "{forms:?}");
         assert!(forms.contains(&"/h/.*".to_string()), "{forms:?}");
         assert_eq!(glob_forms("/h/*(N)"), ["/h/*"]);
+    }
+
+    #[test]
+    fn zsh_qualifiers_behind_a_name_leave_the_name() {
+        for (text, name) in [
+            ("/h/Documents(N)", "/h/Documents"),
+            ("/h/f.txt(.)", "/h/f.txt"),
+            ("/h/Documents(#q/N)", "/h/Documents"),
+            ("app/(N)", "app/"),
+        ] {
+            assert!(glob_forms(text).contains(&name.to_string()), "{text}");
+        }
+        // A folder's name in parentheses, and bash's groups.
+        assert_eq!(glob_forms("app/(auth)"), ["app/auth"]);
+        assert!(!glob_forms("a@(N)").contains(&"a@".to_string()));
+    }
+
+    #[test]
+    fn flags_and_sequences_of_letters_are_sets() {
+        assert_eq!(
+            glob_forms("/h/.(#i)SSH/id_*"),
+            ["/h/.[sS][sS][hH]/[iI][dD]_*"]
+        );
+        assert_eq!(glob_forms("(#b)x"), ["x"]);
+        for (text, form) in [
+            ("/h/.ss{h..h}/x", "/h/.ss[h-h]/x"),
+            ("{c..a}{x..z..2}", "[a-c][x-z]"),
+            ("../{a..b}/../x..y}", "../[a-b]/../x..y}"),
+        ] {
+            assert_eq!(glob_forms(text), [form]);
+            assert_eq!(glob_readings(text, true), [form]);
+        }
+        for text in [
+            "a{1..3}", "{a..é}", "{a..bc}", "{a..b..}", "{..}", "a..b", "é..b}",
+        ] {
+            assert_eq!(glob_forms(text), [text], "{text}");
+        }
     }
 
     #[test]
