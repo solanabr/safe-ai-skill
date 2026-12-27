@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use safe_ai_skill::gate::Verdict;
-use safe_ai_skill::gates::gitguard;
+use safe_ai_skill::gates::{gitguard, wipe};
 use safe_ai_skill::policy::tier::Tier;
 use safe_ai_skill::policy::Policy;
 
@@ -77,6 +77,52 @@ impl Drop for Repo {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A delete of all that git lists as ignored takes what `git clean -fdX` takes, and is judged as that one:
+/// silent where tools make it again, asked about where an env file or a key is among it.
+#[test]
+fn a_delete_of_what_git_lists_as_ignored_is_judged_as_a_clean() {
+    let repo = Repo::new("listed");
+    let expect = |want: [&str; 3], commands: &[&str]| {
+        for command in commands {
+            let got = [Tier::Relaxed, Tier::Medium, Tier::High].map(|tier| {
+                let mut policy = Policy::default();
+                policy.runtime.tier = tier;
+                match wipe::decide(command, &repo.0, &policy, tier, false) {
+                    Some(Verdict::Ask(_)) => "ask",
+                    Some(Verdict::Deny(_)) => "deny",
+                    _ => "",
+                }
+            });
+            assert_eq!(got, want, "{command}");
+        }
+    };
+    let ignored = [
+        "rm -rf $(git ls-files -o -i --exclude-standard --directory)",
+        "rm -rf $(git ls-files -oi --exclude-standard)",
+        "rm -rf $(git ls-files --others --ignored --exclude-standard . | sort)",
+        "git ls-files -z -oi --exclude-standard --directory | xargs -0 rm -rf",
+        "rm -rf $(git -C . ls-files -oi --exclude-standard)",
+        "cd src && rm -rf $(git ls-files -oi --exclude-standard :/)",
+    ];
+    // Without `-i`, with the files under git, and by patterns of its own it lists others.
+    let others = [
+        "rm -rf $(git ls-files -o --exclude-standard)",
+        "git ls-files --others --exclude-standard | xargs rm -rf",
+        "rm -rf $(git ls-files)",
+        "rm -rf $(git ls-files -c -i --exclude-standard)",
+        "rm -rf $(git ls-files -o -i -x '*.rs')",
+    ];
+    expect(["", "", ""], &ignored);
+    expect(["ask", "deny", "deny"], &others);
+    repo.write(".env", ENV);
+    expect(["ask", "deny", "deny"], &ignored);
+    // It lists what is below the folder it runs in.
+    expect(
+        ["", "", ""],
+        &["cd src && rm -rf $(git ls-files -oi --exclude-standard)"],
+    );
 }
 
 #[test]

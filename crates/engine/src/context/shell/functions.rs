@@ -55,6 +55,9 @@ impl Function {
 enum Arguments {
     /// All from there on, as a command.
     Command(usize),
+    /// As a command that an expansion before them runs (`run() { $SUDO "$@"; }`), where they are one that
+    /// deletes, moves or locks.
+    Behind(usize),
     /// Them as a line.
     Line(usize),
     /// That one as a line.
@@ -123,6 +126,7 @@ impl Body {
             };
             let runs = match (argument(&first.text), line.and_then(|w| argument(&w.text))) {
                 (Some(None), _) => Arguments::Command(self.shifted),
+                _ if carriers::hands_on_all(&command.words) => Arguments::Behind(self.shifted),
                 (_, Some(None)) => Arguments::Line(self.shifted),
                 (_, Some(Some(at))) => Arguments::One(at.saturating_add(self.shifted)),
                 _ => continue,
@@ -180,10 +184,13 @@ pub(super) fn carried(out: &Parsed, words: &[Word]) -> Option<Carried> {
     };
     let (at, runs) = match function.runs {
         Some(Arguments::Command(at)) => (at, Runs::Command(args.get(at..)?.to_vec())),
+        Some(Arguments::Behind(at)) if args.get(at..).is_some_and(carriers::starts_changer) => {
+            (at, Runs::Command(args[at..].to_vec()))
+        }
         Some(Arguments::Line(at)) => (at, Runs::Line(joined(args.get(at..)?))),
         Some(Arguments::One(at)) => (at, Runs::Line(args.get(at)?.clone())),
-        None if function.acts => return carriers::carried(words, out.prose),
-        None => return None,
+        _ if function.acts => return carriers::carried(words, out.prose),
+        _ => return None,
     };
     Some(Carried {
         at: at.saturating_add(1),

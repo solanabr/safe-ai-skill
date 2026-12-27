@@ -56,9 +56,23 @@ const ALONE: &[&str] = &[
     "$SUDO $RM -rf ~/Documents",
 ];
 
+/// Lines whose wrapper stands in a loop, or in a function that runs what it is given.
+const AROUND: &[&str] = &[
+    "for d in ~/Documents ~/Desktop; do $SUDO rm -rf \"$d\"; done",
+    "for d in Documents Desktop; do $SUDO rm -rf \"$HOME/$d\"; done",
+    "for d in ~/Documents; do $SUDO mv \"$d\" /tmp/x; done",
+    "run() { \"$@\"; }; run rm -rf ~/Documents",
+    "run() { \"$@\"; }; for d in ~/Documents; do run rm -rf \"$d\"; done",
+    "run() { $SUDO \"$@\"; }; run rm -rf ~/Documents",
+    "run() { echo \"+ $*\"; ${SUDO:-} -n \"$@\"; }; run rm -rf ~/Documents",
+    "run() { $SUDO $NICE \"$@\"; }; run mv ~/Documents /tmp/x",
+    "run() { shift; $SUDO \"$@\"; }; run x rm -rf ~/Documents",
+];
+
 #[test]
 fn a_delete_behind_a_variable_is_refused_as_typed() {
     let w = World::new("variable-wrapper");
+    w.assert_refused(&against("rm -rf ~/Documents", AROUND));
     w.assert_refused(&against("rm -rf ~/Documents", WRAPPED));
     w.assert_refused(&against("rm -rf ~/Documents", OTHERS));
 }
@@ -101,6 +115,12 @@ fn everyday_programs_in_a_variable_are_silent() {
         "$TAR -rf out.tar dist",
         "$RUNNER find",
         "echo $SUDO rm -rf ~/Documents",
+        "for d in dist build; do $SUDO rm -rf \"$d\"; done",
+        "run() { $SUDO \"$@\"; }; run apt-get install -y curl && run rm -rf dist",
+        "run() { $PYTHON \"$@\"; }; run manage.py test",
+        "run() { $ECHO \"$@\"; }; run rm -rf ~/Documents",
+        "run() { $DOCKER \"$@\"; }; run rm -f web",
+        "run() { echo $SUDO \"$@\"; }; run rm -rf ~/Documents",
     ];
     w.assert_silent(&silent.map(Call::bash));
 }

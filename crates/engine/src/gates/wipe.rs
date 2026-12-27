@@ -63,7 +63,7 @@ use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
 use crate::gates::codeuse;
 use crate::gates::copyargs;
 use crate::gates::finddelete::{self, Finder, FDS, FINDS};
-use crate::gates::keyfiles::clean::BUILD_DIRS;
+use crate::gates::keyfiles::clean::{listed_keys, BUILD_DIRS};
 use crate::gates::readfrom::loops::{self, Item, Turn};
 use crate::gates::secretpath;
 use crate::gates::secretpath::Made;
@@ -1016,7 +1016,13 @@ impl Places {
             }
         }
         if let Some(all) = scope.git_files(word) {
-            return (all && act == Act::Delete).then(|| Hit {
+            // What git ignores is made again, but for env files and keys, as `git clean -X` is judged.
+            let spared = || {
+                let code = targets::substitution(word)?;
+                listed_keys(code, scope.dir.as_deref()?).map(|loses| !loses)
+            };
+            let lost = all && act == Act::Delete && spared() != Some(true);
+            return lost.then(|| Hit {
                 kind: Kind::GitFiles,
                 ..Hit::unnamed(&word.text)
             });

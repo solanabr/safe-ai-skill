@@ -1434,12 +1434,8 @@ impl<'a> Scope<'a> {
     /// then whether that is all of them: no path or pattern after it, and nothing that passes on only
     /// some of its lines.
     pub(crate) fn git_files(&self, word: &Word) -> Option<bool> {
-        let (spelled, after) = leading_expansion(word)?;
-        let code = spelled
-            .strip_prefix("$(")
-            .and_then(|c| c.strip_suffix(')'))
-            .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')))?;
-        if !after.is_empty() || self.known_source(code) != Some(KnownSource::Names) {
+        let code = substitution(word)?;
+        if self.known_source(code) != Some(KnownSource::Names) {
             return None;
         }
         let parsed = shell::parse(code);
@@ -6341,6 +6337,16 @@ fn npm_folder(args: &[Word]) -> bool {
     let mut words = args.iter().filter(|w| !w.text.starts_with('-'));
     let sub = words.next().map(|w| w.text.as_str());
     matches!(sub, Some("root" | "bin" | "prefix")) && words.next().is_none()
+}
+
+/// The code of the command substitution that is all of `word` (`git ls-files` of `$(git ls-files)`).
+pub(crate) fn substitution(word: &Word) -> Option<&str> {
+    let (spelled, after) = leading_expansion(word)?;
+    let code = spelled
+        .strip_prefix("$(")
+        .and_then(|c| c.strip_suffix(')'))
+        .or_else(|| spelled.strip_prefix('`').and_then(|c| c.strip_suffix('`')));
+    code.filter(|_| after.is_empty())
 }
 
 /// The expansion `word` starts with, as the line spells it, and what follows it without its quotes:

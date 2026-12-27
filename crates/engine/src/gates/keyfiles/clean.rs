@@ -210,6 +210,40 @@ fn left_out(spec: &str) -> Option<&str> {
         .strip_prefix(['!', '^'])
 }
 
+/// Whether deleting all that the `git ls-files` in `code` lists, run in `cwd`, loses an env file or a key, as
+/// [`loses_keys`] reads a `git clean -X`: where it lists what git ignores and nothing else (`-o -i
+/// --exclude-standard`), which is what that takes. `None` where it lists other files, or the line says
+/// itself what is ignored.
+pub(crate) fn listed_keys(code: &str, cwd: &Path) -> Option<bool> {
+    first_git(code, cwd, |dir, sub, rest| {
+        let (mut others, mut ignored, mut standard) = (false, false, false);
+        let mut clean = Clean {
+            folders: true,
+            // A delete takes a repository in the tree with it.
+            forced: 2,
+            ..Clean::default()
+        };
+        for word in rest {
+            match word.text.as_str() {
+                "--others" => others = true,
+                "--ignored" => ignored = true,
+                "--exclude-standard" => standard = true,
+                "-z" | "--directory" | "--no-empty-directory" | "--" => {}
+                text if text.starts_with('-') => {
+                    if !text[1..].chars().all(|c| "oiz".contains(c)) {
+                        return None;
+                    }
+                    others |= text.contains('o');
+                    ignored |= text.contains('i');
+                }
+                _ => clean.paths.push(word),
+            }
+        }
+        let all = sub == "ls-files" && others && ignored && standard;
+        all.then(|| clean.keys(dir).is_some())
+    })
+}
+
 /// What a `git clean -X` in `command` does, when it removes an env file or a key. Git ignores those, so it
 /// has no copy of them.
 pub fn loses_keys(command: &str, cwd: &Path) -> Option<String> {

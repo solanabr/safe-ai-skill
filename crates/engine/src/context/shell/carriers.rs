@@ -648,6 +648,28 @@ fn behind_expansion(words: &[Word]) -> Option<usize> {
             _ => break,
         };
     }
+    words.get(at..).is_some_and(starts_changer).then_some(at)
+}
+
+/// Whether `words` hand all the arguments of the function they stand in to what an expansion in the place
+/// of their program names, as `sudo` would get them (`$SUDO "$@"`): not a program of [`ITS_OWN_NAMES`].
+pub(super) fn hands_on_all(words: &[Word]) -> bool {
+    let all = |w: &Word| matches!(w.text.as_str(), "$@" | "$*" | "${@}" | "${*}");
+    let Some(at) = words.iter().position(all).filter(|at| *at > 0) else {
+        return false;
+    };
+    let first = words[0].text.to_lowercase();
+    let expansion = |w: &Word| w.dynamic && !literal_program(&w.text);
+    expansion(&words[0])
+        && !ITS_OWN_NAMES.iter().any(|name| first.contains(name))
+        && words[1..at]
+            .iter()
+            .all(|w| expansion(w) || w.text.starts_with('-'))
+}
+
+/// Whether `words` are a command of one of [`CHANGERS`], by its name or its path, or one that a wrapper
+/// before it runs.
+pub(super) fn starts_changer(words: &[Word]) -> bool {
     let changes = |word: &Word| {
         let text = word.text.as_str();
         !word.dynamic
@@ -655,8 +677,10 @@ fn behind_expansion(words: &[Word]) -> Option<usize> {
             && CHANGERS.contains(&base_name(text).as_str())
     };
     let wraps = |word: &Word| !word.dynamic && WRAPS.contains(&word.text.as_str());
-    let (word, rest) = words.get(at..)?.split_first()?;
-    (changes(word) || (wraps(word) && rest.iter().any(changes))).then_some(at)
+    let Some((word, rest)) = words.split_first() else {
+        return false;
+    };
+    changes(word) || (wraps(word) && rest.iter().any(changes))
 }
 
 /// What follows an expansion that stands where a program does: behind `env` it may give variables
