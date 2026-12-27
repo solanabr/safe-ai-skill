@@ -18,7 +18,7 @@ use super::source::{
 use super::CliLines;
 use crate::gates::codeuse::CODE_PART;
 use crate::gates::envread::calls;
-use crate::gates::{envread, secrets};
+use crate::gates::{envread, secrets, targets};
 
 /// A part of a value code makes ([`value_parts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +209,11 @@ fn value_parts(
         "__dirname" | "import.meta.dirname" => {
             return Some(vec![Piece::Text(format!("{SCRIPT}/.."))])
         }
+        "process.cwd()" | "Deno.cwd()" | "os.getcwd()" | "Path.cwd()" | "pathlib.Path.cwd()"
+            if folder_changes(code).is_empty() =>
+        {
+            return Some(vec![Piece::Text(".".to_string())])
+        }
         _ => {}
     }
     // pathlib's `Path(__file__).parent / 'app'`, `.resolve()`, `.absolute()`.
@@ -234,6 +239,16 @@ fn value_parts(
         ".strip()",
     ];
     let same = same.map(|suffix| (suffix, ""));
+    // `Path(__file__).parents[1]`
+    let above = expr
+        .strip_suffix(']')
+        .and_then(|e| e.rsplit_once(".parents["));
+    let above = above.and_then(|(of, at)| Some((of, at.trim().parse::<usize>().ok()?)));
+    if let Some((of, up)) = above.filter(|(_, up)| *up < 8) {
+        let mut made = part(from, of);
+        made.push(Piece::Text("/..".repeat(up + 1)));
+        return Some(made);
+    }
     for (suffix, up) in [(".parent", "/..")].into_iter().chain(same) {
         if let Some(of) = expr.strip_suffix(suffix) {
             let mut made = part(from, of);
@@ -337,6 +352,11 @@ fn value_parts(
             Some(made)
         }
         "fileURLToPath" => Some(arg(args.first()?)),
+        // `new URL('./a.json', import.meta.url)`
+        "new URL" | "URL" if args.len() == 2 && args[1].1.trim() == "import.meta.url" => {
+            let beside = vec![Piece::Text(format!("{SCRIPT}/.."))];
+            Some(joined(vec![beside, arg(&args[0])]))
+        }
         name if MAKES_A_PATH.contains(&name) => Some(arg(args.first()?)),
         _ => unknown(),
     }
@@ -417,14 +437,37 @@ fn globbed<'c>(code: &'c str, name: &str, at: usize) -> Option<(usize, &'c str)>
 }
 
 /// Most values of code that [`paths_spelled`] works out.
-const MOST_PATHS: usize = 64;
+const MOST_PATHS: usize = 128;
 /// The longest one of them.
 const MOST_VALUE_BYTES: usize = 1024;
 
+/// The argument of code that starts at `from`, up to its comma or the bracket that ends it, where it is no
+/// longer than a value that is read.
+fn argument_from(code: &str, from: usize) -> Option<Range<usize>> {
+    let (mut depth, mut quote) = (0usize, None::<char>);
+    for (at, c) in code[from..].char_indices() {
+        match (quote, c) {
+            _ if at >= MOST_VALUE_BYTES => return None,
+            (Some(q), _) => quote = (c != q).then_some(q),
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ',' | ')' | ']' | '}') if depth == 0 => return Some(from..from + at),
+            (None, ')' | ']' | '}') => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// `code` as the reader has it, with each keypair's path it makes of parts in place of what makes it:
 /// `const w = path.join(home, 'x', 'id.json')` after `const home = "~"` is `const w = "~/x/id.json"`. So a
-/// follow of the path starts where the code makes it, as where it spells it.
-pub(super) fn paths_spelled(code: &str, kind: Kind) -> String {
+/// follow of the path starts where the code makes it, as where it spells it. `keypair` tells of a path the
+/// code makes, with [`SCRIPT`] for its own file, whether it is one, and as what it is written.
+pub(super) fn paths_spelled(
+    code: &str,
+    kind: Kind,
+    keypair: impl Fn(&str) -> Option<String>,
+) -> String {
     if !matches!(kind, Kind::Python | Kind::Node) {
         return code.to_string();
     }
@@ -459,12 +502,24 @@ pub(super) fn paths_spelled(code: &str, kind: Kind) -> String {
             makers.extend(call.map(|call| start..start + call.text.len()));
         }
     }
+    // What a call is given first: `open(Path('keys') / 'a.json')`, `readFileSync(`${__dirname}/a.json`)`.
+    for (at, _) in code.match_indices('(') {
+        let given = match secrets::in_spans(&texts, at) {
+            true => None,
+            false => argument_from(code, at + 1),
+        };
+        makers.extend(given.map(|given| {
+            let expr = &code[given.clone()];
+            let start = given.end - expr.trim_start().len();
+            start..start + expr.trim().len()
+        }));
+    }
     makers.sort_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
     let none = (usize::MAX, usize::MAX);
     let (mut out, mut at, mut looked) = (String::with_capacity(code.len()), 0, 0);
     for range in makers {
         let expr = &code[range.clone()];
-        let made = expr.contains(['(', '+', '`', '/', '?', '|']);
+        let made = expr.contains(['(', '+', '`', '/', '?', '|']) && expr.contains(['\'', '"', '`']);
         if range.start < at || !made || expr.len() >= MOST_VALUE_BYTES || looked >= MOST_PATHS {
             continue;
         }
@@ -483,7 +538,7 @@ pub(super) fn paths_spelled(code: &str, kind: Kind) -> String {
             })
             .collect();
         let plain = !path.contains(['"', '\\', '\n']) && path.contains('/');
-        if known && plain && super::is_keypair(&path) {
+        if let Some(path) = keypair(&path).filter(|_| known && plain) {
             out.push_str(&code[at..range.start]);
             out.push_str(&format!("\"{path}\""));
             at = range.end;
@@ -1721,11 +1776,18 @@ pub(super) fn changes_files(code: &str) -> bool {
 
 /// `text` with the path `file` of the code's file in place of [`SCRIPT`]; None when it holds
 /// [`SCRIPT`] and no file is known (`python3 -c`, which has no `__file__`).
-fn with_script(text: &str, file: Option<&Path>) -> Option<String> {
+pub(super) fn with_script(text: &str, file: Option<&Path>) -> Option<String> {
     if !text.contains(SCRIPT) {
         return Some(text.to_string());
     }
-    Some(text.replace(SCRIPT, &file?.to_string_lossy()))
+    let file = file?;
+    // Its folder, as it is: `x/s.js/../keys` is `x/keys`.
+    let folder = file.parent().map(targets::spelled);
+    let text = match folder {
+        Some(folder) => text.replace(&format!("{SCRIPT}/.."), &folder),
+        None => text.to_string(),
+    };
+    Some(text.replace(SCRIPT, &targets::spelled(file)))
 }
 
 /// The folder `folder` names with the code's file `file` in place of [`SCRIPT`] ([`with_script`]),

@@ -928,13 +928,32 @@ pub(crate) fn typed_keypair_kept(
     dir: &Path,
     policy: &Policy,
 ) -> bool {
-    is_keypair(path) && keeps_the_key(code, path, python, dir, policy)
+    let file = typed_file(python, dir).pop().map(|(_, file)| file);
+    (is_keypair(path) || holds_a_key(path, dir))
+        && keeps_the_key(code, path, python, dir, file.as_deref(), policy)
 }
 
-/// [`typed_keypair_kept`] for a keypair `path` whatever it is called.
-fn keeps_the_key(code: &str, path: &str, python: bool, dir: &Path, policy: &Policy) -> bool {
+/// Code `read` for its paths, with each keypair's path that it makes of parts spelled out, by its name or by
+/// what the file there holds ([`programs::paths_spelled`]): from the folder `dir` it runs in, its own file
+/// `file`.
+fn key_paths_spelled(read: &str, kind: Kind, dir: &Path, file: Option<&Path>) -> String {
+    programs::paths_spelled(read, kind, |path| {
+        let path = programs::with_script(path, file)?;
+        (is_keypair(&path) || holds_a_key(&path, dir)).then_some(path)
+    })
+}
+
+/// [`typed_keypair_kept`] for a keypair `path` whatever it is called, in code of the file `file`.
+fn keeps_the_key(
+    code: &str,
+    path: &str,
+    python: bool,
+    dir: &Path,
+    file: Option<&Path>,
+    policy: &Policy,
+) -> bool {
     let kind = if python { Kind::Python } else { Kind::Node };
-    let read = programs::paths_spelled(&read_code(code), kind);
+    let read = key_paths_spelled(&read_code(code), kind, dir, file);
     let modules = calls::Modules::default();
     let cli = CliLines::new(dir, policy).reading(typed_file(python, dir));
     let sent = || {
@@ -1191,10 +1210,49 @@ fn typed_starts_judged(code: &str, tongue: Tongue, dir: &Path, policy: &Policy) 
             )));
         }
     }
+    if policy.tier() > Tier::Off {
+        if let Some(key) = made_key_let_out(code, tongue, &cli) {
+            return Some(Verdict::Deny(format!(
+                "The code typed on the line reads `{key}`, a Solana keypair, and may show or send the key it \
+                 holds. Sign with it there, or run it yourself in a terminal."
+            )));
+        }
+    }
     starts_judged(&started(code, tongue), &cli).map(|verdict| {
         reworded(verdict, |reason| {
             format!("The code typed on the line: {reason}")
         })
+    })
+}
+
+/// The keypair that typed `code` reads by a path it makes of parts, and does not keep ([`keeps_the_key`]):
+/// `print(open(os.path.join('keys', 'deployer.json')).read())`. One it spells out is the path scan's
+/// ([`creddump`]).
+fn made_key_let_out(code: &str, tongue: Tongue, cli: &CliLines) -> Option<String> {
+    let python = tongue == Tongue::of_python(true);
+    if tongue.kind().is_none_or(|kind| kind == Kind::Shell) {
+        return None;
+    }
+    let started = started(code, tongue);
+    let reads = started.numbered.iter().filter(|(_, rebuilt)| rebuilt.read);
+    let mut spelled = None;
+    reads.into_iter().find_map(|(_, rebuilt)| {
+        let (line, folders) = cli.placed(rebuilt)?;
+        let dir = folders.last()?;
+        let path = shell::parse(&line)
+            .commands
+            .first()?
+            .words
+            .last()?
+            .text
+            .clone();
+        let read = spelled.get_or_insert_with(|| read_code(code));
+        if read.contains(&path) || !(is_keypair(&path) || holds_a_key(&path, dir)) {
+            return None;
+        }
+        let file = cli.files.first().map(|(_, file)| file.as_path());
+        let kept = keeps_the_key(code, &path, python, dir, file, cli.policy);
+        (!kept).then_some(path)
     })
 }
 
@@ -2372,7 +2430,9 @@ fn code_findings(
             if !found.all(|other| other.is_some()) {
                 continue;
             }
-            if rebuilt.read && reads_a_kept_keypair(&line, &part.text, tongue, dir, policy) {
+            if rebuilt.read
+                && reads_a_kept_keypair(&line, &part.text, tongue, dir, &part.real, policy)
+            {
                 continue;
             }
             return Some(format!(
@@ -2400,19 +2460,21 @@ fn code_findings(
 /// Whether the read `line` ([`Started::numbered`]) of Python or Node code `text` names a Solana keypair ([`is_keypair`], or by
 /// what it holds, [`holds_a_key`]) that the code keeps, as the same code typed on a line is judged ([`typed_keypair_kept`]): each
 /// keypair the code names is only loaded to sign with, given to a Solana CLI or checked for. Code that names more paths than are
-/// searched, or none the search takes for a keypair, keeps none. One that only what it holds tells is kept too where the code
-/// makes its path of parts, which no use of it is followed from.
+/// searched, or none the search takes for a keypair, keeps none. `file` is the code's own. One that only what it holds tells is
+/// kept too where the code makes its path in a way that is not followed.
 fn reads_a_kept_keypair(
     line: &str,
     text: &str,
     tongue: Tongue,
     dir: &Path,
+    file: &Path,
     policy: &Policy,
 ) -> bool {
     let Some(kind) = tongue.kind().filter(|kind| *kind != Kind::Shell) else {
         return false;
     };
     let parsed = shell::parse(line);
+    let read = key_paths_spelled(&read_code(text), kind, dir, Some(file));
     let mut words = parsed
         .commands
         .iter()
@@ -2420,10 +2482,16 @@ fn reads_a_kept_keypair(
     let python = kind == Kind::Python;
     let mut plain = words.clone().filter(|word| !is_keypair(&word.text));
     if plain.any(|word| holds_a_key(&word.text, dir)) {
-        let read = read_code(text);
+        // `require('./keys/deployer.json')` is spelled from the folder of the file.
+        let folder = file.parent().map(targets::spelled).unwrap_or_default();
         let mut plain = words.filter(|word| holds_a_key(&word.text, dir));
         return plain.all(|word| {
-            !read.contains(&word.text) || keeps_the_key(text, &word.text, python, dir, policy)
+            let path = word.text.as_str();
+            let beside = path.strip_prefix(&folder);
+            let beside = beside.and_then(|rest| rest.strip_prefix('/'));
+            let mut spelled = [Some(path), beside].into_iter().flatten();
+            let spelled = spelled.find(|path| !path.is_empty() && read.contains(*path));
+            spelled.is_none_or(|path| keeps_the_key(text, path, python, dir, Some(file), policy))
         });
     }
     if !words.any(|word| is_keypair(&word.text)) {
@@ -2432,8 +2500,7 @@ fn reads_a_kept_keypair(
     let Ok(paths) = creddump::code_paths(&shell::parse(&kind.inline(text)), dir) else {
         return false;
     };
-    // The path that the line reads, too, where the code makes it of parts ([`programs::paths_spelled`]).
-    let read = programs::paths_spelled(&read_code(text), kind);
+    // The path that the line reads, too, where the code makes it of parts ([`key_paths_spelled`]).
     let line_reads = parsed
         .commands
         .iter()
@@ -2449,7 +2516,7 @@ fn reads_a_kept_keypair(
     !keypairs.is_empty()
         && keypairs
             .iter()
-            .all(|path| typed_keypair_kept(text, path, python, dir, policy))
+            .all(|path| keeps_the_key(text, path, python, dir, Some(file), policy))
 }
 
 /// The verdict on a Perl or Ruby script `what` runs: a line it starts that would be refused typed
