@@ -5067,7 +5067,7 @@ fn looks_like_code(text: &str) -> bool {
 
 /// Whether word `at` of a command is code of an awk or another interpreter it runs, and no file: it starts with a
 /// variable of its own (`$0 ~ /x/`), which the shell leaves as it is, or a language with match patterns takes it
-/// for its code (`perl -pi -e 's#x#y#'`). [`paths_in_code`] reads the paths in it.
+/// for its code (`perl -pi -e 's#x#y#'`, `node -p process.env`). [`paths_in_code`] reads the paths in it.
 fn is_own_code(cmd: &SimpleCommand, at: usize) -> bool {
     let (Some(word), Some(before)) = (cmd.words.get(at), cmd.words.get(..at)) else {
         return false;
@@ -5076,19 +5076,27 @@ fn is_own_code(cmd: &SimpleCommand, at: usize) -> bool {
         return false;
     }
     let own = word.text.starts_with('$') && looks_like_code(&word.text);
-    let given = before.last().is_some_and(|flag| takes_code(&flag.text));
     let named = |of: fn(&str) -> bool| {
         let is = |word: &Word| of(&shell::base_name(&word.text));
         before.iter().rposition(is)
     };
-    (given && named(patterns::has_patterns).is_some_and(|start| only_options(cmd, start, at)))
+    let given = |start: &usize| {
+        let program = shell::base_name(&before[*start].text);
+        let flag = before.last().map_or("", |flag| flag.text.as_str());
+        takes_code(&program, flag) && only_options(cmd, *start, at)
+    };
+    named(patterns::has_patterns).is_some_and(|start| given(&start))
         || (own
             && named(|name| patterns::has_patterns(name) || shell::is_interpreter(name)).is_some())
 }
 
-/// Whether the last letter of a cluster of switches takes the next word for code: `-e`, `-lane`, not `-Mlocale` or
-/// `-pie`, where a switch before it takes the rest of the cluster.
-fn takes_code(flag: &str) -> bool {
+/// Whether `program` takes the word after `flag` for code: Node after `-p`, `--print` and `--eval`, and each after a
+/// cluster of switches whose last letter does: `-e`, `-lane`, not `-Mlocale` or `-pie`, where a switch before it
+/// takes the rest of the cluster.
+fn takes_code(program: &str, flag: &str) -> bool {
+    if matches!(flag, "-p" | "--print" | "--eval") {
+        return patterns::is_node(program);
+    }
     let letters = flag.strip_prefix('-').unwrap_or_default();
     let takes = letters.find(|c| "-eEiMmIxCdDFVrS".contains(c));
     letters.ends_with(['e', 'E']) && takes == Some(letters.len() - 1)
@@ -5097,7 +5105,16 @@ fn takes_code(flag: &str) -> bool {
 /// Whether the words of `cmd` between its interpreter at `start` and `at` are options of it, with their values: no
 /// script is named yet, whose own arguments the rest would be (`node x.js -e f`).
 fn only_options(cmd: &SimpleCommand, start: usize, at: usize) -> bool {
-    const VALUED: &[&str] = &["-C", "-F", "-I", "-r", "--import", "--loader", "--require"];
+    const VALUED: &[&str] = &[
+        "-C",
+        "-F",
+        "-I",
+        "-r",
+        "--env-file",
+        "--import",
+        "--loader",
+        "--require",
+    ];
     let words = cmd.words.get(start + 1..at).unwrap_or_default();
     words.iter().enumerate().all(|(i, word)| {
         let before = i.checked_sub(1).and_then(|i| words.get(i));
@@ -6049,10 +6066,20 @@ fn env_word_files(
         Spelled::Path => (None, true),
         Spelled::Word { opens, splits } => (Some(opens), splits),
     };
+    let code = inline_module_at(word).unwrap_or(word.len());
     // The most specific piece first (`of=.env` names `.env`, `HEAD:.env` too).
     for piece in pieces(word).into_iter().rev() {
         if piece.starts_with('-') || piece.starts_with('!') {
             continue;
+        }
+        // Each piece goes on to the word's end, or is an item of a list in it.
+        let at = piece.as_ptr() as usize - word.as_ptr() as usize;
+        if at >= code {
+            continue;
+        }
+        // `--define x=process.env`
+        if is_environment(piece, cwds) {
+            return Vec::new();
         }
         // JSON text that mentions one (`{"body":"see web/.env.local"}`) is no path.
         if JSON_MARKS.iter().any(|mark| piece.contains(mark)) {
@@ -6092,6 +6119,36 @@ fn can_be_env(path: &Path) -> bool {
     ["env", "var", "config.y"]
         .iter()
         .any(|part| path.contains(part))
+}
+
+/// Where the code of a module given as a URL starts in `word`: `--import=data:text/javascript,…`.
+fn inline_module_at(word: &str) -> Option<usize> {
+    let at = word.find("data:")?;
+    let edge = word[..at].chars().next_back();
+    let rest = &word[at + 5..];
+    // Its kind, which may be left out, up to the `,` (`data:/srv/x` is a folder in a volume called `data`).
+    let kind = rest.split(',').next().unwrap_or_default();
+    let named = kind.is_empty() || (kind.contains('/') && kind.starts_with(char::is_alphanumeric));
+    let url = rest.contains(',') && named && edge.is_none_or(|c| !c.is_alphanumeric());
+    url.then_some(at)
+}
+
+/// Whether `word` is the environment as code names it (`process.env`), and no file has that name: an argument with it
+/// is text (`git log -S process.env`).
+fn is_environment(word: &str, cwds: &[PathBuf]) -> bool {
+    const OBJECTS: &[&str] = &[
+        "bun",
+        "deno",
+        "globalthis.process",
+        "import.meta",
+        "process",
+        "rails",
+    ];
+    let lower = word.to_ascii_lowercase();
+    let object = lower.strip_suffix(".env");
+    let there = |path: PathBuf| crate::localfs::symlink_metadata(path).is_ok();
+    object.is_some_and(|object| OBJECTS.contains(&object))
+        && !resolve_all(word, cwds).into_iter().any(there)
 }
 
 /// `word` where it is an env file, and the env files it matches where it is a pattern; empty where it is none.

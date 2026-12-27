@@ -172,3 +172,53 @@ fn the_projects_own_files_together_are_decided_as_one() {
         Call::bash("docker compose --env-file .env --env-file .env.local up -d"),
     ]);
 }
+
+/// The environment as code names it (`process.env`) is no env file, in code and in an argument that is text.
+#[test]
+fn the_environments_own_name_is_no_file() {
+    let w = world("env-every-code");
+    std::fs::write(w.proj.join("app.env"), "A=x\n").unwrap();
+    let read = "cat .env";
+    let loaded = [
+        "node --env-file=.env -p process.env",
+        "node --env-file .env -p process.env",
+        "node --env-file=.env -p import.meta.env",
+        "node --env-file=.env -p app.env",
+        "node --env-file .env --print process.env.PORT",
+        "node --env-file=.env -e \"console.log(process.env.PORT)\"",
+        "bun --env-file=.env -p Bun.env",
+        "bun --env-file=.env -e 'console.log(Bun.env)'",
+        "source .env && python3 -c \"import os; print(os.environ)\"",
+        "cat .env && git log -S process.env",
+        "cat .env && npm run build -- --define process.env",
+        "cat .env && vite build --define 'x=process.env'",
+        "node --env-file=.env --import=data:text/javascript,console.log\\(process.env\\) x.js",
+    ];
+    let loaded: Vec<(&str, &str)> = loaded.iter().map(|line| (*line, read)).collect();
+    w.assert_like(&rows(&w, &loaded));
+    w.assert_silent(&[
+        Call::bash("node -p process.env"),
+        Call::bash("node -p app.env"),
+        Call::bash("git log -S import.meta.env --oneline"),
+        Call::bash("deno run --env-file=.env x.ts"),
+    ]);
+    // A file of that name is one, and so is one that code opens.
+    std::fs::write(w.proj.join("process.env"), "A=x\n").unwrap();
+    let app = "cat app.env";
+    w.assert_refused(&rows(
+        &w,
+        &[
+            ("cat process.env", app),
+            ("cat .env process.env", app),
+            ("cat .env app.env", app),
+            (
+                r#"node --env-file=.env -p 'require("fs").readFileSync("app.env", "utf8")'"#,
+                app,
+            ),
+            // A volume called `data`, and no `data:` URL.
+            ("docker run -v data:/srv/app.env img", app),
+            ("node x.js -p app.env", app),
+            ("perl -p app.env", app),
+        ],
+    ));
+}

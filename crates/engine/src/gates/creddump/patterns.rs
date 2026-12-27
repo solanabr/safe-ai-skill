@@ -46,6 +46,11 @@ pub(super) fn has_patterns(program: &str) -> bool {
     Tongue::of(program).is_some()
 }
 
+/// Whether `program` runs JavaScript, and takes the word after `-p` for code to print.
+pub(super) fn is_node(program: &str) -> bool {
+    Tongue::of(program) == Some(Tongue::Node)
+}
+
 /// `code` of `program` with its match patterns blanked: the operand of a match (`~`, `=~`, `!~`), a `/…/`,
 /// Perl's `m{…}`, `qr{…}` and the first part of its `s{…}{…}`, Ruby's `%r{…}`, and the string awk's `match`,
 /// `split` or `sub` takes for one. With `shown`, where nothing takes what the code prints for a name or a
