@@ -380,7 +380,7 @@ fn upload(operands: &[&str], left_out: Vec<String>) -> Vec<Sent> {
 const SCP_VALUES: &[&str] = &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"];
 
 /// Whether the `scp` or `rsync` `program` with `words` only fetches: what it names on this machine is
-/// where a file from another one goes, and no option of it runs a command here that could read one.
+/// where a file from another one goes, and no option of it sends one or runs a command here that could.
 pub(crate) fn only_fetches(program: &str, words: &[&str]) -> bool {
     let mut runs = false;
     let values = match program {
@@ -396,6 +396,8 @@ pub(crate) fn only_fetches(program: &str, words: &[&str]) -> bool {
             "-o" => value.to_ascii_lowercase().contains("command"),
             "-S" | "-F" => program == "scp",
             "-e" | "--rsh" => !secrets::is_plain_ssh(value),
+            // rsync asks the other machine for each line of this list; `:list` is one there.
+            "--files-from" => program == "rsync" && !value.contains(':'),
             _ => false,
         };
         shell_first |= program == "rsync" && !flag.starts_with("--") && flag.ends_with('e');

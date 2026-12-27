@@ -1260,6 +1260,9 @@ impl Check for EnvToNetwork<'_> {
             self.written.extend(kept(outputs));
             self.copied.extend(kept(copies));
         }
+        let fetched = parsed.commands.iter().filter_map(|cmd| self.fetched(cmd));
+        let fetched: Vec<(String, String)> = fetched.collect();
+        self.copied.extend(fetched);
         let Some(file) = read else {
             return Ok(given.clone());
         };
@@ -1448,6 +1451,34 @@ impl EnvToNetwork<'_> {
         }
     }
 
+    /// The new name `cmd` gives an env file it fetches from another machine, and that file:
+    /// `scp host:/srv/.env x.txt`. What goes on under its own name says itself what it is.
+    fn fetched(&self, cmd: &SimpleCommand) -> Option<(String, String)> {
+        let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+        let files = fetched_files(&words)?;
+        let [(_, paths)] = files.as_slice() else {
+            return None;
+        };
+        let homes = secretpath::homes_resolved();
+        let cwds = [self.cwd.to_path_buf()];
+        let from = paths
+            .iter()
+            .find_map(|(path, _)| env_word_hit(path, Spelled::Path, &cwds, &homes, self.policy))?;
+        let to = words.last().filter(|to| !self.is_folder(to))?;
+        Some((to.to_string(), from))
+    }
+
+    /// Whether a copy to `to` goes into it: a folder that is there, or that the line makes.
+    fn is_folder(&self, to: &str) -> bool {
+        let place = secrets::expand_tilde(to);
+        to.ends_with(['/', '.'])
+            || self.folders.iter().any(|folder| folder == to)
+            || self
+                .dirs
+                .iter()
+                .any(|dir| crate::localfs::is_dir(dir.join(&place)))
+    }
+
     /// The name the one source of the copy `cmd` gets; `None` where it goes into a folder under its own.
     fn name_of_copy(&self, cmd: &SimpleCommand) -> Option<String> {
         let to = match copyargs::copy_args(cmd) {
@@ -1462,14 +1493,7 @@ impl EnvToNetwork<'_> {
                 _ => return None,
             },
         };
-        let place = secrets::expand_tilde(&to);
-        let folder = to.ends_with(['/', '.'])
-            || self.folders.contains(&to)
-            || self
-                .dirs
-                .iter()
-                .any(|dir| crate::localfs::is_dir(dir.join(&place)));
-        (!folder).then_some(to)
+        (!self.is_folder(&to)).then_some(to)
     }
 
     /// The files a stage writes what it reads to: its redirects, what `tee` and `dd of=` are given,
@@ -5579,6 +5603,7 @@ fn scan_code(
     }
     // Which bytes lie in a string literal, worked out once a token needs it.
     let mut strings: Option<Vec<bool>> = None;
+    let mut homes_looked: std::collections::HashMap<String, bool> = Default::default();
     let mut at = 0;
     for token in code.split(|c: char| !is_path_char(c)) {
         let start = at;
@@ -5595,7 +5620,13 @@ fn scan_code(
         let in_code = members
             && mentions_env(token)
             && !strings.get_or_insert_with(|| string_bytes(&code))[start];
-        if !names_env_in_code(token, before, after, in_code) {
+        let own = homes_looked.len() < MAX_NAMES
+            && fold_slashes(token) == format!("/{}", unknowns::PROJECT_STORE)
+            && folder_in_code(before).is_some_and(|name| {
+                let known = homes_looked.entry(name.to_string());
+                !*known.or_insert_with(|| may_be_home(&code, name))
+            });
+        if !own && !names_env_in_code(token, before, after, in_code) {
             keep_path(token, cwd, seen)?;
         }
     }
@@ -5687,6 +5718,66 @@ fn keep_patterns(
     }
     Ok(())
 }
+
+/// The name that code has for the folder whose file follows `before`: `dir` of `${dir}/.npmrc`, `f"{dir}/…"`,
+/// `"#{dir}/…"` and `dir + '/…'`, the last one of `this.dir`. None for anything but a name.
+fn folder_in_code(before: &str) -> Option<&str> {
+    let name = match before.strip_suffix('}') {
+        Some(filled) => filled.rsplit_once('{')?.1,
+        None => {
+            let joined = before.strip_suffix(['\'', '"', '`'])?.trim_end();
+            let left = joined.strip_suffix(['+', '.'])?.trim_end();
+            let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+            &left[left.trim_end_matches(part).len()..]
+        }
+    };
+    let last = name.trim().rsplit('.').next()?.trim_start_matches('$');
+    let is_name = !last.is_empty() && last.chars().all(|c| c.is_alphanumeric() || c == '_');
+    is_name.then_some(last)
+}
+
+/// Whether the variable or member `name` of `code` may be the home: its name says so, or a value the code
+/// gives it does, also through other names ([`MAX_NAMES`]).
+fn may_be_home(code: &str, name: &str) -> bool {
+    let says = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("home") || lower.contains("userprofile") || lower.contains('~')
+    };
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut names = vec![name];
+    let mut at = 0;
+    while let Some(name) = names.get(at).copied() {
+        at += 1;
+        if says(name) {
+            return true;
+        }
+        let given = code.match_indices(name).filter_map(|(at, _)| {
+            let after = &code[at + name.len()..];
+            let whole = !code[..at].ends_with(word) && !after.starts_with(word);
+            let value = after
+                .trim_start()
+                .strip_prefix(['=', ':'])
+                .filter(|_| whole)?;
+            (!value.starts_with('=')).then(|| value.split(['\n', ';']).next())?
+        });
+        for value in given.take(MAX_NAMES) {
+            if says(value) {
+                return true;
+            }
+            let parts = value.split(|c: char| !word(c));
+            let parts = parts.filter(|n| n.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+            for part in parts.take(MAX_NAMES) {
+                if names.len() < MAX_NAMES && !names.contains(&part) {
+                    names.push(part);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Most names, and values of each, that code is followed through for the home ([`may_be_home`]).
+const MAX_NAMES: usize = 24;
 
 /// Whether `text` has `env` in it, in any case.
 fn mentions_env(text: &str) -> bool {
@@ -11730,6 +11821,43 @@ mod tests {
         assert!(member_code("python3.12") && member_code("node") && member_code("rscript"));
         assert!(!member_code("perl") && !member_code("ruby") && !member_code("pwsh"));
         assert!(!member_code("tclsh") && !member_code("pythonista"));
+    }
+
+    /// The name in front of a file in code, and whether it leads to the home.
+    #[test]
+    fn a_folder_in_code_is_the_home_where_the_code_makes_it_so() {
+        for (before, name) in [
+            ("read(`${dir}", Some("dir")),
+            ("read(f\"{self.dir}", Some("dir")),
+            ("read(dir + '", Some("dir")),
+            ("open(F, $dir . \"", Some("dir")),
+            ("read(`${f(x)}", None),
+            ("read('", None),
+            ("read(join(a, b) + '", None),
+        ] {
+            assert_eq!(folder_in_code(before), name, "{before}");
+        }
+        for (code, name, home) in [
+            ("const h = os.homedir(); const p = resolve(h);", "p", true),
+            ("this.dir = process.env.HOME", "dir", true),
+            ("d = '~'", "d", true),
+            ("const p = resolve(process.cwd())", "p", false),
+            (
+                "const cache = os.homedir(); const dir = argv[1]",
+                "dir",
+                false,
+            ),
+            ("if (dir == home) {}", "dir", false),
+            ("a = b\nb = a", "a", false),
+        ] {
+            assert_eq!(may_be_home(code, name), home, "{code}");
+        }
+        assert!(may_be_home("", "homeDir"));
+        // Each name is followed once.
+        let long: String = (0..2000)
+            .map(|i| format!("v{i} = v{} + v{}\n", i + 1, i + 2))
+            .collect();
+        assert!(!may_be_home(&long, "v0"));
     }
 
     /// The bytes of code that lie in its strings ([`string_bytes`]).
