@@ -97,3 +97,17 @@ fn a_names_start_below_a_folder_that_nothing_names_is_no_folder_of_ours() {
     ];
     refused(&w, &lines.map(String::from));
 }
+
+/// A stated limit (docs/tiers.md): of a link in a folder that the line does not spell, nothing says that another path
+/// goes through it. In a folder it spells, it is followed.
+#[test]
+fn a_link_in_a_folder_out_of_sight_is_not_found_from_another_path() {
+    let w = World::new("locks-out-of-sight");
+    let line = |folder: &str| {
+        Call::bash(format!(
+            "(cd {folder} && ln -s ~/.claude out); chmod -R 000 foo/out/plugins"
+        ))
+    };
+    w.assert_silent(&[line("\"$(cat t.txt)\"")]);
+    w.assert_refused(&[(line("foo"), Call::bash("chmod -R 000 ~/.claude/plugins"))]);
+}

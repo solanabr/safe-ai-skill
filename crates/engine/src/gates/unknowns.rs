@@ -83,6 +83,22 @@ pub(crate) struct LineNames {
     asked: Option<Rc<Asked>>,
 }
 
+/// Commands that run a function of the line by its name, with words that the line may not show as those of a call:
+/// a list (`parallel f`), the lines of a file (`mapfile -C f`), what is typed (`complete -F f`), or their own.
+const GIVES_WORDS: &[&str] = &[
+    "parallel",
+    "env_parallel",
+    "sem",
+    "mapfile",
+    "readarray",
+    "complete",
+    "compgen",
+    "coproc",
+    "builtin",
+    "noglob",
+    "nocorrect",
+];
+
 /// Whether `text` is one expansion of the arguments: `$1`, `$@`, `${@:2}`.
 fn is_arguments(text: &str) -> bool {
     let inner = text.strip_prefix('$').unwrap_or_default();
@@ -138,16 +154,22 @@ impl LineNames {
     }
 
     /// Whether each call of a function of the line gives it only words that name nothing guarded, and
-    /// nothing else on the line takes a function by its name or runs one the hook cannot name.
+    /// nothing else on the line runs a function with words of its own ([`GIVES_WORDS`]) or runs one the hook
+    /// cannot name. The name of a function in any other command is a word like any other (`npm run build`
+    /// beside `build() { … }`); a script in quotes has its calls among the line's commands, and a trap calls
+    /// a function without words.
     fn calls_name_nothing(&self, parsed: &Parsed) -> bool {
         let is_function = |name: &str| parsed.functions.iter().any(|f| f.name() == name);
         let no_function = |words: &[Word]| !words.iter().any(|word| is_function(&word.text));
-        // `"$@"` in a function runs what a call gives it, another function too.
-        let runs = |cmd: &SimpleCommand| {
-            let program = cmd.words.first();
-            program.is_some_and(|w| w.dynamic && is_arguments(&w.text))
+        let quiet = |words: &[Word]| words.iter().all(|word| self.quiet(&word.text));
+        // `"$@"` in a function runs what a call gives it, another function too, with what stands behind it.
+        let adds = |cmd: &SimpleCommand| {
+            let words = cmd.words.split_first();
+            words.is_some_and(|(program, behind)| {
+                program.dynamic && is_arguments(&program.text) && !quiet(behind)
+            })
         };
-        let runs_arguments = parsed.commands.iter().any(runs);
+        let adds_words = parsed.commands.iter().any(adds);
         !self.unseen
             && parsed
                 .commands
@@ -155,10 +177,12 @@ impl LineNames {
                 .all(|cmd| match cmd.words.split_first() {
                     Some((program, _)) if program.dynamic && !is_arguments(&program.text) => false,
                     Some((program, args)) if is_function(&program.text) => {
-                        (!runs_arguments || no_function(args))
-                            && args.iter().all(|word| self.quiet(&word.text))
+                        (!adds_words || no_function(args)) && quiet(args)
                     }
-                    _ => no_function(&cmd.words),
+                    Some((program, args)) if GIVES_WORDS.contains(&program.text.as_str()) => {
+                        no_function(args)
+                    }
+                    _ => true,
                 })
     }
 
