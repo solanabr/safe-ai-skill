@@ -16,8 +16,8 @@ use crate::datadir::DataDir;
 use crate::gate::Verdict;
 use crate::gates::{
     bash, codeuse, containers, creddump, encoded, envread, envwrite, exfil, fetchexec, gitguard,
-    history, keyfiles, kill, linevalues, locks, pathplant, publish, secrets, sshdir, system,
-    tamper, volumes, wallet, wipe,
+    history, keyfiles, kill, linevalues, listed, locks, pathplant, publish, secrets, sshdir,
+    system, tamper, volumes, wallet, wipe,
 };
 use crate::headless;
 use crate::io::Decision;
@@ -404,6 +404,7 @@ fn verdicts(
             add(line_values_verdict(command, cwd, policy, dir));
             add(called_verdict(command, cwd, policy));
             add(opened_verdict(command, cwd, policy));
+            add(listed_verdict(command, cwd, policy));
         }
         Level::Flat => add(encoded_at_tier(command, tier)),
         Level::Inner => {}
@@ -540,6 +541,38 @@ fn opened_verdict(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdict>
     match verdict? {
         Verdict::Ask(reason) => Some(Verdict::Ask(opened.as_written(&reason, command))),
         Verdict::Deny(reason) => Some(Verdict::Deny(opened.as_written(&reason, command))),
+        other => Some(other),
+    }
+}
+
+thread_local! {
+    /// The line being judged is one that [`listed_verdict`] made.
+    static LISTS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What both Bash hooks give `command` with each guarded place that a finder on it could list in that finder's
+/// place ([`listed::readings`]): `for d in $(find ~ -name solana); do cp -r "$d" x; done` as `for d in
+/// ~/.config/solana; do …`. Beside the verdict on the line itself.
+fn listed_verdict(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdict> {
+    if LISTS_READ.get() {
+        return None;
+    }
+    let readings = listed::readings(command, cwd, false);
+    LISTS_READ.set(true);
+    let mut all = Vec::new();
+    for reading in &readings {
+        let verdict = bash::ranfiles::both_hooks(reading, cwd, policy);
+        let refused = matches!(verdict, Some(Verdict::Deny(_)));
+        all.push(verdict);
+        if refused {
+            break;
+        }
+    }
+    LISTS_READ.set(false);
+    let told = |reason: String| format!("{reason} (A finder on this line could list that path.)");
+    match strictest(all)? {
+        Verdict::Ask(reason) => Some(Verdict::Ask(told(reason))),
+        Verdict::Deny(reason) => Some(Verdict::Deny(told(reason))),
         other => Some(other),
     }
 }

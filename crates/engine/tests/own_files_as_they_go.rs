@@ -9,7 +9,7 @@
 mod common;
 mod linkworld;
 
-use linkworld::{Call, World};
+use linkworld::{Call, World, DECIDING};
 
 /// `pp` and `small/p1/k` lead to the folder that holds the plugins' data, `config` to Claude Code's own.
 fn world(tag: &str) -> World {
@@ -67,14 +67,18 @@ const LEAVES: &[&str] = &[
     "for d in $(find ~ -maxdepth 1 -name .claude); do (cd \"$d\" && rm -rf debug); done",
     "for d in $(find ~/.claude -maxdepth 1 -name plugins); do (cd \"$d\" && ls data); done",
     "for d in $(find ~/.claude -maxdepth 1 -name plugins); do (cd \"$d\" && ls); rm -rf data; done",
-    "for d in $(find ~ -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data node_modules); done",
     "for d in $(find . -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data plugins); done",
     "cd \"$(find . -maxdepth 1 -name src)\" && rm -rf data",
-    "for d in $(find ~ -maxdepth 1 -type d); do n=out; (cd \"$d\" && rm -rf \"$n\"); done",
     // One that starts in a folder the hook does not know lists none of ours.
     "for d in $(find \"$OUT\" -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data); done",
     "for d in $(find \"$(cat d.txt)\" -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data); done",
     "cd \"$OUT\" && for d in $(find . -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data); done",
+];
+
+/// Silent at Relaxed and Off alone: from Medium up `rm -rf data` in `~/.ssh` is refused, as it is typed.
+const LEAVES_AT_RELAXED: &[&str] = &[
+    "for d in $(find ~ -maxdepth 1 -type d); do (cd \"$d\" && rm -rf data node_modules); done",
+    "for d in $(find ~ -maxdepth 1 -type d); do n=out; (cd \"$d\" && rm -rf \"$n\"); done",
 ];
 
 /// Lines that take them.
@@ -129,6 +133,10 @@ fn what_leaves_our_files_as_they_are_is_silent() {
     let w = world("own-leaves");
     w.assert_silent(&calls(LEAVES));
     w.assert_off_silent(&calls(LEAVES));
+    w.assert_off_silent(&calls(LEAVES_AT_RELAXED));
+    for call in calls(LEAVES_AT_RELAXED) {
+        assert_eq!(w.verdict(DECIDING[0], &call), "", "{call}");
+    }
 }
 
 /// The start of a name of ours, or an everyday word, below a folder that names nothing is any script's own

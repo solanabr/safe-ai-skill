@@ -768,16 +768,6 @@ fn scan_bash(
         return Err(TooComplex);
     }
     drop(lookups);
-    // What it deletes in a folder of ours that a finder lists, as the line that goes there.
-    let folders = || own_and_above(protected);
-    let home = protected.home.as_deref();
-    let cwd = protected.session_cwd.as_deref();
-    let listed = cwd.map(|cwd| found::in_listed(command, cwd, home, &folders));
-    for line in listed.unwrap_or_default() {
-        if let Some(reason) = scan_bash(&line, protected, budget, links)? {
-            return Ok(Some(reason));
-        }
-    }
     // A run whose arguments the text does not show after the binary, which the parser reads:
     // `echo confirm 1 | xargs safe-ai-skill`.
     if posix.contains(BINARY) {
@@ -2400,7 +2390,7 @@ fn sets_rights(words: &[Word]) -> bool {
 /// Whether the command `words` is a `chmod` that leaves the owner's read as it is or gives it, and
 /// gives nobody else a right (`600`, `700`, `go-rwx`, `u+rw`), as `chmod 600` of such a file may be
 /// typed.
-fn keeps_to_owner(words: &[Word]) -> bool {
+pub(crate) fn keeps_to_owner(words: &[Word]) -> bool {
     let Some((program, args)) = words.split_first() else {
         return false;
     };
@@ -2452,6 +2442,48 @@ fn own_roots(protected: &Protected) -> Vec<(PathBuf, Kind)> {
         .filter(|(dir, _)| dir.is_absolute())
         .filter_map(|(dir, kind)| Some((crate::localfs::canonicalize(&dir).ok()?, kind)))
         .collect()
+}
+
+/// Our own folders and files that are there for a session in `cwd`, the folders above them in Claude Code's config
+/// folder, and its settings files.
+pub(crate) fn own_places(cwd: &Path) -> Vec<PathBuf> {
+    let protected = Protected::from_env().with_session_cwd(cwd);
+    let mut out = own_and_above(&protected);
+    let plugin = protected.root.iter().flat_map(|root| {
+        let files = [
+            "hooks/hooks.json",
+            ".claude-plugin/plugin.json",
+            "bin/safe-ai-skill",
+        ];
+        files.map(|file| root.join(file))
+    });
+    let state = protected
+        .data
+        .iter()
+        .flat_map(|data| STATE_NAMES.iter().map(|name| data.join(name)));
+    let homes = ConfigHomes::from_env();
+    let user = homes
+        .home
+        .iter()
+        .map(|home| home.join(".claude"))
+        .chain(homes.config_dir.clone());
+    let project = [cwd, &project_root(cwd)].map(|root| root.join(".claude"));
+    out.extend(
+        user.chain(project)
+            .filter(|folder| crate::localfs::is_dir(folder)),
+    );
+    let settings = guarded_paths(cwd, &homes).into_iter();
+    let settings = settings.filter(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.starts_with("settings."))
+    });
+    out.extend(
+        plugin
+            .chain(state)
+            .chain(settings)
+            .filter(|file| crate::localfs::exists(file)),
+    );
+    out
 }
 
 /// Our own folders as given, and those above them down from Claude Code's config folder.
@@ -10281,19 +10313,7 @@ pub fn decide_bash_writes_with(
     tier: Tier,
     solana: bool,
 ) -> Option<Verdict> {
-    let mut verdict = decide_writes(command, cwd, homes, tier, solana);
-    if matches!(verdict, Some(Verdict::Deny(_))) {
-        return verdict;
-    }
-    // What it deletes in a folder that a finder lists, as the line that goes there.
-    let folders = || config_folders(cwd, homes);
-    for line in found::in_listed(command, cwd, homes.home.as_deref(), &folders) {
-        let there = decide_bash_writes_with(&line, cwd, homes, tier, solana);
-        verdict = match there {
-            Some(there) => stricter(verdict, there),
-            None => verdict,
-        };
-    }
+    let verdict = decide_writes(command, cwd, homes, tier, solana);
     if matches!(verdict, Some(Verdict::Deny(_))) {
         return verdict;
     }
@@ -10302,34 +10322,6 @@ pub fn decide_bash_writes_with(
         Some(goes) => stricter(verdict, goes),
         None => verdict,
     }
-}
-
-/// The folders of Claude Code's that hold settings, its plugins or their data: the user's and the project's.
-fn config_folders(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
-    let user = homes.home.iter().map(|home| home.join(".claude"));
-    let user = user.chain(homes.config_dir.clone());
-    let user = user.flat_map(|root| {
-        ["", "plugins", "plugins/cache", "plugins/data"].map(|below| match below {
-            "" => root.clone(),
-            below => root.join(below),
-        })
-    });
-    let projects = [
-        Some(cwd.to_path_buf()),
-        homes.project_dir.clone(),
-        Some(project_root(cwd)),
-    ];
-    let projects = projects
-        .into_iter()
-        .flatten()
-        .map(|root| root.join(".claude"));
-    let mut out: Vec<PathBuf> = Vec::new();
-    for folder in user.chain(projects) {
-        if !out.contains(&folder) {
-            out.push(folder);
-        }
-    }
-    out
 }
 
 /// [`decide_bash_writes_with`] for what the line names.

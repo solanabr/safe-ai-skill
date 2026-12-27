@@ -1445,9 +1445,11 @@ impl Places {
     /// where the shell and the system have the command ([`Scope::dirs`]). A relative path where a
     /// `cd` took it beyond what can be placed ([`Scope::unplaced_dir`]) is judged by its name, as
     /// in each folder that could be at worst ([`Places::worst_dirs`]), and refused where one is.
-    /// Only what `act` loses counts ([`Act::loses`]).
+    /// Only what `act` loses counts ([`Act::loses`]). A folder that a finder lists is none of those
+    /// ([`Scope::in_listed_folder`]).
     fn hit(&self, shown: &str, text: &Text, scope: &Scope, act: Act) -> Option<Hit> {
-        if scope.unplaced_dir() && is_relative(&text.text) {
+        let stays = scope.in_listed_folder() && !text.text.split('/').any(|part| part == "..");
+        if scope.unplaced_dir() && is_relative(&text.text) && !stays {
             let worst = self.worst_dirs();
             // A `..` leaves the folder it went into for one that could be any of them.
             let above = text.text.split('/').any(|part| part == "..");

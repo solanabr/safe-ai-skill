@@ -27,7 +27,7 @@ use serde_json::Value;
 use crate::adapt::{self, CodexTargets};
 use crate::gate::Verdict;
 use crate::gates::read::{self, ReadVerdict};
-use crate::gates::{linevalues, locks, mcpexec, tamper};
+use crate::gates::{linevalues, listed, locks, mcpexec, tamper};
 use crate::io::Decision;
 use crate::policy::Policy;
 
@@ -85,6 +85,21 @@ fn with_lists(command: &str, cwd: &Path) -> Decision {
 fn own_line(line: &str, cwd: &Path) -> Decision {
     // A list the line reads is read from there ([`crate::gates::readfrom`]).
     let _project = crate::gates::envread::Project::enter(cwd);
+    let decision = own_line_as_typed(line, cwd);
+    if !matches!(decision, Decision::Defer) {
+        return decision;
+    }
+    // With each place of ours that a finder on it could list ([`listed::readings`]).
+    let mut readings = listed::readings(line, cwd, true).into_iter();
+    let judged = readings.find_map(|reading| match own_line_as_typed(&reading, cwd) {
+        Decision::Defer => None,
+        decision => Some(decision),
+    });
+    judged.unwrap_or(Decision::Defer)
+}
+
+/// [`own_line`] for what the line spells.
+fn own_line_as_typed(line: &str, cwd: &Path) -> Decision {
     let decision = tamper::own_files_bash(line, cwd);
     if let (Decision::Defer, Some(Verdict::Deny(reason))) =
         (&decision, locks::decide_own(line, cwd))

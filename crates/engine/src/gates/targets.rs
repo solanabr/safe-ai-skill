@@ -33,6 +33,7 @@ use crate::gates::codeuse;
 use crate::gates::copyargs::{copy_args, CopyArgs, Dest};
 use crate::gates::creddump::option_letters;
 use crate::gates::fetchexec;
+use crate::gates::finddelete::{self, Finder};
 use crate::gates::secretpath;
 use crate::gates::secrets::READER_COMMANDS;
 use crate::gates::tamper::{self, TEMP_ROOTS};
@@ -575,6 +576,10 @@ pub(crate) struct Scope<'a> {
     wrote: Vec<String>,
     /// The variables the line gives the text of a file ([`prints_a_text`]).
     from_texts: Vec<String>,
+    /// The variables of loops over what a finder lists from where the line spells out ([`KnownSource::Listed`]).
+    from_lists: Vec<String>,
+    /// A `cd` took it into a folder that such a finder lists ([`Scope::goes_to_listed`]).
+    listed_cd: bool,
     /// The functions and aliases defined so far, the latest last.
     defined: Vec<Defined>,
     /// One of them stands for `builtin` or `command`, which the parse takes off the commands they
@@ -671,6 +676,8 @@ impl<'a> Scope<'a> {
             retooled: Rc::default(),
             wrote: Vec::new(),
             from_texts: Vec::new(),
+            from_lists: Vec::new(),
+            listed_cd: false,
             defined: Vec::new(),
             wrappers_defined: false,
         }
@@ -705,6 +712,7 @@ impl<'a> Scope<'a> {
         self.physical = Physical::Same;
         self.unknown_cd = false;
         self.unseen_cd = false;
+        self.listed_cd = false;
     }
 
     /// At tier Off (narrowing 171): a `..` after a part that is not there is taken at its worst
@@ -1637,6 +1645,12 @@ impl<'a> Scope<'a> {
         self.unknown_cd
     }
 
+    /// Whether a `cd` took the command into a folder that a finder lists from where the line spells out: one
+    /// of the project's, say, not any folder.
+    pub(crate) fn in_listed_folder(&self) -> bool {
+        self.listed_cd
+    }
+
     /// The folder the shell was in before its last `cd` (`$OLDPWD`), where the hook knows it.
     pub(crate) fn oldpwd(&self) -> Option<&Path> {
         self.left.as_deref()
@@ -1864,7 +1878,43 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// Whether `text` is all of what a finder lists from where the line spells out, in no guarded folder.
+    fn is_listed(&self, text: &str) -> bool {
+        let text = text.trim_matches('"');
+        let code = text
+            .strip_prefix("$(")
+            .and_then(|code| code.strip_suffix(')'));
+        let code = code.or_else(|| {
+            text.strip_prefix('`')
+                .and_then(|code| code.strip_suffix('`'))
+        });
+        code.is_some_and(|code| {
+            self.known_source(code) == Some(KnownSource::Listed) && self.lists_in_the_open(code)
+        })
+    }
+
+    /// Whether `word` names a folder that a loop has from such a finder, or one below it that names nothing guarded:
+    /// a `cd` there goes to no folder of the user's own (`for d in $(find . -name dist); do cd "$d" && rm -rf
+    /// ./*`). Not `cd "$(find . -name dist)"`, which stays where it is when nothing is found. A guarded place that
+    /// a finder could list is judged as spelled out ([`crate::gates::listed`]).
+    fn goes_to_listed(&self, word: &Word) -> bool {
+        let below = self.listed_cd && !word.dynamic && !word.text.starts_with(['/', '~', '-']);
+        if below && names_nothing(word) && !names_parent(&word.text) {
+            return true;
+        }
+        let Some((spelled, after)) = leading_expansion(word) else {
+            return false;
+        };
+        let name = spelled
+            .strip_prefix("${")
+            .and_then(|name| name.strip_suffix('}'));
+        let name = name.or_else(|| spelled.strip_prefix('$'));
+        name.is_some_and(|name| self.from_lists.iter().any(|known| known == name))
+            && (after.is_empty() || names_nothing(&Word::spelled(&after)))
+    }
+
     fn set(&mut self, name: &str, value: Value, export: bool) {
+        self.from_lists.retain(|known| known != name);
         let before = match self.variables.get(name) {
             Some(variable) => variable.exported,
             None => (self.env)(name).is_some(),
@@ -2023,7 +2073,14 @@ impl<'a> Scope<'a> {
                     true => Value::Unknown,
                     false => Value::Set(texts.into_iter().take(MAX_TEXTS).collect()),
                 };
+                let list = args.get(2..).unwrap_or_default();
+                let listed = value == Value::Unknown
+                    && !list.is_empty()
+                    && list.iter().all(|word| self.is_listed(&word.text));
                 self.set(&name.text, value, false);
+                if listed {
+                    self.from_lists.push(name.text.clone());
+                }
             }
             "read" | "mapfile" | "readarray" | "getopts" | "vared" => {
                 for word in args.iter().filter(|w| is_name(&w.text)) {
@@ -2151,6 +2208,7 @@ impl<'a> Scope<'a> {
         }
         let unknown_cd = matches!(targets.as_slice(), [word] if self.unknown_folder(word));
         let unseen_cd = matches!(targets.as_slice(), [word] if self.enters_unseen(word));
+        let listed = matches!(targets.as_slice(), [word] if self.goes_to_listed(word));
         let (to, physical) = match targets.as_slice() {
             [] if push => self.pushed.pop().unwrap_or((None, Physical::Same)),
             [] => (home(), Physical::Same),
@@ -2175,7 +2233,8 @@ impl<'a> Scope<'a> {
             Some(_) => physical,
             None => Physical::Unknown,
         };
-        self.unknown_cd = unknown_cd || lost;
+        self.unknown_cd = !listed && (unknown_cd || lost);
+        self.listed_cd = listed;
         self.unseen_cd = unseen_cd;
         self.left = std::mem::replace(&mut self.dir, to);
         self.left_physical = std::mem::replace(&mut self.physical, physical);
@@ -2280,6 +2339,7 @@ impl<'a> Scope<'a> {
         self.left_physical = std::mem::replace(&mut self.physical, Physical::Unknown);
         self.unknown_cd = true;
         self.unseen_cd = false;
+        self.listed_cd = false;
         self.moves_on();
     }
 
@@ -2403,6 +2463,7 @@ impl<'a> Scope<'a> {
         self.dir = dir;
         self.physical = physical;
         self.unseen_cd = false;
+        self.listed_cd = false;
         self.moves_on();
     }
 
@@ -2454,6 +2515,7 @@ impl<'a> Scope<'a> {
                     self.left = std::mem::replace(&mut self.dir, back);
                     self.left_physical = std::mem::replace(&mut self.physical, physical);
                     self.unseen_cd = false;
+                    self.listed_cd = false;
                     // Back in a folder the hook knows, whatever the one it left was.
                     self.unknown_cd &= self.dir.is_none();
                     self.moves_on();
@@ -6749,7 +6811,7 @@ fn listers(parsed: &Parsed) -> Option<Vec<&SimpleCommand>> {
         let args = cmd.words.get(1..).unwrap_or_default();
         let passes_on = || parsed.streams_of(at).is_some_and(|s| s.pipes_in);
         match cmd.program().as_str() {
-            "find" | "gfind" | "ls" | "gls" => found.push(cmd),
+            "find" | "gfind" | "ls" | "gls" | "bfs" | "fd" | "fdfind" => found.push(cmd),
             "head" | "tail" | "sort" | "uniq" if passes_on() && args.iter().all(is_option) => {}
             "grep" | "egrep" | "fgrep" if passes_on() && filters_lines(args) => {}
             // The names of one `ls`, each with the same text before it.
@@ -6881,6 +6943,14 @@ fn lists_from_the_open(cmd: &SimpleCommand, dir: Option<&Path>, homes: &[PathBuf
                 return false;
             }
             find_starts(args)
+        }
+        "bfs" | "fd" | "fdfind" => {
+            let finder = Finder::read(cmd).filter(|_| finddelete::only_lists(cmd));
+            let Some(finder) = finder else {
+                return false;
+            };
+            let open = |w: &Word| !w.dynamic && open_start(&w.text, dir, homes);
+            return finder.start_words().iter().all(open);
         }
         "grep" | "egrep" | "fgrep" => {
             // Its pattern first.
