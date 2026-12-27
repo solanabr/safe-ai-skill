@@ -83,6 +83,7 @@ use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::cds::{self, Folder};
 use crate::gates::copyargs::{CopyArgs, Dest};
+use crate::gates::gitguard::GitRm;
 use crate::gates::innerlinks::{self, Inside};
 use crate::gates::targets::{cdpath_at, cdpath_search, Cdpath, Searched};
 use crate::gates::unknowns::{self, LineNames};
@@ -4216,7 +4217,8 @@ fn env_check(
         }
         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
         let operands = operands(cmd);
-        if listed::prints_names(cmd) {
+        let git_rm = GitRm::of(cmd);
+        if listed::prints_names(cmd) || git_rm == Some(GitRm::Untracks) {
             continue;
         }
         let pattern_first = matches!(
@@ -4261,7 +4263,7 @@ fn env_check(
                 let Some(found) = hit(&operand.text, spelled, &cwds) else {
                     continue;
                 };
-                if writes.to(i, word) || operand.used == Use::Write {
+                if writes.to(i, word) || operand.used == Use::Write || git_rm.is_some() {
                     usage.write.get_or_insert(found);
                 } else {
                     if program == "mv" {

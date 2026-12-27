@@ -1485,6 +1485,35 @@ fn code_git_runs(words: &[Word]) -> Option<(&str, Vec<Word>)> {
     Some((sub, code))
 }
 
+/// What a `git rm` does to the files it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GitRm {
+    /// `--cached`: it takes them out of the index, and prints their names.
+    Untracks,
+    /// It deletes them, as `rm` does.
+    Deletes,
+}
+
+impl GitRm {
+    /// `None` for another command, and for one that takes the names out of a file
+    /// (`--pathspec-from-file`): git prints a line of it that names no file.
+    pub(crate) fn of(cmd: &SimpleCommand) -> Option<GitRm> {
+        if cmd.program() != "git" {
+            return None;
+        }
+        let walk = git_walk(&cmd.words).filter(|walk| walk.sub == Some("rm"))?;
+        let given = walk.rest.iter().take_while(|w| w.text != "--");
+        let options: Vec<&str> = given.map(|w| w.text.as_str()).collect();
+        if options.iter().any(|o| o.starts_with("--pathspec")) {
+            return None;
+        }
+        match options.contains(&"--cached") {
+            true => Some(GitRm::Untracks),
+            false => Some(GitRm::Deletes),
+        }
+    }
+}
+
 /// The lines git hands a shell for the command `words` ([`code_git_runs`]), for the parser to read as it
 /// reads `sh -c`'s. `submodule foreach` sets names for its line: the folder of the project, and what the
 /// submodule is called in it. The filters of `filter-branch` run in a folder of their own.
@@ -3482,7 +3511,7 @@ mod tests {
             "git rebase -i -x 'rm -rf x y' main",
             "git bisect run rm -rf x y",
             "git bisect run sh -c 'rm -rf x y'",
-            "git filter-branch --tree-filter 'rm -rf x y' HEAD",
+            "git filter-branch --tree-filter 'rm -rf x y; make' HEAD",
             "git difftool -y --extcmd='rm -rf x y' HEAD",
         ] {
             let commands = shell::parse(line).commands;
@@ -3497,6 +3526,8 @@ mod tests {
             "git submodule add foreach rm",
             "git commit -m 'rebase --exec rm'",
             "git filter-branch --subdirectory-filter rm HEAD",
+            // One that only removes files of its own tree.
+            "git filter-branch --tree-filter 'rm -rf x y' HEAD",
         ] {
             assert_eq!(shell::parse(line).commands.len(), 1, "{line}");
         }
