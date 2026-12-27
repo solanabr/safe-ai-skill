@@ -10,8 +10,10 @@
 #![cfg(unix)]
 
 mod common;
+mod linevars;
 mod linkworld;
 
+use linevars::{age_home, pairs};
 use linkworld::{Call, World};
 
 /// The world, with a project's usual folders and files.
@@ -69,4 +71,43 @@ fn a_loop_over_the_env_files_is_decided_as_the_files_spelled_out() {
         Call::bash("for f in .env .env.local .env.dev .env.test .env.prod; do cat \"$f\"; done"),
         Call::bash("cat .env .env.local .env.dev .env.test .env.prod"),
     )]);
+}
+
+/// A value that a subshell, a substitution or a script of its own gives a variable ends with it: outside, the
+/// line's own value counts. In it, or where it stays, it is judged as spelled out.
+#[test]
+fn a_value_ends_with_the_shell_it_is_set_in() {
+    let w = world("values-that-end");
+    age_home(&w);
+    let within = [
+        "(d=~/Documents; du -sh \"$d\")",
+        "x=$(d=~/Documents; du -sh \"$d\")",
+        "x=`d=~/Documents; du -sh \"$d\"`",
+        "bash -c 'd=~/Documents; du -sh \"$d\"'",
+        "cat <(d=~/Documents; du -sh \"$d\")",
+        "(export d=~/Documents; du -sh \"$d\")",
+        "(for d in ~/Documents ~/Music; do du -sh \"$d\"; done)",
+        "(cd src && d=~/Documents && du -sh \"$d\")",
+    ];
+    let silent: Vec<Call> = within
+        .iter()
+        .map(|shell| Call::bash(format!("d=dist; {shell}; rm -rf \"$d\"")))
+        .chain([Call::bash(
+            "(d=~/Documents; du -sh \"$d\"); rm -rf \"$d\"/*.log",
+        )])
+        .collect();
+    let folder = format!("rm -rf {}/Documents", w.home.to_string_lossy());
+    let refused: Vec<(&str, String)> = [
+        "{ d=~/Documents; }; rm -rf \"$d\"",
+        "(d=~/Documents; rm -rf \"$d\")",
+        "d=~/Documents; (d=dist); rm -rf \"$d\"",
+        "d=~/Documents; (cd src && d=dist; rm -rf \"$d\"); ls \"$d\"",
+        "d=dist; (d=~/Documents; x=$(rm -rf \"$d\")); ls \"$d\"",
+        "d=dist; if true; then d=~/Documents; fi; rm -rf \"$d\"",
+    ]
+    .into_iter()
+    .map(|line| (line, folder.clone()))
+    .collect();
+    w.assert_silent(&silent);
+    w.assert_refused(&pairs(&refused));
 }

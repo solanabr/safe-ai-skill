@@ -1424,8 +1424,11 @@ fn list_names(text: &str) -> Vec<&str> {
 /// read as one text read in turn as the shell may read it ([`cut_readings`]); `Err` past
 /// [`MAX_WORST`] of those. And the line with each script it hands a shell spelled out
 /// ([`handed_readings`]). A line that changes the case of a value (`${D^^}`) reads with that value
-/// itself in place too ([`uncased`]), with every reading of that text.
+/// itself in place too ([`uncased`]), with every reading of that text. A value that a subshell, a
+/// substitution or a script gives stays in it ([`shell::apart`]).
 pub(crate) fn readings(command: &str, cwd: &Path) -> Result<Vec<String>, TooMany> {
+    let apart = shell::apart(command);
+    let command = apart.as_deref().unwrap_or(command);
     let mut texts = line_readings(command, cwd)?;
     for plain in uncased(command).into_iter().chain(through_names(command)) {
         let read = line_readings(&plain, cwd)?;

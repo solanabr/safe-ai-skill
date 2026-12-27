@@ -125,7 +125,7 @@ fn nests_deep(text: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Space,
     Comment,
     Word,
@@ -139,13 +139,13 @@ enum Kind {
 }
 
 #[derive(Debug, Clone)]
-struct Token {
-    kind: Kind,
-    at: Range<usize>,
+pub(super) struct Token {
+    pub(super) kind: Kind,
+    pub(super) at: Range<usize>,
 }
 
 /// The parts of `text`, all of it, in order; `None` where a quote or a bracket does not close.
-fn tokens(text: &str) -> Option<Vec<Token>> {
+pub(super) fn tokens(text: &str) -> Option<Vec<Token>> {
     let bytes = text.as_bytes();
     let mut out: Vec<Token> = Vec::new();
     // The here-documents whose bodies start at the next line: the last line, tabs before it dropped, literal.
@@ -248,7 +248,7 @@ fn redirection(text: &str) -> usize {
 }
 
 /// The end of the word that starts at `at`.
-fn word_end(text: &str, at: usize) -> Option<usize> {
+pub(super) fn word_end(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = at;
     while let Some(&byte) = bytes.get(i) {
@@ -309,7 +309,7 @@ fn quote_end(text: &str, at: usize) -> Option<usize> {
 }
 
 /// Past the bracket that closes the `(` or `{` at `at`, what is quoted or escaped between them skipped.
-fn closes(text: &str, at: usize) -> Option<usize> {
+pub(super) fn closes(text: &str, at: usize) -> Option<usize> {
     let open = text.as_bytes()[at];
     let close = if open == b'(' { b')' } else { b'}' };
     let (mut i, mut depth) = (at, 0usize);

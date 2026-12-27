@@ -18,6 +18,7 @@
 //! I/O.
 
 mod addresses;
+mod apart;
 pub mod calls;
 mod carriers;
 mod command;
@@ -39,6 +40,7 @@ mod zsh;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub(crate) use apart::{apart, as_typed};
 pub(crate) use command::looked_up;
 use command::{finish_command, input_files, is_stdin_path};
 pub(crate) use elsewhere::{machine_runs_input, machine_runs_shell, machine_words, requoted};

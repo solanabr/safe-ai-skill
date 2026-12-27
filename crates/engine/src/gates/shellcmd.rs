@@ -490,12 +490,17 @@ fn line_values_verdict(
             })
         }
     };
-    strictest(readings.iter().flat_map(|reading| {
+    let verdict = strictest(readings.iter().flat_map(|reading| {
         [
             decision_verdict(secrets::decide(reading, cwd, policy)),
             flat_verdict(reading, cwd, policy, dir, Origin::Line),
         ]
-    }))
+    }));
+    match verdict? {
+        Verdict::Ask(reason) => Some(Verdict::Ask(shell::as_typed(&reason))),
+        Verdict::Deny(reason) => Some(Verdict::Deny(shell::as_typed(&reason))),
+        other => Some(other),
+    }
 }
 
 thread_local! {
