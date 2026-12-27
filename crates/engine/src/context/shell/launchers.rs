@@ -1,11 +1,13 @@
 use super::command::run_line;
 use super::family::LOCAL_VERBS;
 use super::written::{self, executed, By};
+use super::xargs::Handing;
 use super::{
     assignment_name, base_name, carriers, finish_command, is_value_verb, Parsed, Pending, Reads,
     SimpleCommand, Step, Word, FAMILY, MAX_DEPTH, SHELLS,
 };
 use crate::gates::finddelete::{self, FDS, FINDS};
+use crate::gates::targets::parallel_command;
 
 /// Programs that run one of their later arguments as a command (`find … -exec solana …`): first
 /// every finder the find reader knows ([`FINDS`], [`FDS`]).
@@ -67,6 +69,121 @@ const LINE_LAUNCHERS: &[&str] = &[
     "chokidar",
     "onchange",
 ];
+
+/// The launchers that run the command after their own options as it is typed, on this machine and with
+/// its files: `(name, value-taking short flags, long options that take the next word, words of their own
+/// before the command)`, as [`WRAPPERS`] has them.
+const PLAIN: &[(&str, &str, &[&str], usize)] = &[
+    (
+        "flock",
+        "wE",
+        &["--timeout=", "--wait=", "--conflict-exit-code="],
+        1,
+    ),
+    (
+        "script",
+        "tcIOBTEmo",
+        &[
+            "--command=",
+            "--log-out=",
+            "--log-in=",
+            "--log-io=",
+            "--log-timing=",
+        ],
+        1,
+    ),
+    (
+        "strace",
+        "abeEIoOpPsSuUX",
+        &["--output=", "--trace=", "--attach=", "--user=", "--env="],
+        0,
+    ),
+    ("ltrace", "aADeFlnopsuwx", &["--output="], 0),
+    ("watch", "nq", &["--interval=", "--equexit="], 0),
+    ("fakeroot", "lsib", &["--lib=", "--faked="], 0),
+    (
+        "unshare",
+        "SGRwl",
+        &[
+            "--root=",
+            "--wd=",
+            "--setuid=",
+            "--setgid=",
+            "--map-user=",
+            "--map-group=",
+        ],
+        0,
+    ),
+    (
+        "setpriv",
+        "",
+        &[
+            "--reuid=",
+            "--regid=",
+            "--groups=",
+            "--inh-caps=",
+            "--bounding-set=",
+        ],
+        0,
+    ),
+    ("firejail", "", &[], 0),
+    (
+        "systemd-run",
+        "upHME",
+        &[
+            "--unit=",
+            "--property=",
+            "--description=",
+            "--slice=",
+            "--setenv=",
+            "--uid=",
+            "--gid=",
+            "--working-directory=",
+        ],
+        0,
+    ),
+    ("valgrind", "", &[], 0),
+    ("entr", "", &[], 0),
+    (
+        "dbus-run-session",
+        "",
+        &["--config-file=", "--dbus-daemon="],
+        0,
+    ),
+    ("taskset", "", &[], 1),
+    ("chrt", "TPD", &[], 1),
+    ("prlimit", "po", &["--pid=", "--output="], 0),
+    ("arch", "h", &[], 0),
+    ("sandbox-exec", "fnpD", &[], 0),
+    ("pkexec", "", &["--user="], 0),
+    ("sg", "", &[], 1),
+    (
+        "numactl",
+        "CNmipP",
+        &[
+            "--physcpubind=",
+            "--cpunodebind=",
+            "--membind=",
+            "--interleave=",
+            "--preferred=",
+        ],
+        0,
+    ),
+    ("chpst", "uUbe/nlLmdoprfct", &[], 0),
+    ("screen", "cehpSstT", &[], 0),
+];
+
+/// The tmux subcommands that start the command after their options, whose flags with a value are
+/// [`TMUX_VALUES`].
+const TMUX_STARTS: &[&str] = &[
+    "new",
+    "new-session",
+    "neww",
+    "new-window",
+    "splitw",
+    "split-window",
+];
+const TMUX_VALUES: &str = "cefFlnpstxy";
 
 /// Options of a package runner that take the next word as their value.
 const PACKAGE_VALUE_OPTIONS: &[&str] = &["-p", "--package"];
@@ -743,11 +860,21 @@ pub(super) fn launch(
         }
         return reads.unwrap_or(Reads::Data);
     }
+    let start = launched(args, program);
+    if start.is_none() {
+        let mut reads = None;
+        for words in as_typed(args, program) {
+            let read = finish_carried(carried(words), depth, out);
+            reads.get_or_insert(read);
+        }
+        if let Some(reads) = reads {
+            return reads;
+        }
+    }
     if let Some(file) = launched_file(args, program) {
         executed(out, By::Itself, Some(&file.text));
         written::read_back(out, &file.text, false, depth);
     }
-    let start = launched(args, program);
     if FINDS.contains(&program) {
         // Each `-exec`, `-execdir`, `-ok` and `-okdir` runs the command its words spell, whatever
         // it is.
@@ -763,6 +890,89 @@ pub(super) fn launch(
         return Reads::Data;
     };
     launched_command(args, start, program, carried, depth, out)
+}
+
+/// The commands that a launcher of [`PLAIN`], tmux or `parallel` runs, each as if it were typed: every
+/// guard reads `flock l rm -rf x` as `rm -rf x`. None where the line gives it a line in quotes, which
+/// [`launch`] has read by then, or no command.
+fn as_typed(args: &[Word], program: &str) -> Vec<Vec<Word>> {
+    let named = |args: &[Word]| -> Vec<Word> {
+        let program = std::iter::once(Word::spelled(program));
+        program.chain(args.iter().cloned()).collect()
+    };
+    let start = match program {
+        "parallel" => return parallel_runs(&named(args)),
+        // `cargo watch` is read with the other one's name.
+        "watch" if args.first().is_some_and(|w| w.text == "watch") => None,
+        "tmux" => {
+            let starts = |w: &Word| TMUX_STARTS.contains(&w.text.as_str());
+            let sub = args.iter().position(starts);
+            sub.map(|sub| sub + wrapper_len(&args[sub..], TMUX_VALUES, &[], 0))
+        }
+        _ => PLAIN
+            .iter()
+            .find(|(name, ..)| *name == program)
+            .map(|(_, shorts, longs, own)| wrapper_len(&named(args), shorts, longs, *own) - 1),
+    };
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    let words = args.get(start..).unwrap_or_default();
+    let command = |w: &Word| !w.text.starts_with('-') && !w.text.contains(char::is_whitespace);
+    match words.first().is_some_and(command) {
+        true => vec![words.to_vec()],
+        false => Vec::new(),
+    }
+}
+
+/// The commands that `words`, a `parallel`, runs, as `xargs` would: on what its `:::` lists, or on the
+/// lines it reads where it lists nothing. A command in quotes is a line for a shell.
+fn parallel_runs(words: &[Word]) -> Vec<Vec<Word>> {
+    let (given, fill) = parallel_command(words);
+    let mut command = given.to_vec();
+    let line = match given {
+        [] => return Vec::new(),
+        [one] => one.text.contains(char::is_whitespace),
+        _ => false,
+    };
+    if line {
+        command.splice(..0, ["sh", "-c"].map(Word::spelled));
+    }
+    let fills = [fill.as_deref().unwrap_or("{}"), "{1}"];
+    let placed = |fill: &&&str| command.iter().any(|w| w.text.contains(**fill));
+    let mut own = vec![Word::spelled("xargs")];
+    match fills.iter().find(placed) {
+        Some(fill) => own.extend([Word::spelled("-I"), Word::spelled(fill)]),
+        // It adds what it reads to the end of the line for the shell.
+        None if line => {
+            command[2].text.push_str(" {}");
+            own.extend([Word::spelled("-I"), Word::spelled("{}")]);
+        }
+        None => {}
+    }
+    let lists = |w: &Word| matches!(w.text.as_str(), ":::" | ":::+");
+    let files = |w: &Word| matches!(w.text.as_str(), "::::" | "::::+");
+    let listed: Vec<&Word> = words
+        .iter()
+        .skip_while(|w| !(lists(w) || files(w)))
+        .collect();
+    if listed.is_empty() || listed.iter().any(|w| files(w)) {
+        own.extend(command);
+        return vec![own];
+    }
+    let items = listed.into_iter().filter(|w| !lists(w));
+    let items: Vec<Word> = items.cloned().collect();
+    let mut runs = Handing::of(&own).runs(&command, &items);
+    for run in &mut runs {
+        // What `xargs` adds, as the guards know it.
+        run.push(Word {
+            text: "$XARGS".to_string(),
+            dynamic: true,
+            splits: true,
+            quoted: false,
+        });
+    }
+    runs
 }
 
 /// Record the command a launcher runs from `args[start]` on (to `;` or `+` for `find`). Returns what
