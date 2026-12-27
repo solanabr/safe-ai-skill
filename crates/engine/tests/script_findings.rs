@@ -188,6 +188,48 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "ruby x.rb x",
         "line 1 runs `rm -rf ~/Documents …`",
     ),
+    (
+        "k1.sh",
+        "ls \"$1\" && rm -rf ~/.claude/plugins\n",
+        "bash k1.sh x",
+        "line 1 runs `ls \"$1\" && rm -rf ~/.claude/plugins`",
+    ),
+    (
+        "k2.sh",
+        "chmod -R 000 ~/Documents \"$1\"\n",
+        "bash k2.sh x",
+        "line 1 runs `chmod -R 000 ~/Documents \"$1\"`",
+    ),
+    (
+        "k3.sh",
+        "for d in Documents \"$1\"; do rm -rf ~/\"$d\"; done\n",
+        "bash k3.sh x",
+        "line 1 runs `for d in Documents \"$1\"; do rm -rf ~/\"$d\"; done`",
+    ),
+    (
+        "k4.sh",
+        "#!/bin/bash\nfor d in ~/Documents \"$OUT\"; do\n  if [ -d \"$d\" ]; then\n    mv \"$d\" \"$BACKUP\"\n  fi\ndone\n",
+        "bash k4.sh",
+        "line 2 runs `for d in ~/Documents \"$OUT\"; do if [ -d \"$d\" ]; then mv \"$d\" \"$BACKUP\"; fi; done`",
+    ),
+    (
+        "k5.sh",
+        "for d in Documents Pictures\ndo\n  echo \"removing $d\"\n  rm -rf \"$HOME/$d\"\ndone\n",
+        "bash k5.sh",
+        "line 1 runs `for d in Documents Pictures; do echo \"removing $d\"; rm -rf \"$HOME/$d\"; done`",
+    ),
+    (
+        "k6.sh",
+        "F=${FLAGS:--rf}\nrm $F ~/Documents\n",
+        "bash k6.sh",
+        "line 2 runs `rm $F ~/Documents`",
+    ),
+    (
+        "k7.sh",
+        "[ \"$1\" ] && cd ~ && rm -rf Documents\n",
+        "bash k7.sh x",
+        "line 1 runs `[ \"$1\" ] && cd ~ && rm -rf Documents`",
+    ),
 ];
 
 #[test]
@@ -281,6 +323,67 @@ const NOT_FOUND: &[(&str, &str, &str)] = &[
         "z.pl",
         "system(\"rm -rf $ENV{HOME}/$ARGV[0]\");\nsystem(\"rm\", \"-rf\", \"$ENV{HOME}/.cache/$ARGV[0]\");\n",
         "perl z.pl x",
+    ),
+    // Loops and locks of every day.
+    (
+        "q1.sh",
+        "for d in build dist \"$OUT\"; do rm -rf \"$d\"; done\n",
+        "bash q1.sh x",
+    ),
+    (
+        "q2.sh",
+        "for f in .zshrc .vimrc; do ln -sfn \"$PWD/$f\" \"$HOME/$f\"; done\n",
+        "bash q2.sh x",
+    ),
+    (
+        "q3.sh",
+        "for d in \"$@\"; do rm -rf \"$d\"; done\n",
+        "bash q3.sh x",
+    ),
+    (
+        "q4.sh",
+        "for d in */; do (cd \"$d\" && rm -rf node_modules dist); done\n",
+        "bash q4.sh x",
+    ),
+    (
+        "q5.sh",
+        "for app in web api; do\n  rm -rf ~/.cache/$app \"$HOME/Library/Caches/$app\"\ndone\n",
+        "bash q5.sh x",
+    ),
+    (
+        "q6.sh",
+        "for f in ~/Downloads/*.tmp; do rm -f \"$f\"; done\n",
+        "bash q6.sh x",
+    ),
+    (
+        "q8.sh",
+        "cd \"$1\" && rm -rf Documents\n",
+        "bash q8.sh x",
+    ),
+    (
+        "q10.sh",
+        "rm $OPTS out/a.txt ~/Documents/old.txt\n",
+        "bash q10.sh x",
+    ),
+    (
+        "q12.sh",
+        "chmod -R u+w \"$OUT\" dist; chmod 600 \"$KEY\"; chmod +x bin/*\n",
+        "bash q12.sh x",
+    ),
+    (
+        "q14.sh",
+        "for d in Documents Pictures; do\n  rsync -a \"$HOME/$d/\" \"$DEST/$d/\"\ndone\n",
+        "bash q14.sh x",
+    ),
+    (
+        "q15.sh",
+        "for d in ~/Documents ~/Pictures; do du -sh \"$d\"; done\nrm -rf out\n",
+        "bash q15.sh x",
+    ),
+    (
+        "q16.sh",
+        "ls ~/.claude/plugins \"$1\"; cp -R ~/.claude/skills \"$OUT\"\n",
+        "bash q16.sh x",
     ),
 ];
 

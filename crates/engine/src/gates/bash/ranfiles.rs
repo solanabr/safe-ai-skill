@@ -2267,6 +2267,7 @@ fn code_findings(
         return None;
     }
     let typed = typed_at_relaxed(policy);
+    let left = Cell::new(MOST_KNOWN_PARTS);
     let parts = std::iter::once((file, before)).chain(modules.iter().map(|m| (m.file.as_ref(), 0)));
     for (index, (part, before)) in parts.enumerate() {
         let started = started(&part.text, tongue);
@@ -2313,7 +2314,7 @@ fn code_findings(
         // `subprocess.run(["rm", "-rf", home + "/Documents", sys.argv[1]])`: the part that is known, with no
         // relative path, as the folder it runs in may be given too.
         for (at, line) in &started.partly {
-            let Some(reason) = known_refusal(line, dir, true) else {
+            let Some(reason) = known_refusal(line, dir, true, &left) else {
                 continue;
             };
             return Some(format!(
@@ -2431,12 +2432,22 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let mut lines: VecDeque<(usize, String)> = lines.collect();
     // The folder the last `cd` went to, where it is spelled out from the root or the home.
     let mut here: Option<String> = None;
+    let left = Cell::new(MOST_KNOWN_PARTS);
     // The lines read so far, for the checks around one.
     let mut seen: Vec<String> = Vec::new();
     while let Some((at, line)) = lines.pop_front() {
         let line = paths
             .iter()
             .fold(line, |line, (name, path)| with_value(&line, name, path));
+        // A loop is judged as typed, all of it.
+        if let Some(all) = loop_text(&line, lines.iter().map(|(_, line)| line.as_str())) {
+            if let Some(reason) = known_refusal(&all, dir, moved, &left) {
+                return Some(format!(
+                    "line {at} runs `{}`, which is refused typed in Bash ({reason})",
+                    shown(&on_one_line(&all))
+                ));
+            }
+        }
         // A loop over keypair files gives its variable each: what it runs is judged by the pattern.
         if let Some((set, rest)) = loop_over(&line) {
             if !rest.is_empty() {
@@ -2547,12 +2558,14 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                 shown(&line)
             ));
         }
+        // The guards follow a `cd` of the line itself.
+        let before = moved;
         if has_word(&line, &["cd", "pushd", "popd"]) {
             moved = true;
             here = folder_entered(&line);
         }
         if !judged {
-            if let Some(reason) = known_refusal(&line, dir, moved) {
+            if let Some(reason) = known_refusal(&line, dir, before, &left) {
                 return Some(format!(
                     "line {at} runs `{}`, which is refused typed in Bash ({reason})",
                     shown(&line)
@@ -2612,7 +2625,7 @@ fn reads_a_keypair(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
             return Some(key.reason);
         }
     }
-    let plain = without_values(line, "x");
+    let plain = without_values(line, "x", &[]);
     let read = secret_refusal(&plain, dir, typed);
     // The end of a loop alone (`done < ~/x/id.json`) hands what it reads to the loop.
     read.or_else(|| {
@@ -2631,32 +2644,112 @@ fn as_read(code: &str) -> Cow<'_, str> {
     }
 }
 
+/// Most lines with a part made at run time that are judged for one text of code ([`known_refusal`]).
+const MOST_KNOWN_PARTS: usize = 128;
+
 /// Why the part of a shell `line` that is spelled out is refused typed for a folder it deletes, moves away
-/// or locks, where the script makes another part of the line at run time (`rm -rf ~/Documents "$OUT"`,
-/// `[ -n "$1" ] && rm -rf ~/Documents`): each such part counts as a name of its own. Not one that
-/// changes folder or sets the home itself, nor one with a relative path in a script that has `moved`.
-fn known_refusal(line: &str, dir: &Path, moved: bool) -> Option<String> {
-    if spelled_out(line) || has_word(line, &["cd", "pushd", "popd"]) || line.contains("HOME=") {
+/// or locks, or for safe-ai-skill's own files, where the script makes another part of the line at run time
+/// (`rm -rf ~/Documents "$OUT"`, `[ -n "$1" ] && rm -rf ~/Documents`): each such part counts as a name of
+/// its own, or as the options of an `rm` it stands right after. The variable of a loop in `line` is the
+/// loop's. Not one that enters a folder made at run time or sets the home itself, nor one with a relative
+/// path in a script that has `moved`. At most `left` more lines are judged.
+fn known_refusal(line: &str, dir: &Path, moved: bool, left: &Cell<usize>) -> Option<String> {
+    use crate::gates::{locks, tamper, wipe};
+    if spelled_out(line) || line.contains("HOME=") || !may_ruin(line) || left.get() == 0 {
         return None;
     }
+    let looped: Vec<&str> = line
+        .match_indices("for ")
+        .filter(|(at, _)| line[..*at].is_empty() || line[..*at].ends_with([' ', ';', '\n', '(']))
+        .filter_map(|(at, word)| line[at + word.len()..].split_whitespace().next())
+        .collect();
     let with = |value: &str| {
         let mut line = line.to_string();
         for inner in creddump::cut_substitutions(&line, true).1 {
             line = line.replace(&format!("$({inner})"), value);
             line = line.replace(&format!("`{inner}`"), value);
         }
-        let left = creddump::cut_substitutions(&line, true).1;
-        left.is_empty().then(|| without_values(&line, value))
+        let rest = creddump::cut_substitutions(&line, true).1;
+        rest.is_empty()
+            .then(|| without_values(&line, value, &looped))
     };
     if moved && has_relative(&with("/x")?) {
         return None;
     }
-    crate::gates::wipe::home_refusal(&with("x")?, dir)
+    // A folder it enters that is made at run time.
+    const UNKNOWN: &str = "SAS_UNKNOWN";
+    let entered = with(UNKNOWN)?;
+    let enters = |word: &str| {
+        entered.match_indices(word).any(|(at, _)| {
+            let whole =
+                !entered[..at].ends_with(|c: char| c.is_alphanumeric() || "_-./".contains(c));
+            let end = entered[at..].find(['&', ';', '|', ')', '\n']);
+            let target = &entered[at..end.map_or(entered.len(), |end| at + end)];
+            whole && (target.contains(UNKNOWN) || target.contains('$') && !target.contains("$HOME"))
+        })
+    };
+    if enters("cd ") || enters("pushd ") || has_word(line, &["popd"]) {
+        return None;
+    }
+    let refused = |line: String| {
+        left.set(left.get().saturating_sub(1));
+        wipe::home_refusal(&line, dir)
+            .or_else(|| match tamper::own_files_bash(&line, dir) {
+                Decision::Deny { reason } => Some(reason),
+                _ => None,
+            })
+            .or_else(|| match locks::decide_bash(&line, dir, Tier::Relaxed) {
+                Some(Verdict::Deny(reason)) => Some(reason),
+                _ => None,
+            })
+    };
+    let options = ["rm $", "rm \"$"].iter().any(|rm| line.contains(rm));
+    refused(with("x")?).or_else(|| refused(with("-rf").filter(|_| options)?))
 }
 
-/// Shell `line` without its substitutions, and `value` for each variable but the home's: what is left of
-/// it is spelled out ([`spelled_out`]).
-fn without_values(line: &str, value: &str) -> String {
+/// A loop's `text` over lines as one line, for a reason.
+fn on_one_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).collect::<Vec<_>>().join("; ");
+    ["do", "then", "else"].iter().fold(line, |line, word| {
+        line.replace(&format!(" {word}; "), &format!(" {word} "))
+    })
+}
+
+/// The text of the loop that shell `line` starts, with the lines `after` it up to its `done`; None for
+/// another line, and for a loop past the bounds.
+fn loop_text<'a>(line: &str, after: impl Iterator<Item = &'a str>) -> Option<String> {
+    const MOST_BYTES: usize = 4096;
+    if !line.trim_start().starts_with("for ") {
+        return None;
+    }
+    let opened = |line: &str| {
+        let words = || line.split(|c: char| c.is_whitespace() || matches!(c, ';' | '(' | ')'));
+        let count = |word: &str| words().filter(|other| *other == word).count();
+        (count("do"), count("done"))
+    };
+    let (mut depth, done) = opened(line);
+    // `do` may stand on a line of its own.
+    let mut waits = depth == 0;
+    depth = depth.saturating_sub(done);
+    let mut text = line.to_string();
+    let mut after = after;
+    while depth > 0 || waits {
+        let line = after.next()?;
+        let (begun, done) = opened(line);
+        waits = waits && begun == 0;
+        depth = (depth + begun).saturating_sub(done);
+        text.push('\n');
+        text.push_str(line);
+        if text.len() > MOST_BYTES {
+            return None;
+        }
+    }
+    Some(text)
+}
+
+/// Shell `line` without its substitutions, and `value` for each variable but the home's and those `kept`:
+/// what is left of it is spelled out ([`spelled_out`]).
+fn without_values(line: &str, value: &str, kept: &[&str]) -> String {
     let line = creddump::cut_substitutions(line, true).0;
     let mut out = String::with_capacity(line.len());
     let mut rest = line.as_str();
@@ -2672,7 +2765,9 @@ fn without_values(line: &str, value: &str) -> String {
         // `$@`, `$?`: one character; a `$` before anything else is text.
         let name = after.get(..len).unwrap_or_default();
         match name.trim_matches(['{', '}']) {
-            "HOME" => out.push_str(&rest[at..at + 1 + len]),
+            name if name == "HOME" || kept.contains(&name) => {
+                out.push_str(&rest[at..at + 1 + len]);
+            }
             _ => out.push_str(value),
         }
         rest = after.get(len..).unwrap_or_default();
