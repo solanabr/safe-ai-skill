@@ -47,6 +47,16 @@ impl Copied {
         }
     }
 
+    /// Where it takes what it copies from.
+    pub(super) fn from(&self) -> &Path {
+        &self.from
+    }
+
+    /// The folder that it puts that in.
+    pub(super) fn to(&self) -> &Path {
+        &self.to
+    }
+
     /// The file or folder that is written to `path`, if `there` is one.
     pub(crate) fn brings(&self, path: &Path, there: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         let below = path.strip_prefix(&self.to).ok()?;
@@ -233,7 +243,7 @@ fn has(cmd: &SimpleCommand, letters: &[char], names: &[&str]) -> bool {
 }
 
 /// Whether a command that copies, moves or links takes folders too.
-fn deep(cmd: &SimpleCommand) -> Option<bool> {
+pub(super) fn deep(cmd: &SimpleCommand) -> Option<bool> {
     match cmd.program().as_str() {
         "cp" => Some(has(cmd, &['R', 'a', 'r'], &["archive", "recursive"])),
         "rsync" => Some(has(cmd, &['a', 'r'], &["archive", "recursive"])),

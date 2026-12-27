@@ -157,6 +157,71 @@ fn a_link_under_a_name_the_line_does_not_show_may_be_any_there() {
     w.assert_refused(&rows);
 }
 
+/// `cp` with -a, -P, -d or -R and no -L or -H, `rsync -a` and `tar` copy a link they are given as the link:
+/// nothing that it leads to goes along. One the line makes counts as one that is there.
+#[test]
+fn a_link_copied_as_the_link_takes_nothing_along() {
+    let w = World::new("links-as-links");
+    std::fs::create_dir(w.proj.join("app")).unwrap();
+    std::os::unix::fs::symlink(&w.home, w.proj.join("hh")).unwrap();
+    let quiet = [
+        "ln -s ~/.claude app/nl && cp -a app/nl b/",
+        "ln -s ~/.claude app/nl && cp -P app/nl b/",
+        "ln -s ~/.claude app/nl && cp -d app/nl b/",
+        "ln -s ~/.claude app/nl && cp -R app/nl b/",
+        "ln -s ~/.claude app/nl && rsync -a app/nl b/",
+        "ln -s ~/.claude app/nl && tar czf b.tgz app/nl",
+        "ln -s ~ app/h && cp -a app/h b/",
+    ];
+    w.assert_silent(&quiet.map(Call::bash));
+    let row = |(line, spelled): (&str, &str)| (Call::bash(line), Call::bash(spelled));
+    let rows = [
+        // What it leads to is copied.
+        (
+            "ln -s ~/.claude app/nl && cp -RL app/nl b/",
+            "cp -r ~/.claude b/",
+        ),
+        (
+            "ln -s ~/.claude app/nl && cp -RH app/nl b/",
+            "cp -r ~/.claude b/",
+        ),
+        (
+            "ln -s ~/.claude app/nl && cp -a app/nl/ b/",
+            "cp -r ~/.claude b/",
+        ),
+        (
+            "ln -s ~/.claude app/nl && cp -a app/nl/. b/",
+            "cp -r ~/.claude b/",
+        ),
+        (
+            "ln -s ~/.claude app/nl && rsync -aL app/nl b/",
+            "cp -r ~/.claude b/",
+        ),
+        (
+            "ln -s ~/.claude app/nl && tar czhf b.tgz app/nl",
+            "cp -r ~/.claude b/",
+        ),
+        ("cp -a hh/ b/", "cp -r ~ b/"),
+        ("cp -RL hh b/", "cp -r ~ b/"),
+        // And what is then read through the copy of the link is what it leads to.
+        (
+            "ln -s ~ app/h && cp -a app/h b/ && cat b/h/.zsh_history",
+            "cat ~/.zsh_history",
+        ),
+        (
+            "ln -s ~ app/h && cp -a app/h b/ && cat b/h/.ssh/id_ed25519",
+            "cat ~/.ssh/id_ed25519",
+        ),
+        ("cp -a hh b/ && cat b/hh/.zsh_history", "cat ~/.zsh_history"),
+        (
+            "cp -a hh b/ && cat b/hh/.ssh/id_ed25519",
+            "cat ~/.ssh/id_ed25519",
+        ),
+        ("cp -a hh b/ && cp -r b/hh/ c/", "cp -r ~ c/"),
+    ];
+    w.assert_refused(&rows.map(row));
+}
+
 /// A link whose name holds brackets, which are text in quotes and after a `\`: `"n[x]"/*` is what is in it.
 #[test]
 fn brackets_in_a_links_name_are_text() {

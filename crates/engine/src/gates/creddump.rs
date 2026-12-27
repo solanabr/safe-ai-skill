@@ -10049,7 +10049,11 @@ fn tree_hit(
                 let kept = keeps_links && !expanded.ends_with('/') && !expanded.ends_with("/.");
                 let clean = expanded.trim_end_matches('/');
                 let clean = if clean.is_empty() { "/" } else { clean };
-                for dir in resolve_all(clean, cwds) {
+                let places = match kept {
+                    true => kept_places(clean, cwds),
+                    false => resolve_all(clean, cwds),
+                };
+                for dir in places {
                     let dir = dir.to_string_lossy().replace("/./", "/");
                     // A pattern's matches, each also where its links lead.
                     let found = match dir.contains(['*', '?', '[']) {

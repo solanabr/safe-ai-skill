@@ -1505,6 +1505,11 @@ impl Made {
         self.rests_of(path).into_iter().next().map(|made| made.rest)
     }
 
+    /// Whether the line makes a link at the absolute `path` itself.
+    pub(crate) fn makes_it(&self, path: &Path) -> bool {
+        self.links.made.iter().any(|made| made == path)
+    }
+
     /// The rest of the absolute `path` after the first part of it the line may make or point
     /// elsewhere ([`crate::gates::targets::Text::made_parts`]): one that is not there now where the
     /// line may make a link, a link the line makes or re-points, or in a pattern a part that may

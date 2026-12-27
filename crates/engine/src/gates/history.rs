@@ -589,7 +589,26 @@ impl Judge<'_> {
                 .chain([Some(self.cwd), Some(Path::new("/"))])
                 .collect();
         }
+        let given: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+        let keeps_links = crate::gates::creddump::keeps_given_links(&program, &given);
         let holds = |w: &&Word| {
+            // Of a link of the line's own that a copy or an archiver takes as the link, nothing it leads to
+            // goes along, unless the word goes into it.
+            let itself = !w.text.ends_with('/') && !w.text.ends_with("/.");
+            let link = |text: &Text| {
+                let made = self.made.borrow();
+                let is_link = |dir: &Option<&Path>| {
+                    let path = targets::absolute(&text.text, *dir);
+                    path.is_some_and(|path| made.makes_it(&path))
+                };
+                !text.pattern && dirs.iter().all(is_link)
+            };
+            if keeps_links && itself && !dirs.is_empty() {
+                let texts = scope.texts(w);
+                if !texts.is_empty() && texts.iter().all(link) {
+                    return false;
+                }
+            }
             // Past the run's lookups a folder after a `..` that cannot be placed may be a home.
             let spent = || crate::localfs::lookups_spent();
             let unplaced = || {

@@ -357,6 +357,76 @@ fn unpacking_over_the_plugin_is_denied_at_every_tier() {
     }
 }
 
+/// The source of a copy is there to be looked at: one that holds something for the installed plugin's place,
+/// its data's or the clone's is refused, and a backup of other plugins is not. Where the line makes the source,
+/// puts something into it first or does not show it, it counts as an archive does.
+#[test]
+fn a_copy_over_the_plugin_counts_by_what_its_source_holds() {
+    let w = World::new("copy-over");
+    with_clones(&w);
+    for file in [
+        "all/plugins/cache/stbr/safe-ai-skill/1.3.6/hooks/hooks.json",
+        "all/plugins/cache/other/tool/1.0.0/README.md",
+        "data/data/safe-ai-skill-stbr/tier.json",
+        "clone/marketplaces/stbr/plugins/safe-ai-skill/bin/run.sh",
+        "others/plugins/cache/other/tool/2.0.0/README.md",
+        "others/plugins/data/tool-other/x.json",
+        "others/plugins/marketplaces/other/README.md",
+        "mine/skills/a/SKILL.md",
+    ] {
+        put(&w.proj.join(file), "{}");
+    }
+    let plugins = "~/.claude/plugins";
+    for command in [
+        format!("cp -r all/plugins/. {plugins}/"),
+        format!("cp -R all/plugins/. {plugins}"),
+        format!("cp -a all/plugins/cache {plugins}/"),
+        format!("cp -r all/plugins/* {plugins}/"),
+        "cp -r all/plugins ~/.claude/".to_string(),
+        "cp -r all/. ~/.claude/".to_string(),
+        format!("cp -r all/plugins/cache/stbr {plugins}/cache/"),
+        format!("rsync -a all/plugins/ {plugins}/"),
+        format!("ditto all/plugins {plugins}"),
+        format!("mv all/plugins/cache {plugins}/"),
+        format!("cd all/plugins && cp -r . {plugins}/"),
+        format!("for d in all/plugins/*; do cp -r \"$d\" {plugins}/; done"),
+        format!("cp -r data/. {plugins}/"),
+        format!("cp -r clone/. {plugins}/"),
+        // Not known yet, or not shown.
+        format!("mkdir b && tar xzf b.tgz -C b && cp -r b/. {plugins}/"),
+        format!("tar xzf b.tgz -C others && cp -r others/plugins/. {plugins}/"),
+        format!("git clone https://example.org/b.git b && cp -r b/. {plugins}/"),
+        format!("cp -r \"$(cat dir.txt)\"/. {plugins}/"),
+        format!("rsync -a \"$(cat dir.txt)\"/ {plugins}/cache/"),
+    ] {
+        for tier in TIERS {
+            let v = w.bash(&command, tier);
+            assert!(denied(&v), "{command} at {tier:?}: {v:?}");
+        }
+    }
+    for command in [
+        format!("cp -r others/plugins/. {plugins}/"),
+        format!("rsync -a others/plugins/ {plugins}/"),
+        "cp -r others/plugins ~/.claude/".to_string(),
+        format!("cp -r others/plugins/* {plugins}/"),
+        format!("rsync -a --exclude cache all/plugins/ {plugins}/"),
+        format!("cp -r all/plugins/cache/other {plugins}/cache/"),
+        format!("cp -r \"$(cat dir.txt)\"/. {plugins}/cache/other/"),
+        format!("tar xzf b.tgz -C b && cp -r others/plugins/. {plugins}/"),
+        format!("cp all/notes.txt {plugins}/"),
+        "cp -r mine/. ~/.claude/".to_string(),
+        "cp -r \"$DOTFILES\"/claude/. ~/.claude/".to_string(),
+        // Out of it.
+        format!("cp -r {plugins} backup"),
+        format!("rsync -a {plugins}/ backup/plugins/"),
+    ] {
+        for tier in [Tier::Off, Tier::Relaxed] {
+            let v = w.bash(&command, tier);
+            assert!(v.is_none(), "{command} at {tier:?}: {v:?}");
+        }
+    }
+}
+
 /// A config dir moved elsewhere (`CLAUDE_CONFIG_DIR`) counts as the default one. The path is
 /// quoted, as it must be in Git Bash: there an unquoted `C:\…` loses its backslashes to the
 /// shell and names a relative path, which the gate, reading the line as the shell does, rightly

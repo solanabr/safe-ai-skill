@@ -7092,6 +7092,41 @@ fn fills_ours(path: &Path, surfaces: &[PathBuf], cwd: &Path, homes: &ConfigHomes
         })
 }
 
+/// The folders of the installed plugin in Claude Code's plugin cache, and those of its data.
+fn installed_places(homes: &ConfigHomes) -> Vec<PathBuf> {
+    let entries = |dir: PathBuf| {
+        let listed = crate::localfs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten();
+        listed.take(MAX_MARKETPLACES).map(|entry| entry.path())
+    };
+    let roots = homes.home.iter().map(|home| home.join(".claude"));
+    let mut out = Vec::new();
+    for root in roots.chain(homes.config_dir.clone()) {
+        let cached =
+            entries(root.join("plugins/cache")).map(|marketplace| marketplace.join(BINARY));
+        out.extend(cached.filter(|plugin| crate::localfs::exists(plugin)));
+        let ours = |dir: &PathBuf| {
+            let name = dir
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase());
+            name.is_some_and(|name| name.starts_with(BINARY))
+        };
+        out.extend(entries(root.join("plugins/data")).filter(ours));
+    }
+    out
+}
+
+/// Why a copy that puts something over `shown` is refused.
+fn copies_over_reason(shown: &str) -> String {
+    format!(
+        "safe-ai-skill tamper tripwire: this copies over `{shown}`, where the installed safe-ai-skill plugin or \
+         its data is, and may replace it; leave safe-ai-skill's folders out of the copy, or ask the user to \
+         make the change themselves."
+    )
+}
+
 /// Why a command that fills `folder` is refused.
 fn fills_reason(folder: &str) -> String {
     let shown: String = folder.chars().take(160).collect();
@@ -9217,6 +9252,12 @@ impl Places {
         self.steps_back.leaves_a_link(landed) || crate::localfs::lookups_spent()
     }
 
+    /// The file or folder `raw` names from where the line is by now, or where that is not known, each it may.
+    fn now_or_all(&self, raw: &str, homes: &ConfigHomes) -> Vec<PathBuf> {
+        let now = self.where_now(raw, homes).map(|path| vec![path]);
+        now.unwrap_or_else(|| self.resolve(raw, homes))
+    }
+
     /// [`Places::resolve`] and [`Places::where_now`] of `raw` for a command that runs in `folder`.
     fn resolve_in(
         &mut self,
@@ -10433,6 +10474,8 @@ fn decide_line_writes(
     };
     let mut touches: Vec<Touch> = Vec::new();
     let mut copies: Vec<folders::Copied> = Vec::new();
+    // The folders that the line unpacks or patches something into.
+    let mut filled: Vec<PathBuf> = Vec::new();
     let dots = folders::dotglob(&parsed.commands);
     let unseen = writes_unseen_text(parsed, command.contains("<<"));
     let texts = match named {
@@ -10486,13 +10529,25 @@ fn decide_line_writes(
         }
         for folder in filled_folders(&cmd) {
             // Where the line is by now, or each folder it may be in.
-            let now = places.where_now(&folder, homes).map(|path| vec![path]);
-            let paths = now.unwrap_or_else(|| places.resolve(&folder, homes));
+            let paths = places.now_or_all(&folder, homes);
             if paths
                 .iter()
                 .any(|path| fills_ours(path, &surfaces, cwd, homes))
             {
                 return Some(Verdict::Deny(fills_reason(&folder)));
+            }
+            filled.extend(paths);
+        }
+        // A folder of a name the line does not show, copied there.
+        let args = cmd.words.get(1..).unwrap_or_default();
+        let folders_too = folders::deep(&cmd) == Some(true);
+        let copy = copy_operands(&program, args).filter(|_| folders_too);
+        if let Some((dest, sources)) = copy {
+            let hidden = |source: &&Word| places.resolve(&source.text, homes).is_empty();
+            let into = || places.now_or_all(&dest.text, homes);
+            let ours = |path: &PathBuf| fills_ours(path, &surfaces, cwd, homes);
+            if sources.iter().any(hidden) && into().iter().any(ours) {
+                return Some(Verdict::Deny(fills_reason(&dest.text)));
             }
         }
         for raw in folders::unpacked(&cmd) {
@@ -10687,7 +10742,31 @@ fn decide_line_writes(
         crate::localfs::symlink_metadata(path).is_ok()
             || written.contains_key(&normalize_path(&path.to_string_lossy()))
     };
+    let installed = match copies.is_empty() {
+        true => Vec::new(),
+        false => installed_places(homes),
+    };
     for copy in &copies {
+        // What it puts over the installed plugin or its data, by what the source holds; or may put there,
+        // where the line makes the source or puts something into it first.
+        let lands = |place: &PathBuf| copy.brings(place, &there).is_some();
+        let from = copy.from();
+        let made = || {
+            filled
+                .iter()
+                .any(|f| f.starts_with(from) || from.starts_with(f))
+        };
+        let to_come = || !there(from) || made();
+        let over = installed.iter().find(|place| lands(place)).cloned();
+        let over = over.or_else(|| {
+            let to = copy.to().to_path_buf();
+            (fills_ours(&to, &surfaces, cwd, homes) && to_come()).then_some(to)
+        });
+        if let Some(place) = over {
+            return Some(Verdict::Deny(copies_over_reason(&shown_path(
+                &place, homes,
+            ))));
+        }
         for path in claude().chain(&surfaces) {
             if let Some(file) = copy.brings(path, &there) {
                 touches.push(Touch {
