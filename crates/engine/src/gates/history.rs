@@ -552,6 +552,8 @@ impl Judge<'_> {
         streams: Option<&Streams>,
         scope: &Scope,
     ) -> Option<String> {
+        let packs = crate::gates::secrets::packs_from_here(cmd);
+        let cmd = packs.as_ref().unwrap_or(cmd);
         let counts = counts(cmd);
         let mut redirected = streams
             .iter()

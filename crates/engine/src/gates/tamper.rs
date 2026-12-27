@@ -1684,6 +1684,8 @@ fn repository_names(cmd: &SimpleCommand) -> Vec<usize> {
 /// `-t`, or the last operand); where an unpacker writes (`tar -C`, `unzip -d`, `7z -o`); and where
 /// `git clone` checks out.
 fn folder_operands(cmd: &SimpleCommand) -> Vec<Word> {
+    let packs = crate::gates::secrets::packs_from_here(cmd);
+    let cmd = packs.as_ref().unwrap_or(cmd);
     let program = cmd.program();
     let args = cmd.words.get(1..).unwrap_or_default();
     let roots = crate::gates::history::tree_roots(&program, args);
@@ -1841,6 +1843,8 @@ fn into_folders(cmd: &SimpleCommand) -> Vec<(String, Option<Vec<String>>)> {
 /// spelled: what a recursive reader or an archiver takes ([`crate::gates::history::tree_roots`])
 /// and where an unpacker writes ([`unpack_targets`]).
 fn whole_folders(cmd: &SimpleCommand) -> Vec<String> {
+    let packs = crate::gates::secrets::packs_from_here(cmd);
+    let cmd = packs.as_ref().unwrap_or(cmd);
     let program = cmd.program();
     let args = cmd.words.get(1..).unwrap_or_default();
     let roots = crate::gates::history::tree_roots(&program, args).unwrap_or_default();

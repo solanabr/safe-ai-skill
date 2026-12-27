@@ -6755,6 +6755,8 @@ fn path_check(
     let _at = Judged::enter();
     for (c, cmd) in commands.iter().enumerate() {
         Judged::command(c);
+        let packs = secrets::packs_from_here(cmd);
+        let cmd = packs.as_ref().unwrap_or(cmd);
         let program = cmd.program();
         // CDPATH counts for a `cd` alone.
         let env = |name: &str| std::env::var(name).ok();
@@ -9994,7 +9996,7 @@ fn tree_hit(
 /// following at worst), also in the old style's first word (`tar czhf`); zip with -y or --symlinks; cp
 /// ([`cp_keeps_given`]) and rsync without -L, -k or a --copy-…links, which leaves a link out where it
 /// does not copy it. Every other one goes through it, at worst.
-fn keeps_given_links(program: &str, words: &[&str]) -> bool {
+pub(crate) fn keeps_given_links(program: &str, words: &[&str]) -> bool {
     let cluster = |w: &str, letters: &[char]| {
         let short = w.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
         short.is_some_and(|rest| rest.contains(letters))

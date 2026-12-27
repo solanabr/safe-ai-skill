@@ -1061,6 +1061,12 @@ fn decide_words(
     if tokens.is_empty() {
         return Ok(Decision::Defer);
     }
+    let packs = packs_from_here(&SimpleCommand {
+        words: tokens.iter().map(|t| Word::spelled(t)).collect(),
+        ..SimpleCommand::default()
+    });
+    let packs = packs.map(|cmd| cmd.words.into_iter().map(|w| w.text).collect::<Vec<_>>());
+    let tokens = packs.as_deref().unwrap_or(tokens);
 
     // `npx -c 'varlock printenv K'` / `--call`: the script is a command line of its own.
     if let Some(script) = runner_call_script(tokens) {
@@ -7543,6 +7549,56 @@ fn ditto_packs(words: &[&str]) -> Option<Packed> {
 /// The operands of `tar`, each after the directory it is in (`-C`): what it packs, or what it takes out.
 pub(crate) fn tar_operands(words: &[&str]) -> Vec<(String, String)> {
     tar_packs(words).map_or(Vec::new(), |packed| packed.files)
+}
+
+/// `cmd`, a `tar` that packs files from other folders than the one it runs in (`tar -czf o.tgz -C ~ projects`), as
+/// it reads without the `-C`: each file below the folder it is in (`~/projects`). `None` for any other command,
+/// and where the words do not say what goes in (`-T list.txt`).
+pub(crate) fn packs_from_here(cmd: &SimpleCommand) -> Option<SimpleCommand> {
+    let program = cmd.program();
+    let texts: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    if !matches!(program.as_str(), "tar" | "bsdtar" | "gtar")
+        || creddump::tar_does(texts.get(1..)?) != creddump::Tar::Packs
+    {
+        return None;
+    }
+    let packed = packed(&texts)?;
+    if packed.files.iter().all(|(dir, _)| dir.is_empty()) {
+        return None;
+    }
+    let mode = match creddump::keeps_given_links(&program, &texts[1..]) {
+        true => "-cf",
+        false => "-chf",
+    };
+    let archive = packed.archive.as_deref().unwrap_or("-");
+    let mut words = vec![
+        cmd.words[0].clone(),
+        Word::spelled(mode),
+        Word::spelled(archive),
+    ];
+    for (dir, file) in &packed.files {
+        let given = cmd.words.iter().find(|w| w.text == *file).cloned();
+        let given = given.unwrap_or_default();
+        let mut add = |text: String| {
+            words.push(Word {
+                dynamic: text.contains(['$', '`']),
+                quoted: false,
+                text,
+                ..given.clone()
+            });
+        };
+        // What an expansion gives may be a path from the root.
+        if dir.is_empty() || file.starts_with(['/', '~', '$', '`']) {
+            add(file.clone());
+        }
+        if !dir.is_empty() && !file.starts_with(['/', '~']) {
+            add(format!("{}/{file}", dir.trim_end_matches('/')));
+        }
+    }
+    Some(SimpleCommand {
+        words,
+        ..cmd.clone()
+    })
 }
 
 /// [`packed`] for tar, whose options can start without a `-` (`czf out.tgz dir`, [`unpack::tar_args`]).

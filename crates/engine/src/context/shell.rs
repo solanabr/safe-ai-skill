@@ -193,7 +193,7 @@ impl Word {
 }
 
 /// One simple command: program word first.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SimpleCommand {
     /// The words, with assignments, reserved words and wrappers stripped.
     pub words: Vec<Word>,
