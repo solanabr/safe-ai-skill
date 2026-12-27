@@ -403,6 +403,7 @@ fn verdicts(
             add(recovered_verdict(command, cwd, policy, dir));
             add(line_values_verdict(command, cwd, policy, dir));
             add(called_verdict(command, cwd, policy));
+            add(opened_verdict(command, cwd, policy));
         }
         Level::Flat => add(encoded_at_tier(command, tier)),
         Level::Inner => {}
@@ -516,6 +517,24 @@ fn called_verdict(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdict>
     match verdict? {
         Verdict::Ask(reason) => Some(Verdict::Ask(read.as_written(&reason, command))),
         Verdict::Deny(reason) => Some(Verdict::Deny(read.as_written(&reason, command))),
+        other => Some(other),
+    }
+}
+
+/// What both Bash hooks give `command` with the calls in the scripts it hands a shell read
+/// ([`calls::scripts::opened`]): `export -f del; find ~ -exec bash -c 'del "$1"' _ {} \;`. Beside the verdict on the
+/// line itself.
+fn opened_verdict(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdict> {
+    if CALLS_READ.get() {
+        return None;
+    }
+    let opened = calls::scripts::opened(command)?;
+    CALLS_READ.set(true);
+    let verdict = bash::ranfiles::both_hooks(&opened.text, cwd, policy);
+    CALLS_READ.set(false);
+    match verdict? {
+        Verdict::Ask(reason) => Some(Verdict::Ask(opened.as_written(&reason, command))),
+        Verdict::Deny(reason) => Some(Verdict::Deny(opened.as_written(&reason, command))),
         other => Some(other),
     }
 }

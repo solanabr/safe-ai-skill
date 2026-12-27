@@ -16,6 +16,8 @@ use std::ops::Range;
 
 use crate::gates::secretpath::expansion_at;
 
+pub mod scripts;
+
 /// A line whose calls are read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
