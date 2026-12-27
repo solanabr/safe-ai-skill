@@ -1021,12 +1021,16 @@ impl Judge<'_> {
             if t.contains(char::is_whitespace) {
                 return runs(call) && self.line(&shell::parse(t), scope.clone()).is_some();
             }
+            let address = file_address(t);
+            let t = address.unwrap_or(t);
             // `homedir() + '/.zsh_history'`, `f"{home}/.zsh_history"`.
             let end = t.rsplit('}').next().unwrap_or(t).trim_start_matches('/');
             let joined =
                 end.starts_with('.') && (names_home(code) || (perl && code.contains("$HOME")));
             let filled = opens_found && fills_in(call);
-            (filled || (named(t) && reads(call)))
+            // `fetch('file:///home/u/.zsh_history')`
+            let fetched = address.is_some() && call.name.contains("fetch");
+            (filled || (named(t) && (fetched || reads(call))))
                 && (is(t, filled) || (joined && is(&format!("{home}/{end}"), filled)))
         });
         found.map(|(text, _)| text)
@@ -1341,6 +1345,14 @@ fn may_match_history(pattern: &str) -> bool {
     names.any(|name| last.matches(name))
 }
 
+/// The path of `text`, a `file:` address (`file://localhost/home/u/.zsh_history`).
+fn file_address(text: &str) -> Option<&str> {
+    let (scheme, rest) = text.split_once(':')?;
+    scheme
+        .eq_ignore_ascii_case("file")
+        .then(|| crate::localfs::file_address_path(rest))
+}
+
 /// The words of `text` a path may hide in: the whole, the part after `=` or `@` and those around `:`
 /// (`--file=~/.zsh_history`, `-F f=@$HOME/.zsh_history`, `-v ~/.zsh_history:/h`).
 fn pieces(text: &str) -> Vec<&str> {
@@ -1351,7 +1363,7 @@ fn pieces(text: &str) -> Vec<&str> {
         let value = value.strip_prefix('@').unwrap_or(value);
         out.push(value);
         if let Some((before, after)) = value.split_once(':') {
-            out.extend([before, after]);
+            out.extend([before, file_address(value).unwrap_or(after)]);
         }
     }
     out.retain(|piece| !piece.is_empty());

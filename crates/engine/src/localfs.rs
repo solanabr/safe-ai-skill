@@ -2054,7 +2054,34 @@ fn unc<'a>(mut parts: impl Iterator<Item = &'a str>, computer: Option<&str>) -> 
     Share::Unc(format!("{host}\\{share}"))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))] // Unit-tested everywhere, used on Windows.
+/// The path a `file:` address names, `rest` what follows its scheme: `/home/u/x` of
+/// `//localhost/home/u/x`. curl, wget, git and the calls of Python and Node open it on this machine, whatever host
+/// stands there, or refuse the address; on Windows another machine's name is a share, which stays.
+pub(crate) fn file_address_path(rest: &str) -> &str {
+    let computer = cfg!(windows).then(|| std::env::var("COMPUTERNAME").ok());
+    file_address_path_on(rest, cfg!(windows), computer.flatten().as_deref())
+}
+
+/// [`file_address_path`] as it reads on Windows (`windows`) or elsewhere, so a test on any system reaches both.
+fn file_address_path_on<'a>(rest: &'a str, windows: bool, computer: Option<&str>) -> &'a str {
+    let Some(from_host) = rest.strip_prefix("//") else {
+        return rest;
+    };
+    // `~` is the home as the reader of code spells it, and an expansion may be the path.
+    if from_host.starts_with('~') {
+        return from_host;
+    }
+    let Some(end) = from_host.find(['/', '$', '`']).filter(|end| *end > 0) else {
+        return rest;
+    };
+    let (host, path) = from_host.split_at(end);
+    let host = host.to_lowercase();
+    match windows && (host.starts_with("wsl") || !is_this_machine(&host, computer)) {
+        true => rest,
+        false => path,
+    }
+}
+
 fn is_this_machine(host: &str, computer: Option<&str>) -> bool {
     matches!(
         host,
@@ -2575,6 +2602,29 @@ mod tests {
             assert!(last_part(walked).is_none(), "{walked}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_address_names_a_path_on_this_machine() {
+        for host in ["localhost", "LocalHost", "127.0.0.1", "[::1]", "box"] {
+            for (path, end) in [("/home/u/x", "/home/u/x"), ("$HOME/x", "$HOME/x")] {
+                let rest = format!("//{host}{path}");
+                assert_eq!(file_address_path_on(&rest, false, None), end, "{rest}");
+                assert_eq!(
+                    file_address_path_on(&rest, true, Some("BOX")),
+                    end,
+                    "{rest}"
+                );
+            }
+        }
+        assert_eq!(file_address_path_on("//~/x", false, None), "~/x");
+        // No host, no path, and another machine's share on Windows.
+        for rest in ["///home/u/x", "/home/u/x", "//localhost", "//$HOME/x", ""] {
+            assert_eq!(file_address_path_on(rest, false, None), rest);
+        }
+        for rest in ["//server/share/x", "//wsl.localhost/Ubuntu/x"] {
+            assert_eq!(file_address_path_on(rest, true, Some("box")), rest);
+        }
     }
 
     /// A folder with brackets in its name is found by that name, below a wildcard-free start.

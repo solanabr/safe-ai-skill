@@ -5468,6 +5468,11 @@ fn scan_code(
         if has_text && is_in_sentence(before, after) || paths.iter().any(|p| p.contains(&start)) {
             continue;
         }
+        // `urlopen('file://localhost/home/u/x')`
+        let scheme = before.len().checked_sub(5).and_then(|at| before.get(at..));
+        if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+            keep_path(crate::localfs::file_address_path(token), cwd, seen)?;
+        }
         let in_code = members
             && mentions_env(token)
             && !strings.get_or_insert_with(|| string_bytes(&code))[start];
@@ -8466,26 +8471,28 @@ fn ends_web_scheme(word: &str, i: usize) -> bool {
         })
 }
 
-/// Whether the `:` at `i` ends the scheme of an address other than `file`: a host follows, or a path
-/// from the root of one (`s3://bucket/x`, `box://srv/x`), and never a network share of this machine,
-/// which is how Windows would read its `//`.
-fn ends_scheme(word: &str, i: usize) -> bool {
-    let Some(host) = word[i..].strip_prefix("://") else {
-        return false;
-    };
+/// Where the piece of `word` after the `=` or `:` at `i` starts. After the scheme of an address other than
+/// `file` comes a host, or a path from the root of one (`s3://bucket/x`, `box://srv/x`), and never a network
+/// share of this machine, which is how Windows would read its `//`: the piece keeps one `/`. A `file`
+/// address is its path ([`crate::localfs::file_address_path`]), and its rest as spelled counts too ([`pieces`]).
+fn piece_start(word: &str, i: usize) -> usize {
+    let rest = &word[i + 1..];
+    if !word[i..].starts_with("://") {
+        return i + 1;
+    }
     let before = word[..i].trim_end_matches(|c: char| c.is_ascii_alphanumeric());
     let scheme = &word[before.len()..i];
-    !host.starts_with('/')
-        && scheme.len() > 1
-        && !scheme.eq_ignore_ascii_case("file")
-        && !before.ends_with(['/', '\\'])
+    if scheme.eq_ignore_ascii_case("file") {
+        return word.len() - crate::localfs::file_address_path(rest).len();
+    }
+    let address = !rest.starts_with("///") && scheme.len() > 1 && !before.ends_with(['/', '\\']);
+    i + 1 + usize::from(address)
 }
 
-/// The path pieces of a word: the whole word and what follows `=` or `:` in it, or the items
-/// between them in a long list (`/a/bin:/b/bin:…`, the text of a program). What follows the scheme
-/// of an address keeps one `/` ([`ends_scheme`]).
+/// The path pieces of a word: the whole word and what follows `=` or `:` in it ([`piece_start`]), or
+/// the items between them in a long list (`/a/bin:/b/bin:…`, the text of a program).
 fn pieces(word: &str) -> Vec<&str> {
-    let start = |i: usize| i + 1 + usize::from(ends_scheme(word, i));
+    let start = |i: usize| piece_start(word, i);
     // `C:\x` keeps its drive.
     let marks = |mark: char| {
         word.match_indices(mark)
@@ -8496,12 +8503,22 @@ fn pieces(word: &str) -> Vec<&str> {
     if marks('=').chain(marks(':')).take(MAX_MARKS + 1).count() > MAX_MARKS {
         let mut from = 0;
         for (i, _) in word.match_indices(['=', ':']) {
+            // Past the host of an address, which may hold a `:` (`[::1]`).
+            if i < from {
+                continue;
+            }
             out.push(&word[from..i]);
             from = start(i);
         }
         out.push(&word[from..]);
     } else {
-        out.extend(marks('=').chain(marks(':')).map(|i| &word[start(i)..]));
+        for i in marks('=').chain(marks(':')) {
+            out.push(&word[start(i)..]);
+            // `file://localhost/x` is `/x`, and as spelled what it was read as before.
+            if start(i) > i + 2 {
+                out.push(&word[i + 1..]);
+            }
+        }
     }
     out.retain(|piece| !piece.is_empty());
     out
@@ -11377,12 +11394,16 @@ mod tests {
             ("git+ssh://$HOST/x.git", "/$HOST/x.git"),
             ("box://srv/x", "/srv/x"),
             ("box:/srv/x", "/srv/x"),
-            ("file://server/x", "//server/x"),
             ("/a://server/x", "//server/x"),
             ("--at=//server/x", "//server/x"),
         ] {
             assert_eq!(pieces(word).last(), Some(&after), "{word}");
         }
+        assert_eq!(
+            pieces("file://localhost/x"),
+            ["file://localhost/x", "/x", "//localhost/x"]
+        );
+        assert!(pieces("--url=FILE://[::1]/x").contains(&"/x"));
         let long = "https://$HOST/?a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9";
         assert_eq!(pieces(long)[1..4], ["https", "/$HOST/?a", "1&b"]);
         assert!(credpaths::is_credential_pattern(Path::new("//*")));
