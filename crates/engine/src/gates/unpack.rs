@@ -1882,7 +1882,9 @@ mod tests {
                     false => Vec::new(),
                 };
                 let data = zip(host, &entries);
-                assert_eq!(read("host.zip", &data, by), (want, true), "{host} {by:?}");
+                // A name of its own: what is known of a file goes by its size and time.
+                let name = format!("host-{host}.zip");
+                assert_eq!(read(&name, &data, by), (want, true), "{host} {by:?}");
             }
         }
         assert_eq!(

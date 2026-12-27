@@ -507,7 +507,9 @@ fn node_methods(code: &str, at: usize) -> Vec<Local<'_>> {
         return out;
     };
     let mut from = open + 1;
-    while let Some(open) = code[from..end].find('(').map(|open| from + open) {
+    // A quote in a comment may end the class too early: a method may then end after it.
+    let next = |from: usize| Some(from + code.get(from..end)?.find('(')?);
+    while let Some(open) = next(from) {
         let name = &code[code[..open].trim_end_matches(word).len()..open];
         let Some(close) = matching(code, open).filter(|close| *close < end) else {
             break;

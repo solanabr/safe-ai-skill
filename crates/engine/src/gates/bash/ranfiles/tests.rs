@@ -2053,6 +2053,20 @@ fn a_call_of_the_codes_own_function_starts_what_its_body_starts() {
     }
 }
 
+/// A quote in a comment or a pattern hides where a class ends: its methods are read as far as they go.
+#[test]
+fn a_class_whose_end_is_hidden_is_read_as_far_as_it_goes() {
+    for code in [
+        "class A {\n  // it's\n  a() { x('}'); }\n  b(c) { require('child_process').execSync(c); }\n}\nnew A().b('ls');",
+        "class A { a() { return /'/; } b() { return '}'; } }\nb();",
+        "class A { a(",
+        "class A { é() { it's } } (",
+        "class A {} class",
+    ] {
+        super::programs::started(code, super::Tongue::Node);
+    }
+}
+
 /// A shell script's logical lines are named by the line each begins on.
 #[test]
 fn a_shell_scripts_lines_are_named_by_the_line_each_begins_on() {

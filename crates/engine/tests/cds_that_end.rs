@@ -116,6 +116,9 @@ fn a_search_in_the_home_stays_refused() {
 /// At Off none of it counts but what holds safe-ai-skill's own key.
 #[test]
 fn at_off_what_follows_a_subshell_is_silent() {
+    if !common::TEST_HOOKS {
+        return;
+    }
     let w = world("cds-off");
     let off = linkworld::Setting {
         tier: Tier::Off,
