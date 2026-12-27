@@ -1194,10 +1194,9 @@ fn both_hooks(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
     if bash::over_work_cap(line) {
         return decided(bash::over_cap(policy).0);
     }
-    let data = crate::datadir::data_dir_with_cwd(Some(dir))
-        .unwrap_or_else(|_| crate::datadir::unresolved());
+    let data = policy.data_dir();
     let tier = policy.tier();
-    let ctx = crate::context::Context::build_gated(line, dir, None, policy.solana());
+    let ctx = crate::context::Context::build_gated(line, dir, Some(&data), policy.solana());
     let read = crate::gate::GateMeta::new(Scope::SecretRead, true);
     let secret = secrets::decide(line, dir, policy);
     let (secret, _) = bash::with_indirection_prefilter(secret, read, line, dir, &data, policy);
@@ -1677,7 +1676,8 @@ fn mainnet_action(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     if text.len() > MAX_JUDGED_BYTES {
         return None;
     }
-    let ctx = crate::context::Context::build_gated(&text, dir, None, true);
+    let data = typed.data_dir();
+    let ctx = crate::context::Context::build_gated(&text, dir, Some(&data), true);
     let (decision, meta) = super::decide(&text, &ctx, typed);
     let on_chain = matches!(
         meta.scope,

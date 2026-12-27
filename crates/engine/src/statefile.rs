@@ -753,6 +753,8 @@ impl FileLock {
     ) -> Result<FileLock, EngineError> {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::datadir::assert_not_the_accounts(dir);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -786,6 +788,8 @@ impl FileLock {
         name: &str,
         wait: std::time::Duration,
     ) -> Result<FileLock, EngineError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::datadir::assert_not_the_accounts(dir);
         let path = dir.join(name);
         let deadline = std::time::Instant::now() + wait;
         loop {
@@ -919,6 +923,8 @@ pub(crate) fn open_new_private(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// `create_dir_all` with mode 0700 on unix for the dirs it creates.
 pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::datadir::assert_not_the_accounts(dir);
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

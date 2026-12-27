@@ -154,6 +154,9 @@ pub struct Policy {
     /// Scan dirs the project overlay added, confined on disk by [`Policy::load`].
     #[serde(skip)]
     project_scan_dirs: Vec<String>,
+    /// The data dir [`load_runtime`] read the tier from ([`Policy::data_dir`]).
+    #[serde(skip)]
+    data: Option<DataDir>,
 }
 
 /// Network gating policy.
@@ -455,6 +458,7 @@ impl Default for Policy {
             repo_solana: false,
             runtime: TierContext::default(),
             project_scan_dirs: Vec::new(),
+            data: None,
         }
     }
 }
@@ -517,6 +521,7 @@ pub fn load_runtime(
         strict: headless && crate::headless::unproven(),
         outside: false,
     };
+    policy.data = Some(dir.clone());
     (policy, resolution)
 }
 
@@ -604,6 +609,14 @@ pub fn base() -> Policy {
 }
 
 impl Policy {
+    /// The data dir of the session this policy is for: where a gate that judges another command on
+    /// the way (what a script starts) finds the spend ledger and the pack records the typed one is
+    /// judged by. A policy loaded without one ([`Policy::load`], a test's own) has the
+    /// [`crate::datadir::unresolved`] dir: nothing is stored, and the spend caps count as used up.
+    pub fn data_dir(&self) -> DataDir {
+        self.data.clone().unwrap_or_else(crate::datadir::unresolved)
+    }
+
     /// Load the base policy with the overlay in `dir` (the session's: [`load_runtime`]).
     ///
     /// Order: parse `${CLAUDE_PLUGIN_ROOT}/policy/default.policy.yaml` if present, else the
@@ -765,6 +778,7 @@ impl Policy {
             repo_solana: false,
             runtime: TierContext::default(),
             project_scan_dirs: Vec::new(),
+            data: None,
         }
     }
 
@@ -1089,6 +1103,27 @@ mod tests {
         let p = Policy::load(&dir);
         assert_eq!(p.spend.per_tx_sol_max, 0.1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_policy_keeps_the_data_dir_it_is_loaded_with_and_has_nothing_to_spend_without_one() {
+        use crate::context::Network;
+        use crate::gate::Verdict;
+        let at = std::env::temp_dir().join(format!("safe_ai_skill_kept_{}", std::process::id()));
+        fs::create_dir_all(&at).unwrap();
+        let dir = DataDir {
+            path: at.join("state"),
+            trusted: false,
+        };
+        let (policy, _) = load_runtime(&at, &dir, &|_| None, SandboxState::Off, false);
+        assert_eq!(policy.data_dir(), dir);
+        let _ = fs::remove_dir_all(&at);
+
+        let alone = Policy::default();
+        assert!(alone.data_dir().is_unresolved());
+        let ledger = crate::spend::SpendLedger::load(&alone.data_dir().path);
+        let verdict = crate::spend::verdict(0.001, &ledger, &alone, Network::Devnet);
+        assert!(matches!(verdict, Verdict::Ask(_)), "{verdict:?}");
     }
 
     #[test]

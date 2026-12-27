@@ -309,6 +309,24 @@ fn test_trusted() -> bool {
     false
 }
 
+/// Test builds only: a test that stores state in the account's own data dir (under
+/// `~/.claude/plugins/data`, or the default standalone one) fails here, by name. What it leaves there is
+/// reported by every session start after it, a developer's own included. A run of the binary gets
+/// its dir from `CLAUDE_PLUGIN_DATA`, a gate called as a function from its caller.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn assert_not_the_accounts(dir: &Path) {
+    let env = Env {
+        passwd_home: passwd_home(),
+        ..Env::default()
+    };
+    let own = [env.home_root(), env.passwd_standalone()];
+    assert!(
+        !own.iter().flatten().any(|root| dir.starts_with(root)),
+        "a test stores state in the account's own data dir, {}; give the run one of its own",
+        dir.display()
+    );
+}
+
 /// The `test-hooks` override read by [`test_trusted`].
 pub const TEST_TRUST_ENV: &str = "SAFE_AI_SKILL_TEST_TRUST_DATA_DIR";
 
@@ -1126,6 +1144,26 @@ mod tests {
         assert!(!d.trusted);
         assert!(std::fs::create_dir_all(d.path.join("x")).is_err());
         assert!(std::fs::read(d.path.join("grants.json")).is_err());
+    }
+
+    #[test]
+    fn state_in_the_accounts_own_data_dir_fails_the_test_that_stores_it() {
+        let home = passwd_home().unwrap();
+        let plugin = home.join(".claude").join("plugins").join("data");
+        let standalone = data_root_under(&home).join(STANDALONE_NAME);
+        let refused = |dir: PathBuf| {
+            std::panic::catch_unwind(|| crate::statefile::create_dir_private(&dir)).is_err()
+        };
+        for dir in [
+            plugin.join("safe-ai-skill-stbr"),
+            standalone.clone(),
+            standalone.join("sessions"),
+        ] {
+            assert!(refused(dir.clone()), "{}", dir.display());
+        }
+        let own = std::env::temp_dir().join(format!("sas-own-data-{}", std::process::id()));
+        assert!(!refused(own.clone()));
+        std::fs::remove_dir(own).unwrap();
     }
 
     #[cfg(unix)]
