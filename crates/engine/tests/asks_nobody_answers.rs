@@ -1,7 +1,8 @@
 //! `permissions.denyInsteadOfPrompting` in the user's Claude Code settings denies what would wait on a
 //! prompt, so nobody sees a question the hooks ask. There each ask is a refusal with its own reason,
 //! which the user is told of like any other. A project cannot set it, and without it nothing changes.
-//! Managed settings are in `headless.rs`'s own tests: their place is the system's.
+//! Managed settings are the machine's: a test build reads the file a test names instead, and how they are
+//! merged is in `headless.rs`'s own tests.
 
 mod common;
 
@@ -139,6 +140,23 @@ fn an_ask_of_each_tool_is_a_refusal_with_its_reason() {
     let call = world.call("Bash", &json!({"command": "ls -la"}));
     let run = world.hook(&["gate-bash-secrets"]).stdin(call.to_string());
     assert_eq!(decision_label(&run.run()), "");
+}
+
+/// Managed settings set it as well, and a test reads none but its own: neither the machine's managed file
+/// nor the account's settings decide what a test sees.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn managed_settings_count_and_the_accounts_own_are_not_read() {
+    let world = World::new("na-managed");
+    let managed = world.home.join("managed-settings.json");
+    std::fs::write(&managed, set_to(json!(true))).unwrap();
+    let managed = managed.to_str().unwrap();
+    let named = safe_ai_skill::sandbox::TEST_MANAGED_ENV;
+    let refused = world.answers(|run| run.env(named, managed));
+    assert_eq!(labels(&refused), ["deny"; 6], "{refused:?}");
+    // An empty `CLAUDE_CONFIG_DIR` is none: Claude Code then reads the account's own settings.
+    let asked = world.answers(|run| run.env("CLAUDE_CONFIG_DIR", ""));
+    assert_eq!(labels(&asked), ["ask"; 6], "{asked:?}");
 }
 
 #[test]

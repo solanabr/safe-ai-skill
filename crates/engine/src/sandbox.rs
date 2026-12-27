@@ -33,6 +33,24 @@ pub(crate) const MANAGED_SETTINGS: [&str; 2] = [
     "/etc/claude-code/managed-settings.json",
 ];
 
+/// Whether this is a build for tests: it reads none of the settings of the account and the machine it runs
+/// on, which are the developer's own.
+pub(crate) const TEST_BUILD: bool = cfg!(any(test, feature = "test-hooks"));
+
+/// Names the one managed settings file a [`TEST_BUILD`] reads.
+pub const TEST_MANAGED_ENV: &str = "SAFE_AI_SKILL_TEST_MANAGED_SETTINGS";
+
+/// The managed settings files to read: [`MANAGED_SETTINGS`], in a [`TEST_BUILD`] what a test gives it.
+pub(crate) fn managed_settings() -> Vec<PathBuf> {
+    match TEST_BUILD {
+        true => std::env::var_os(TEST_MANAGED_ENV)
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+        false => MANAGED_SETTINGS.iter().map(PathBuf::from).collect(),
+    }
+}
+
 /// What Claude Code's sandbox runs on Linux and WSL2, as `(program, package)`: `bwrap` isolates
 /// the command, `socat` carries its network traffic to the proxy.
 const LINUX_PROGRAMS: [(&str, &str); 2] = [("bwrap", "bubblewrap"), ("socat", "socat")];
@@ -229,10 +247,7 @@ pub fn deciding(files: &[PathBuf]) -> Option<(PathBuf, bool)> {
 
 /// The settings files, highest precedence first.
 pub fn settings_files(root: &Path) -> Vec<PathBuf> {
-    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    settings_files_with(root, config_dir, crate::datadir::passwd_home())
+    files_with_user(root, user_settings(), crate::datadir::passwd_home())
 }
 
 /// [`settings_files`] with the user scope given: `config_dir` (`$CLAUDE_CONFIG_DIR`) replaces
@@ -243,7 +258,16 @@ pub fn settings_files_with(
     passwd_home: Option<PathBuf>,
 ) -> Vec<PathBuf> {
     let user = user_settings_with(config_dir, passwd_home.clone());
-    let mut files: Vec<PathBuf> = MANAGED_SETTINGS.iter().map(PathBuf::from).collect();
+    files_with_user(root, user, passwd_home)
+}
+
+/// The settings files, highest precedence first, with `user` as the user's.
+fn files_with_user(
+    root: &Path,
+    user: Option<PathBuf>,
+    passwd_home: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut files = managed_settings();
     // In a linked worktree the local file is the main checkout's; one beside the project's own
     // settings is read after it.
     let local = crate::firewall::target::locate(root, passwd_home.as_deref()).settings;
@@ -255,10 +279,12 @@ pub fn settings_files_with(
     files
 }
 
-/// The user's settings file.
+/// The user's settings file. In a [`TEST_BUILD`] the one below `$CLAUDE_CONFIG_DIR` alone, which a test sets.
 pub fn user_settings() -> Option<PathBuf> {
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
-    user_settings_with(config_dir.map(PathBuf::from), crate::datadir::passwd_home())
+    let home = || crate::datadir::passwd_home();
+    let home = (!TEST_BUILD).then(home).flatten();
+    user_settings_with(config_dir.map(PathBuf::from), home)
 }
 
 fn user_settings_with(
@@ -329,8 +355,8 @@ pub fn missing_dependencies() -> Option<Missing> {
 /// Claude Code then runs that one, wherever it is.
 fn managed_binary(program: &str) -> bool {
     let key = format!("{program}Path");
-    MANAGED_SETTINGS.iter().any(|file| {
-        crate::policy::tier::read_bounded(Path::new(file), MAX_SETTINGS_BYTES)
+    managed_settings().iter().any(|file| {
+        crate::policy::tier::read_bounded(file, MAX_SETTINGS_BYTES)
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .is_some_and(|v| v["sandbox"][&key].is_string())
     })
@@ -466,6 +492,9 @@ mod tests {
         let files = settings_files_with(root, Some(cfg.clone()), Some(passwd.clone()));
         assert_eq!(files.last(), Some(&cfg.join("settings.json")));
         assert!(!files.contains(&passwd.join(".claude/settings.json")));
-        assert_eq!(settings_files_with(root, None, None).len(), 4);
+        // With neither, the project's alone: a test reads none of the machine's managed files.
+        let project =
+            ["settings.local.json", "settings.json"].map(|f| root.join(".claude").join(f));
+        assert_eq!(settings_files_with(root, None, None), project);
     }
 }

@@ -439,7 +439,7 @@ fn permission_answer(
         .as_ref()
         .is_some_and(|v| !v["hookSpecificOutput"]["decision"].is_null());
     match class {
-        Class::HardGuard { reason, .. } if !denied && headless::prompts_denied() => {
+        Class::HardGuard { reason, .. } if !denied && prompts_denied() => {
             Some(permreq::deny(headless::unanswered(reason)))
         }
         _ => out,
@@ -897,11 +897,20 @@ fn refuse_unread(make: impl FnOnce(Tier) -> Decision, input: &HookInput, raw: &[
 /// ([`headless::prompts_denied`]).
 fn settle(decision: Decision, headless: bool) -> Decision {
     match headless::apply(decision, headless) {
-        Decision::Ask { reason } if headless::prompts_denied() => Decision::Deny {
+        Decision::Ask { reason } if prompts_denied() => Decision::Deny {
             reason: headless::unanswered(&reason),
         },
         decision => decision,
     }
+}
+
+/// [`headless::prompts_denied`]. A unit test says itself whether they are: this program is built with the
+/// library as it ships, which reads the settings of the account the test runs under.
+fn prompts_denied() -> bool {
+    #[cfg(test)]
+    return tests::PROMPTS_DENIED.get();
+    #[cfg(not(test))]
+    headless::prompts_denied()
 }
 
 /// Emit a PreToolUse gate's decision, with what the person is told of a deny
@@ -4994,6 +5003,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir.path);
     }
 
+    thread_local! {
+        /// What [`prompts_denied`] says to the test on this thread.
+        pub(super) static PROMPTS_DENIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn permission_fallback_answers_the_permission_request() {
         let set_mode = |mode: Option<&str>| {
@@ -5020,6 +5034,11 @@ mod tests {
             let note = out.as_ref().unwrap()["systemMessage"].as_str().unwrap();
             assert!(note.contains("did not finish"), "{note}");
         }
+        // Where Claude Code's settings deny the prompt, nobody sees it: the request is denied.
+        PROMPTS_DENIED.set(true);
+        let out = permission_fallback(DEADLINE_REASON);
+        assert_eq!(behavior(&out).as_deref(), Some("deny"), "{out:?}");
+        PROMPTS_DENIED.set(false);
         // A deny the gate already rendered is the answer.
         let deny =
             serde_json::json!({ "hookSpecificOutput": { "decision": { "behavior": "deny" } } });
@@ -5034,6 +5053,10 @@ mod tests {
         // The fallback is an ask, which headless (CI sets `CI`) turns into a deny.
         let fallback = if headless::detect() { "deny" } else { "ask" };
         assert_eq!(deadline_decision("r").label(), fallback);
+        // And so do Claude Code's settings that deny what would wait on a prompt.
+        PROMPTS_DENIED.set(true);
+        assert_eq!(deadline_decision("r").label(), "deny");
+        PROMPTS_DENIED.set(false);
         record_decision(&Decision::Allow);
         assert_eq!(deadline_decision("r").label(), fallback);
         record_decision(&Decision::Deny {

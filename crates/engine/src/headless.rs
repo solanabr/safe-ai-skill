@@ -903,14 +903,14 @@ pub fn unanswered(reason: &str) -> String {
 /// console sets. The files are read once per hook, and only for one that is about to ask.
 pub fn prompts_denied() -> bool {
     static DENIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Another client has settings of its own. The unit tests read none of the account's.
-    if cfg!(test) || crate::adapt::is_foreign() || crate::grok::running_under() {
+    // Another client has settings of its own.
+    if crate::adapt::is_foreign() || crate::grok::running_under() {
         return false;
     }
     *DENIED.get_or_init(|| {
         let user = crate::sandbox::user_settings();
-        let managed = crate::sandbox::MANAGED_SETTINGS.iter().map(PathBuf::from);
-        let managed: Vec<PathBuf> = managed.chain([PathBuf::from(WINDOWS_MANAGED)]).collect();
+        let mut managed = crate::sandbox::managed_settings();
+        managed.extend((!crate::sandbox::TEST_BUILD).then(|| PathBuf::from(WINDOWS_MANAGED)));
         denies_prompts(user.as_deref(), &managed)
     })
 }

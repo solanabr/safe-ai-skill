@@ -1095,9 +1095,9 @@ fn warnings(t: &Target, tier: Tier, missing: Option<&Missing>) -> Vec<String> {
 }
 
 fn managed_sandbox_off() -> bool {
-    crate::sandbox::MANAGED_SETTINGS
+    crate::sandbox::managed_settings()
         .iter()
-        .filter_map(|p| target::read_settings(Path::new(p)).ok().flatten())
+        .filter_map(|p| target::read_settings(p).ok().flatten())
         .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
         .any(|v| v["sandbox"]["enabled"] == Value::Bool(false))
 }
