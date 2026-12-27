@@ -6658,7 +6658,7 @@ fn path_reason(what: &str, matched: Matched) -> String {
 
 /// Whether `cmd` reads metadata only ([`METADATA`]). `file -f`, `du --files0-from` and `tree --fromfile` read a
 /// list of names from a file, and show its lines when they are none.
-fn is_metadata(cmd: &SimpleCommand) -> bool {
+pub(crate) fn is_metadata(cmd: &SimpleCommand) -> bool {
     let program = cmd.program();
     let reads: &[&str] = match program.as_str() {
         "file" => &["-f", "--files-from"],

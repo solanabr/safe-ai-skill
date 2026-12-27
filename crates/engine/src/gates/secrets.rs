@@ -7959,6 +7959,8 @@ fn carried_secret(
     let env_values = || values.get_or_init(|| crate::env::values::load(cwd));
     let mut spelled_out = true;
     let mut uploads = Vec::new();
+    // The files the requests send, where the line spells out each of them.
+    let mut sent_files = Some(Vec::new());
     for request in &line.requests {
         let words = line.expanded(&request.cmd.words);
         let texts: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
@@ -7986,10 +7988,14 @@ fn carried_secret(
         // fill from a command or a file.
         let words = words.iter().map(|w| (&w.text, w.dynamic));
         let texts = sent.texts.iter().map(|(text, expands)| (text, *expands));
-        spelled_out &= sent.files.is_empty()
-            && !words
-                .chain(texts)
-                .any(|(text, expands)| line.takes_output(text, expands));
+        let takes = words
+            .chain(texts)
+            .any(|(text, expands)| line.takes_output(text, expands));
+        spelled_out &= sent.files.is_empty() && !takes;
+        match sent_files.as_mut().filter(|_| !takes) {
+            Some(files) => files.extend(sent.files.iter().cloned()),
+            None => sent_files = None,
+        }
         if line.is_exhausted() {
             return Some(UNREAD.to_string());
         }
@@ -7997,7 +8003,47 @@ fn carried_secret(
     if spelled_out {
         return None;
     }
-    line_carries(&parsed, &around, cwd, &uploads)
+    // Whether the copies on the line stay beside what it sends.
+    let beside = sent_files.is_some_and(|files| {
+        let mut others = line.others.iter();
+        !files.is_empty() && others.all(|cmd| leaves_alone(cmd, line, &files, cwd))
+    });
+    line_carries(&parsed, &around, cwd, &uploads, beside)
+}
+
+/// Whether `cmd`, on a line that sends `files`, gives none of them another content: it deletes, reads metadata only,
+/// or copies one file under a name that nothing else on the line has (`cp .env backup/ && curl -T README.md …`). A
+/// copy that is sent itself, or that another command takes up, asks or is refused as before.
+fn leaves_alone(cmd: &SimpleCommand, line: &Line, files: &[String], cwd: &Path) -> bool {
+    let program = cmd.program();
+    if matches!(program.as_str(), "rm" | "unlink") || creddump::is_metadata(cmd) {
+        return true;
+    }
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
+    let open = |text: &str| text.contains(['$', '`', '*', '?', '[', '{']);
+    let targets = creddump::relocation_destinations(&words);
+    let [to] = targets.as_slice() else {
+        return false;
+    };
+    // `cp .env /dev/stdout > README.md` writes the other file.
+    let copies = matches!(program.as_str(), "cp" | "mv" | "install")
+        && !cmd.writes_file
+        && !words[*to].starts_with("/dev/");
+    if !copies || words.iter().any(|w| open(w)) || files.iter().any(|f| open(f)) {
+        return false;
+    }
+    let last = |path: &str| {
+        let name = path.trim_end_matches('/').rsplit('/').next();
+        name.unwrap_or_default().to_lowercase()
+    };
+    let to = last(words[*to]);
+    let names = |path: &str| path.split('/').any(|part| part.to_lowercase() == to);
+    let is_link = |file: &String| crate::localfs::is_link(&cwd.join(expand_tilde(file)));
+    let others = line.others.iter().filter(|other| *other != cmd);
+    let mut others = others.filter(|other| !matches!(other.program().as_str(), "rm" | "unlink"));
+    !matches!(to.as_str(), "" | "." | "..")
+        && !files.iter().any(|file| names(file) || is_link(file))
+        && !others.any(|other| other.words.iter().skip(1).any(|w| names(&w.text)))
 }
 
 /// Why the inline body of a request to a Solana RPC host holds a secret, if one does: as a variable
@@ -8160,12 +8206,14 @@ fn text_carries<'v>(
 /// environment into a substitution or a file, packs a secret file into an archive
 /// ([`Line::archives_secret`]), gives an env or secret file another name or form
 /// ([`rewrites_secret`], also by a variable), or names one in a redirect or interpreter code. Of an env
-/// file and the environment only in code that also names one of the `uploads`, and so can fill it.
+/// file and the environment only in code that also names one of the `uploads`, and so can fill it. Not a copy that
+/// stays `beside` what is sent ([`leaves_alone`]).
 fn line_carries(
     parsed: &crate::context::shell::Parsed,
     around: &Around<'_>,
     cwd: &Path,
     uploads: &[String],
+    beside: bool,
 ) -> Option<String> {
     let stdin = Feed {
         texts: parsed
@@ -8200,6 +8248,7 @@ fn line_carries(
     let redirected = parsed.input_files.iter().chain(&parsed.arg_files);
     let named = others
         .iter()
+        .filter(|_| !beside)
         .find_map(|cmd| rewrites_secret(cmd, around.policy))
         .or_else(|| {
             given
