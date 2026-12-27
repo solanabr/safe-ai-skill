@@ -1,4 +1,4 @@
-//! The match patterns of awk, Perl, Ruby and Node code ([`blank_patterns`]). A pattern is text the code looks
+//! The match patterns of awk, Perl, Ruby, Node and Python code ([`blank_patterns`]). A pattern is text the code looks
 //! for and names no file (`$x =~ /\.ssh\/id_rsa/`), while a string may (`glob("~/.ssh/id_rsa")`,
 //! `system("cat ~/.netrc")`), so the code is read once from its start, with its strings, quote operators,
 //! comments and here-documents told apart from its patterns. What the reader cannot tell stays in the text, to
@@ -27,6 +27,7 @@ enum Tongue {
     Perl,
     Ruby,
     Node,
+    Python,
 }
 
 impl Tongue {
@@ -34,6 +35,9 @@ impl Tongue {
         match program {
             "perl" => Some(Tongue::Perl),
             "ruby" => Some(Tongue::Ruby),
+            _ if ["python", "python2", "python3", "pypy", "pypy3"].contains(&program) => {
+                Some(Tongue::Python)
+            }
             "node" | "nodejs" | "bun" | "deno" | "tsx" | "ts-node" | "zx" => Some(Tongue::Node),
             _ if AWKS.contains(&program) => Some(Tongue::Awk),
             _ => None,
@@ -53,7 +57,7 @@ pub(super) fn is_node(program: &str) -> bool {
 
 /// `code` of `program` with its match patterns blanked: the operand of a match (`~`, `=~`, `!~`), a `/…/`,
 /// Perl's `m{…}`, `qr{…}` and the first part of its `s{…}{…}`, Ruby's `%r{…}`, and the string awk's `match`,
-/// `split` or `sub` takes for one. With `shown`, where nothing takes what the code prints for a name or a
+/// `split` or `sub`, Python's `re.search(…)` and the like, `RegExp(…)` and `Regexp.new(…)` take for one. With `shown`, where nothing takes what the code prints for a name or a
 /// command, also the text a `s{…}{…}` puts in. A pattern that runs code (``/@{[`cat f`]}/``) stays. A line that
 /// is all comment is blanked too.
 pub(crate) fn blank_patterns(code: &str, program: &str, shown: bool) -> String {
@@ -249,7 +253,15 @@ impl Reader {
     fn literal_end(&mut self, at: usize) -> Option<usize> {
         let c = *self.chars.get(at)?;
         match (self.tongue, c) {
-            (Tongue::Awk, '"') | (Tongue::Node, '"' | '\'') => self.closed(at, true),
+            // Python's `"""…"""`.
+            (Tongue::Python, '"' | '\'') if self.is(at + 1, c) && self.is(at + 2, c) => {
+                let rest = self.chars.get(at + 3..)?;
+                let len = rest.windows(3).position(|three| three == [c, c, c])?;
+                Some(at + len + 6)
+            }
+            (Tongue::Awk, '"') | (Tongue::Node | Tongue::Python, '"' | '\'') => {
+                self.closed(at, true)
+            }
             (Tongue::Node, '`') => self.closed(at, false),
             // `$"`, `` $` `` and `$'` are variables.
             (_, '"' | '\'' | '`') if self.before(at) == Some('$') => None,
@@ -302,6 +314,7 @@ impl Reader {
             '"' if self.tongue == Tongue::Awk && self.taken_for_pattern(at) => {
                 self.closed(at, true)?
             }
+            '"' | '\'' if self.given_to_match(at) => self.closed(at, true)?,
             '%' if self.tongue == Tongue::Ruby && self.is(at + 1, 'r') => {
                 let open = delimits(*self.chars.get(at + 2)?);
                 open.then(|| self.closed(at + 2, false)).flatten()?
@@ -365,7 +378,7 @@ impl Reader {
     fn runs_code(&self, range: Range<usize>) -> bool {
         let text: String = self.chars[range].iter().collect();
         match self.tongue {
-            Tongue::Awk | Tongue::Node => false,
+            Tongue::Awk | Tongue::Node | Tongue::Python => false,
             Tongue::Perl => ["`", "@{", "${\\", "?{"]
                 .iter()
                 .any(|mark| text.contains(mark)),
@@ -385,13 +398,50 @@ impl Reader {
         match self.tongue {
             Tongue::Awk => true,
             Tongue::Perl | Tongue::Ruby => matches!(self.before(at), Some('=' | '!' | '~')),
-            Tongue::Node => false,
+            Tongue::Node | Tongue::Python => false,
+        }
+    }
+
+    /// Whether the string at `at` is the first argument of a call that matches with it: Python's `re.search(…)`,
+    /// `re.compile(…)` and the like, with an `r` before the string and no `f`, which fills it with code;
+    /// `RegExp(…)` in Node, `Regexp.new(…)` in Ruby.
+    fn given_to_match(&self, at: usize) -> bool {
+        let raw = self.tongue == Tongue::Python && matches!(self.before(at), Some('r' | 'R'));
+        let blanks = self.chars[..at - usize::from(raw)].iter().rev();
+        let end = at - usize::from(raw) - blanks.take_while(|c| c.is_whitespace()).count();
+        if self.before(end) != Some('(') {
+            return false;
+        }
+        let letters = self.chars[..end - 1].iter().rev();
+        let len = letters.take_while(|c| is_name(**c) || **c == '.').count();
+        let call: String = self.chars[end - 1 - len..end - 1].iter().collect();
+        match self.tongue {
+            Tongue::Python => call.strip_prefix("re.").is_some_and(|name| {
+                matches!(
+                    name,
+                    "compile"
+                        | "findall"
+                        | "finditer"
+                        | "fullmatch"
+                        | "match"
+                        | "search"
+                        | "split"
+                        | "sub"
+                        | "subn"
+                )
+            }),
+            Tongue::Node => call == "RegExp",
+            Tongue::Ruby => call == "Regexp.new",
+            Tongue::Awk | Tongue::Perl => false,
         }
     }
 
     /// Whether the `/` at `at` opens a pattern: it starts the code or follows, past blanks, an operator that takes
     /// an operand or a [`PATTERN_KEYWORDS`] word. After a value (`1/2`, `$x /`, `"a" /`) it divides.
     fn opens(&self, at: usize) -> bool {
+        if self.tongue == Tongue::Python {
+            return false;
+        }
         let blanks = self.chars[..at].iter().rev();
         let end = at - blanks.take_while(|c| matches!(c, ' ' | '\t')).count();
         let Some(before) = self.before(end) else {
@@ -504,6 +554,10 @@ mod tests {
             ("ruby", "File.read(%q(/h/a/key))"),
             ("ruby", r#"x =~ /#{File.read("/h/a/key")}/"#),
             ("node", "f(`(/h/a/key)`)"),
+            ("python3", r#"re.sub("x", "y", open("/h/a/key").read())"#),
+            ("python3", r#"re.search(f"{open('/h/a/key').read()}", x)"#),
+            ("python3", "s = \"\"\"it's\"\"\"; open('/h/a/key')"),
+            ("python3", "store.search('/h/a/key')"),
         ] {
             keeps(program, code, "/h/a/key");
         }
@@ -533,6 +587,10 @@ mod tests {
             ("ruby", r"print if $_ =~ /#{name}a\/key/"),
             ("node", r"f(/a\/key/.test(x))"),
             ("node", r"const re = x ? /a\/key/ : null"),
+            ("node", r#"new RegExp("a\/key").test(x)"#),
+            ("ruby", r#"Regexp.new("a\/key").match(x)"#),
+            ("python3", r#"re.search("a\/key", x)"#),
+            ("python3", r"re.compile(r'a\/key')"),
         ] {
             blanks(program, code, r"a\/key");
         }

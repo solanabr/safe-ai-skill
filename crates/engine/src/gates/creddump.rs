@@ -3627,6 +3627,93 @@ pub(crate) fn search_patterns(words: &[&str]) -> Option<Vec<usize>> {
     })
 }
 
+/// The files that the scripts of a `sed` name, also of one that a finder runs: what its commands `r`, `R`, `w` and
+/// `W` take, to the line's end (`sed '1r .env' notes.txt`). All else in a script is text.
+fn sed_files(words: &[&str]) -> Option<Files> {
+    let is_sed = |word: &&str| matches!(shell::base_name(word).as_str(), "sed" | "gsed");
+    let runs = |word: &&str| {
+        matches!(
+            *word,
+            "-exec" | "-execdir" | "-ok" | "-okdir" | "-x" | "-X" | "--exec" | "--exec-batch"
+        )
+    };
+    let first = words.first()?;
+    let start = match is_sed(first) {
+        true => 0,
+        false if matches!(shell::base_name(first).as_str(), "find" | "fd" | "fdfind") => {
+            let mut pairs = words.windows(2);
+            pairs.position(|pair| runs(&pair[0]) && is_sed(&pair[1]))? + 1
+        }
+        false => return None,
+    };
+    let own = &words[start..];
+    let end = own
+        .iter()
+        .position(|word| matches!(*word, ";" | "\\;" | "+"));
+    let scripts = sed_scripts(&own[..end.unwrap_or(own.len())]).into_iter();
+    let files = scripts.map(|(at, script)| {
+        let named = script.lines().filter_map(sed_file);
+        (start + at, named.collect())
+    });
+    Some(files.collect())
+}
+
+/// The file that a command in the line `line` of a `sed` script reads or writes.
+fn sed_file(line: &str) -> Option<(String, Use)> {
+    let mut commands = line.match_indices(['r', 'R', 'w', 'W']);
+    commands.find_map(|(at, letter)| {
+        let start = line[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+        // Before it stands an address at most: `1`, `$!`, `/key/`, `/a/,/b/I`.
+        let address = line[start..at].trim();
+        let left = address.trim_end_matches(|c: char| "0123456789$,~!+I ".contains(c));
+        let addressed =
+            left.is_empty() || (left.len() > 1 && left.starts_with('/') && left.ends_with('/'));
+        let file = line[at + 1..].trim();
+        let used = match letter {
+            "r" | "R" => Use::Read,
+            _ => Use::Write,
+        };
+        (addressed && !file.is_empty()).then(|| (file.to_string(), used))
+    })
+}
+
+/// The scripts of a `sed`, each with the word it is in: what `-e` takes, else the first word that is no option,
+/// past the empty suffix of a BSD `sed -i ''`.
+fn sed_scripts<'a>(words: &[&'a str]) -> Vec<(usize, &'a str)> {
+    let (mut given, mut first, mut by_file) = (Vec::new(), None, false);
+    let mut words = words.iter().copied().enumerate().skip(1).peekable();
+    while let Some((at, word)) = words.next() {
+        if let Some(script) = word.strip_prefix("--expression=") {
+            given.push((at, script));
+            continue;
+        }
+        match word {
+            "-e" | "--expression" => given.extend(words.next()),
+            "-f" | "--file" => {
+                by_file = true;
+                words.next();
+            }
+            "-i" | "-I" => drop(words.next_if(|(_, next)| next.is_empty())),
+            "-l" | "--line-length" => drop(words.next()),
+            _ if word.starts_with("--") => {}
+            _ if word.starts_with('-') && word.len() > 1 => {
+                // `-ne SCRIPT`, `-eSCRIPT`; in `-ie` the `e` is the suffix.
+                let letters = &word[1..];
+                match letters.find(['e', 'i', 'I']).map(|i| letters.split_at(i)) {
+                    Some((_, "e")) => given.extend(words.next()),
+                    Some((_, rest)) if rest.starts_with('e') => given.push((at, &rest[1..])),
+                    _ => {}
+                }
+            }
+            _ => _ = first.get_or_insert((at, word)),
+        }
+    }
+    if given.is_empty() && !by_file {
+        given.extend(first);
+    }
+    given
+}
+
 /// Whether the shell may make an option of `word`, by what the line gives it or a source that may print
 /// anything: with `A='-e x'` the first operand of `git grep a $A` is a file it searches, not its pattern.
 fn may_be_option(word: &Word) -> bool {
@@ -3667,8 +3754,8 @@ struct Operand {
 /// belongs to a command this one runs, which the parser lists on its own. The value of a curl or
 /// wget option that sends text names the files that text does
 /// ([`crate::gates::secrets::request_files`]), so does a field of another request
-/// ([`field_files`]), and the command line an `ssh` runs there those it reads there
-/// ([`remote_files`]).
+/// ([`field_files`]), the command line an `ssh` runs there those it reads there ([`remote_files`]), and a
+/// script of `sed` those its commands read or write ([`sed_files`]).
 fn operands(cmd: &SimpleCommand) -> Vec<Vec<Operand>> {
     let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
     let mut out: Vec<Vec<Operand>> = words.iter().map(|_| Vec::new()).collect();
@@ -3678,6 +3765,7 @@ fn operands(cmd: &SimpleCommand) -> Vec<Vec<Operand>> {
         .or_else(|| remote_files(&words))
         .or_else(|| fetched_files(&words))
         .or_else(|| field_files(&words))
+        .or_else(|| sed_files(&words))
         .unwrap_or_default();
     for (i, word) in cmd.words.iter().enumerate().take(own) {
         if unopened.get(i) == Some(&true) {
@@ -4357,7 +4445,7 @@ fn env_check(
         }
         let pattern_first = matches!(
             program.as_str(),
-            "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" | "ack" | "sed" | "awk" | "jq"
+            "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" | "ack" | "awk" | "jq"
         ) && !words
             .iter()
             .any(|w| matches!(*w, "-e" | "-f" | "--regexp" | "--file"));
@@ -4376,7 +4464,9 @@ fn env_check(
             if std::mem::take(&mut skip_value) {
                 continue;
             }
-            if word.starts_with('-') && !word.contains('=') {
+            // `sed -e'r f'` names a file in an option's own word ([`sed_files`]).
+            let script = matches!(program.as_str(), "sed" | "gsed") && word.starts_with("-e");
+            if word.starts_with('-') && !word.contains('=') && !script {
                 skip_value = pattern_first && VALUE_FLAGS.contains(word);
                 continue;
             }
@@ -5324,6 +5414,88 @@ fn scan_code(
             keep_path(token, cwd, seen)?;
         }
     }
+    // A pattern that `Path.home().glob(…)` takes is joined to the home by now.
+    let fills = has_any(&text.to_ascii_lowercase(), FILLS_PATTERNS);
+    keep_patterns(&code, &lower, fills, has_text, cwd, seen)
+}
+
+fn has_any(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| text.contains(word))
+}
+
+/// How code asks for the files that a pattern matches, in lower case.
+const FILLS_PATTERNS: &[&str] = &["glob(", "glob ", "globsync", "globby", "dir["];
+
+/// What code has that opens a file it finds, in lower case; code that only lists the names has none of it.
+const OPENS_FOUND: &[&str] = &["open", "read", "copy", "<>", "@argv"];
+
+/// Keep the files that a pattern in a home or from the root matches (`glob("~/.a?s/credentials")`, `<~/.aw*/*>`),
+/// where the code `fills` it in and opens what it finds, or hands it to a shell: each is judged as `cat` of it.
+fn keep_patterns(
+    code: &str,
+    lower: &str,
+    fills: bool,
+    has_text: bool,
+    cwd: &[CwdNames],
+    seen: &mut std::collections::BTreeSet<String>,
+) -> Result<(), TooComplex> {
+    let shell = starts_programs(lower);
+    if !code.contains(['*', '?', '[', '{']) || !(shell || has_any(lower, OPENS_FOUND)) {
+        return Ok(());
+    }
+    let fills = shell || fills;
+    let part = |c: char| is_path_char(c) || "*?[]{},!^".contains(c);
+    // As these languages and a shell do, a dot at the start of a name is matched by a dot alone.
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
+    let mut at = 0;
+    for token in code.split(|c: char| !part(c)) {
+        let (before, after) = (&code[..at], &code[at + token.len()..]);
+        at += token.len() + after.chars().next().map_or(0, char::len_utf8);
+        // Perl's `<~/.netrc*>`.
+        let angled = before.ends_with('<') && after.starts_with('>');
+        if !(fills || angled) || (has_text && is_in_sentence(before, after)) {
+            continue;
+        }
+        // `$ENV{HOME}/.a?s`, `{home}/.a?s`: what follows the variable counts in the home.
+        let filled = token.starts_with(['$', '{']);
+        let token = match filled {
+            true => token.find('/').map_or("", |at| &token[at..]),
+            false => token,
+        };
+        if !token.starts_with(['/', '~']) || !token.contains(['*', '?', '[', '{']) {
+            continue;
+        }
+        for form in expand_braces(token.trim_end_matches(',')) {
+            // A `**` goes through folders; no walk is made for one.
+            let form = form.replace("**", "*");
+            let below = form
+                .strip_prefix("~/")
+                .or(form.strip_prefix('/').filter(|_| filled));
+            // `~` is `$HOME` to them, the first of the homes.
+            let home = || credpaths::home_dirs().into_iter().next();
+            let place = match below {
+                Some(below) => home().map(|home| home.join(below)),
+                None => Some(PathBuf::from(&form)),
+            };
+            if let Some(place) = place {
+                let pattern = place.to_string_lossy();
+                let found = crate::localfs::expand_first(&pattern, options, MAX_GLOB_MATCHES);
+                let mut found = found.map(|(found, _)| found).unwrap_or_default();
+                // Most of what a pattern matches has no name that is guarded.
+                found.retain(|file| {
+                    let key = unknowns::names_ssh_key(&file.to_string_lossy());
+                    key || can_be_env(file) || secret_class(file).is_some()
+                });
+                for file in found {
+                    keep_path(&file.to_string_lossy(), cwd, seen)?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -5761,7 +5933,7 @@ const PATH_JOINS: &[&str] = &[
 
 /// `code` with the home folder as code spells it ([`HOME_SPELLINGS`]) written `"~"`, or `~` inside
 /// a template or f-string (`${os.homedir()}`, `{Path.home()}`), and the literals joined to it
-/// spelled out: `"~" + "/.ssh/x"`, Python's `"~" / ".ssh" / "x"`, `.joinpath(…)` and a
+/// spelled out: `"~" + "/.ssh/x"`, Python's `"~" / ".ssh" / "x"`, `.joinpath(…)`, `.glob(…)` and a
 /// [`PATH_JOINS`] call whose first argument is it and every other a literal. Anything else, a
 /// variable that holds it included, is left as it is.
 pub(crate) fn home_spelled(code: &str) -> String {
@@ -5900,8 +6072,10 @@ fn join_home(code: &str) -> String {
         let mut path = String::from("~");
         loop {
             let next = skip_blanks(&chars, end);
-            if starts(next, ".joinpath(") {
-                if let Some((args, after)) = literal_args(&chars, next.saturating_add(10)) {
+            let joins = [".joinpath(", ".glob(", ".rglob("].into_iter();
+            if let Some(join) = joins.into_iter().find(|join| starts(next, join)) {
+                let from = next.saturating_add(join.chars().count());
+                if let Some((args, after)) = literal_args(&chars, from) {
                     args.iter().for_each(|part| joined(&mut path, part, false));
                     end = after;
                     continue;
