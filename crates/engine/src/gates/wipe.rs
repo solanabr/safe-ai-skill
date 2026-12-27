@@ -600,7 +600,7 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, Optio
         // A finder that prints what an `xargs` deletes.
         let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
         if let Some((fed, some)) = at.and_then(|at| finddelete::fed_deleter(&parsed, at)) {
-            found.extend(find(&fed, scope, &places, some).filter(lost));
+            found.extend(found_by(&fed, scope, &places, some, &mut reads).filter(lost));
         }
         found.extend(taken_away(cmd, scope, &places, &mut reads));
         found.extend(deleted(cmd, scope, &places, &mut reads).filter(lost));
@@ -665,10 +665,72 @@ fn deleted(
             .or_else(|| keypair(&operands(), scope, places, reads))
             .map(|hit| (hit, how)),
         How::Unlink => keypair(&operands(), scope, places, reads).map(|hit| (hit, how)),
-        How::Find => find(cmd, scope, places, false),
+        How::Find => found_by(cmd, scope, places, false, reads),
         How::Rsync => rsync(args, scope, places).map(|hit| (hit, how)),
         How::Move | How::Remove => None,
     }
+}
+
+/// The hit of the finder `cmd`: what it takes ([`find`]), or for one that only deletes a build folder in each
+/// folder it finds, that of the `rm` that spells them ([`below_each`]).
+fn found_by(
+    cmd: &SimpleCommand,
+    scope: &Scope,
+    places: &Places,
+    some: bool,
+    reads: &mut Reads,
+) -> Option<(Hit, How)> {
+    let Some(operands) = below_each(cmd) else {
+        return find(cmd, scope, places, some);
+    };
+    let args: Vec<Word> = std::iter::once(Word::spelled("-rf"))
+        .chain(operands)
+        .collect();
+    let operands = || rm_operands(&args).1;
+    let hit = rm(&args, scope, places).or_else(|| keypair(&operands(), scope, places, reads));
+    hit.map(|hit| (hit, How::Rm))
+}
+
+/// How deep below a start [`below_each`] spells the folders found.
+const MAX_LEVELS: usize = 2;
+
+/// For a finder that deletes nothing but a build folder in each folder it finds (`find . -maxdepth 1 -type d
+/// -exec rm -rf {}/dist \;`), what it deletes as an `rm` would spell it: `./dist`, and `dist` in each folder
+/// one or two levels down, those with a dot name too.
+fn below_each(cmd: &SimpleCommand) -> Option<Vec<Word>> {
+    let finder = Finder::read(cmd)?;
+    let below = finder.deletes_below()?;
+    let build = |rest: &String| {
+        let name = rest.rsplit('/').next();
+        name.is_some_and(|name| BUILD_DIRS.contains(&name))
+    };
+    if !below.iter().all(build) {
+        return None;
+    }
+    let (first, last) = finder.depths();
+    let mut folders = vec![String::new()];
+    let mut all: Vec<String> = Vec::new();
+    for level in 0..=last.map_or(MAX_LEVELS, |last| last.min(MAX_LEVELS)) {
+        if level >= first {
+            all.extend(folders.iter().cloned());
+        }
+        let deeper = folders
+            .iter()
+            .flat_map(|at| [format!("{at}/*"), format!("{at}/.*")]);
+        folders = deeper.collect();
+    }
+    let mut out = Vec::new();
+    for start in finder.start_words() {
+        let start = in_dir(finder.base(), &start);
+        for folder in &all {
+            out.extend(below.iter().map(|rest| Word {
+                text: format!("{}{folder}/{rest}", start.text.trim_end_matches('/')),
+                splits: start.splits || !folder.is_empty(),
+                ..start.clone()
+            }));
+        }
+    }
+    Some(out)
 }
 
 /// The hit of an `rm` with no `-r` of what a finder lists (`rm -f $(find . -type f)`), as the finder that runs

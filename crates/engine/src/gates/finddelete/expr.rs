@@ -270,6 +270,25 @@ impl Run {
         }
     }
 
+    /// What an `rm` deletes below each thing it is handed, each spelled out ([`super::Finder::deletes_below`]).
+    pub(super) fn deletes_below(&self) -> Option<Vec<String>> {
+        let mut words = self.words.iter().skip_while(|w| assignment(w));
+        let program = shell::base_name(&words.next()?.text);
+        if !matches!(program.as_str(), "rm" | "grm" | "srm") {
+            return None;
+        }
+        let below = |word: &Word| {
+            let rest = word.text.strip_prefix("{}/")?.trim_end_matches('/');
+            let plain = |part: &str| {
+                let open = part.contains(['{', '$', '`', '*', '?', '[']);
+                !open && !matches!(part, "" | "." | "..")
+            };
+            rest.split('/').all(plain).then(|| rest.to_string())
+        };
+        let operands = words.filter(|word| !word.text.starts_with('-'));
+        operands.map(below).collect()
+    }
+
     /// Whether it reads or changes what it is handed, for a guard that takes a command of which
     /// `shows` is true to show a file's name or how it is, or to change that alone.
     pub(super) fn reads_beyond(&self, shows: &dyn Fn(&[Word]) -> bool) -> bool {

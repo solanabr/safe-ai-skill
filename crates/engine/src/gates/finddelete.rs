@@ -187,6 +187,13 @@ pub(crate) fn fed_deleter(parsed: &shell::Parsed, at: usize) -> Option<(SimpleCo
         let run: Vec<Word> = deleter.words.iter().map(name).collect();
         return Some((acting(finder, &run), filtered));
     }
+    // `xargs -I{} rm -rf {}/dist`: what stands after the name counts.
+    let named = |word: &Word| !is_handed(word) && word.text.contains("{}");
+    if deleter.words.iter().any(named) {
+        let words = deleter.words.iter().filter(|word| !is_handed(word));
+        let run: Vec<Word> = words.cloned().collect();
+        return Some((acting(finder, &run), filtered));
+    }
     Some((running(finder, &deleter.words), filtered))
 }
 
@@ -1015,6 +1022,31 @@ impl Finder {
     /// Whether it deletes what it finds, in any branch: itself, or with a program that takes it away.
     pub(crate) fn removes(&self) -> bool {
         self.expr.away().deletes
+    }
+
+    /// What it deletes in each folder it finds, where that is all it takes away and the line spells it: `dist`
+    /// for `-exec rm -rf {}/dist \;`. `None` where it takes what it finds, or anything else.
+    pub(crate) fn deletes_below(&self) -> Option<Vec<String>> {
+        let mut acts = Vec::new();
+        self.expr.acts(&mut acts);
+        let mut out = Vec::new();
+        for act in acts {
+            match act {
+                Act::Delete => return None,
+                Act::Run(run) if run.away != expr::Away::default() => {
+                    out.extend(run.deletes_below()?);
+                }
+                _ => {}
+            }
+        }
+        (!self.worst && !out.is_empty()).then_some(out)
+    }
+
+    /// How deep what it takes may be, its starts being at 0, and at most how deep where it says.
+    pub(crate) fn depths(&self) -> (usize, Option<usize>) {
+        // fd reports nothing of its start.
+        let first = usize::from(self.dialect == Dialect::Fd);
+        (self.min_depth.unwrap_or(first).max(first), self.max_depth)
     }
 
     /// Whether it moves what it finds away, in any branch.
