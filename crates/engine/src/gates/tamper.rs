@@ -133,6 +133,7 @@
 mod codes;
 mod computed;
 pub(crate) mod folders;
+mod found;
 mod mentions;
 
 pub(in crate::gates) use computed::TEMP_ROOTS;
@@ -155,6 +156,7 @@ use crate::gate::Verdict;
 use crate::gates::cds::{folder_after, scope_in, ByCd, Folder};
 use crate::gates::keyfiles::discard::{self, Along, RestoreFrom, Restored, Stashed};
 use crate::gates::linevalues::{self, one_name, put_variable, uses_variable};
+use crate::gates::readfrom::loops;
 use crate::gates::sshdir;
 use crate::gates::targets;
 use crate::gates::unknowns::{LineNames, UNSET};
@@ -9765,6 +9767,25 @@ pub fn decide_bash_writes_with(
     tier: Tier,
     solana: bool,
 ) -> Option<Verdict> {
+    let verdict = decide_writes(command, cwd, homes, tier, solana);
+    if own_only() || matches!(verdict, Some(Verdict::Deny(_))) {
+        return verdict;
+    }
+    // A finder takes a settings file the line need not name.
+    match found::rules_go(command, cwd, homes) {
+        Some(goes) => stricter(verdict, goes),
+        None => verdict,
+    }
+}
+
+/// [`decide_bash_writes_with`] for what the line names.
+fn decide_writes(
+    command: &str,
+    cwd: &Path,
+    homes: &ConfigHomes,
+    tier: Tier,
+    solana: bool,
+) -> Option<Verdict> {
     let switching = !solana && tier >= Tier::Medium;
     // bash's dotglob or zsh's globdots on the line: a glob with no leading dot matches dot names.
     let dots = {
@@ -9892,6 +9913,7 @@ fn decide_line_writes(
     let claude = || guarded.iter().filter(|path| folders::counts(path));
     let holds = |to: &Path| claude().chain(&surfaces).any(|path| path.starts_with(to));
     let mut budget = MAX_LINE_EXPANSIONS;
+    let looped = found::may_list(command).then(|| loops::loops(parsed));
     // Git takes another repository, work tree or index only through these names, on the line or in
     // the hook's own environment; `GIT_AUTHOR_NAME=x git stash` moves nothing.
     let on_line = |name: &str| {
@@ -9951,7 +9973,18 @@ fn decide_line_writes(
         }
         let stdin = texts.stdin.get(at).and_then(Stdin::text);
         let feeds = finddelete::feeds_deleter(parsed, at);
-        for (word, op) in command_touches(&cmd, stdin, feeds) {
+        let mut found = command_touches(&cmd, stdin, feeds);
+        // What stands only for names that finders list is theirs to answer for.
+        if let Some(looped) = &looped {
+            let listed = found::only_listed(parsed, at, &cmd, looped);
+            found.retain(|(word, op)| !matches!(op, Op::Delete) || !listed.contains(&word.text));
+            let runs = found::run_on_lists(parsed, at, &cmd, looped);
+            found.extend(
+                runs.iter()
+                    .flat_map(|run| command_touches(run, None, false)),
+            );
+        }
+        for (word, op) in found {
             let paths = places.resolve(&word.text, homes);
             let listed = |p: &PathBuf| p.to_string_lossy().contains(['*', '?', '[']);
             let appends = matches!(op, Op::Write(Content::Appended(_)));
@@ -10698,7 +10731,8 @@ fn command_touches(
             }
         }
         "mv" | "cp" | "install" | "ln" | "rsync" | "ditto" | "scp" => {
-            let Some((dest, sources)) = copy_operands(&program, args) else {
+            let args = found::handed_in_place(args);
+            let Some((dest, sources)) = copy_operands(&program, &args) else {
                 return out;
             };
             let remote = |w: &Word| match program.as_str() {
@@ -11792,8 +11826,8 @@ fn judge_bash(
     }
     unshown |= texts.is_empty();
     // With the file go the rules it holds. An edit the line does not show asks at every setting, and so
-    // does this.
-    let goes = matches!(op, Op::Delete)
+    // does this. What a finder takes is read more closely ([`found::rules_go`]).
+    let goes = matches!(touch.op, Op::Delete)
         && kind == Guarded::Settings
         && !elsewhere(path)
         && holds_rules(before);

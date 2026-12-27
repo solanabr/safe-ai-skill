@@ -829,6 +829,9 @@ pub(crate) struct Finder {
     named: bool,
     /// Its expression is taken at its worst ([`expr::FindArgs::worst`]).
     worst: bool,
+    /// It may leave folders out by `-prune`, which does nothing where it takes what is in a folder before
+    /// the folder (`-depth`, BSD's `-d`, `-delete`).
+    prunes: bool,
     /// Hidden names count: find; fd with `-H` or `-u`.
     hidden: bool,
     /// fd's `-C`: where its relative starts are.
@@ -860,6 +863,7 @@ impl Finder {
                     max_depth: args.max_depth,
                     min_depth: args.min_depth,
                     worst: false,
+                    prunes: false,
                     hidden: args.hidden,
                     base: args.base,
                     values: args.values,
@@ -869,9 +873,18 @@ impl Finder {
         }
     }
 
-    fn find(args: &[Word]) -> Finder {
-        let args = expr::parse_find(args);
+    fn find(words: &[Word]) -> Finder {
+        let args = expr::parse_find(words);
+        let depth_first = |word: &Word| {
+            let flags = word.text.strip_prefix('-').unwrap_or_default();
+            let short = flags.contains('d') && flags.chars().all(|c| "EHLPXdfsx".contains(c));
+            short || flags == "depth" || (word.dynamic && word.splits)
+        };
+        let has = |of: Act| args.expr.has(&|act| *act == of);
+        let prunes =
+            has(Act::Prune) && !has(Act::Delete) && !args.worst && !words.iter().any(depth_first);
         Finder {
+            prunes,
             dialect: Dialect::Find,
             starts: args.starts,
             expr: args.expr,
@@ -1633,6 +1646,9 @@ impl Ask<'_> {
                 return false;
             }
         }
+        if f.prunes && self.leaves_out(place, candidate) {
+            return false;
+        }
         let entry = Entry {
             ask: self,
             place,
@@ -1650,6 +1666,35 @@ impl Ask<'_> {
             Question::Read { .. } => !candidate.folder,
         };
         out.acts || (printed && taken)
+    }
+}
+
+impl Ask<'_> {
+    /// Whether the finder surely leaves out a folder between `place` and `candidate` (`-prune`), and so all
+    /// in it. The start itself does not count: what its name is differs between finds.
+    fn leaves_out(&self, place: &Place, candidate: &Candidate) -> bool {
+        let folders = candidate.rel.ancestors().skip(1);
+        let mut folders = folders.filter(|rel| !place.loose && !rel.as_os_str().is_empty());
+        folders.any(|rel| {
+            let depth = place.trail.join(rel).components().count();
+            let folder = Candidate {
+                rel: rel.to_path_buf(),
+                name: rel.file_name().map(|n| n.to_string_lossy().into_owned()),
+                kind: FileKind::Dir,
+                folder: true,
+                listed: false,
+                twin_of: None,
+            };
+            let entry = Entry {
+                ask: self,
+                place,
+                candidate: &folder,
+                disk: std::cell::OnceCell::new(),
+            };
+            // Above `-mindepth` it tests nothing.
+            self.finder.min_depth.is_none_or(|min| depth >= min)
+                && self.finder.expr.eval(&entry).prunes
+        })
     }
 }
 
@@ -2434,6 +2479,38 @@ mod tests {
         let parsed = shell::parse("find . -print0 | xargs -0 rm -rf; find . | xargs echo");
         assert!(feeds_deleter(&parsed, 0));
         assert!(!feeds_deleter(&parsed, 2));
+    }
+
+    /// A folder that `-prune` surely leaves out is not entered; where it does nothing, or may not run, what
+    /// is in the folder counts.
+    #[test]
+    fn a_pruned_folder_is_not_entered() {
+        let h = Home::new("prune");
+        for line in [
+            "find ~ -name .claude -prune -o -name '*.json' -exec rm {} +",
+            "find ~ -type d -name '.*' -prune -o -name tier.json -print | xargs rm",
+            "find ~ ( -name x -o -path '*/.claude/plugins' ) -prune -o -name tier.json -exec rm {} ;",
+            "find ~ ! -name x -name data -prune -o -name tier.json -exec rm {} +",
+            // It runs all the same; only what it returns is turned round.
+            "find ~ -name .claude ! -prune -o -name tier.json -exec rm {} +",
+            "find ~ ! ( -name .claude -prune ) -name tier.json -exec rm {} +",
+        ] {
+            assert_ne!(h.deletes(line), DATA, "{line}");
+        }
+        for line in [
+            "find ~ -name .config -prune -o -name '*.json' -exec rm {} +",
+            "find ~ -name x -prune -o -name tier.json -exec rm {} +",
+            "find ~ -name x ! -prune -o -name tier.json -exec rm {} +",
+            "find ~ -name .claude -prune -o -name tier.json -delete",
+            "find ~ -depth -name .claude -prune -o -name tier.json -exec rm {} +",
+            "find -d ~ -name .claude -prune -o -name tier.json -exec rm {} +",
+            "find ~ $OPTS -name .claude -prune -o -name tier.json -exec rm {} +",
+            "find ~ -name .claude -newer x -prune -o -name tier.json -exec rm {} +",
+            "find ~ -name \"$SKIP\" -prune -o -name tier.json -exec rm {} +",
+            "find ~ -mindepth 2 -name .claude -prune -o -name tier.json -exec rm {} +",
+        ] {
+            assert_eq!(h.deletes(line), DATA, "{line}");
+        }
     }
 
     /// `-size`, `-perm`, `-inum`, `-samefile` and `-links` with a value the hook knows are judged

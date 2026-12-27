@@ -600,6 +600,8 @@ pub(super) struct Out {
     pub(super) yes: bool,
     pub(super) no: bool,
     pub(super) acts: bool,
+    /// It surely runs `-prune`: the finder doesn't go into a folder it does that for.
+    pub(super) prunes: bool,
 }
 
 /// What a guard asks of one file: each test's answer, what each action returns there, and which
@@ -620,11 +622,13 @@ impl Node {
             yes: value != Tri::No,
             no: value != Tri::Yes,
             acts: false,
+            prunes: false,
         };
         match self {
             Node::Test(test) => of(oracle.test(test)),
             Node::Act(act) => Out {
                 acts: oracle.wants(act),
+                prunes: *act == Act::Prune,
                 ..of(oracle.returns(act))
             },
             Node::True => of(Tri::Yes),
@@ -634,7 +638,7 @@ impl Node {
                 Out {
                     yes: inner.no,
                     no: inner.yes,
-                    acts: inner.acts,
+                    ..inner
                 }
             }
             Node::And(left, right) => {
@@ -647,6 +651,7 @@ impl Node {
                     yes: right.yes,
                     no: left.no || right.no,
                     acts: left.acts || right.acts,
+                    prunes: left.prunes || (!left.no && right.prunes),
                 }
             }
             Node::Or(left, right) => {
@@ -659,6 +664,7 @@ impl Node {
                     yes: left.yes || right.yes,
                     no: right.no,
                     acts: left.acts || right.acts,
+                    prunes: left.prunes || (!left.yes && right.prunes),
                 }
             }
             Node::List(left, right) => {
@@ -666,6 +672,7 @@ impl Node {
                 let right = right.eval(oracle);
                 Out {
                     acts: left.acts || right.acts,
+                    prunes: left.prunes || right.prunes,
                     ..right
                 }
             }
