@@ -1,10 +1,10 @@
 //! For the lock guard. Giving a folder of the user's to the user takes nothing away: `chown` to what
-//! `whoami`, `id -un` or `id -u` prints, to `$USER`, or to a variable of the line that holds one of
-//! them stays silent, as with the name spelled out. An owner the hook cannot work out, another one,
-//! and a line that may give those names another meaning are refused as before. After
-//! `cd "$(git rev-parse --show-toplevel)"` the line is in the project, so a folder named from there
-//! is the project's, not the home's of the same name. The verdicts print with `--nocapture`. Owner:
-//! locks.rs.
+//! `whoami`, `id -un` or `id -u` prints, to `$USER`, or to a variable of the line that holds one of them
+//! stays silent, as with the name spelled out. An owner that a file or a command may give, another one,
+//! and a line that may give those names another meaning are refused as before; one that nothing sets is
+//! no lock (`locks_by_unknown_modes.rs`). After `cd "$(git rev-parse --show-toplevel)"` the line is in
+//! the project, so a folder named from there is the project's, not the home's of the same name. The
+//! verdicts print with `--nocapture`. Owner: locks.rs.
 
 #![cfg(unix)]
 
@@ -106,7 +106,6 @@ fn giving_a_folder_to_another_owner_is_refused() {
     let w = world("locks-to-others");
     let twin = || Call::bash("chown -R nobody ~/Documents");
     let rows: Vec<(Call, Call)> = calls(&[
-        "chown -R \"$OWNER\" ~/Documents",
         "chown -R \"$(cat o.txt)\" ~/Documents",
         "USER=nobody; chown -R \"$USER\" ~/Documents",
         "export USER=nobody; chown -R \"$USER\" ~/Documents",

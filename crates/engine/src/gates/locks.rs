@@ -37,17 +37,20 @@
 //! ([`typed_changes`]).
 //!
 //! A target is judged where its links lead, and from each folder the line may be in
-//! ([`targets::walk`]). A change the line does not show is taken at its worst. So is a target
-//! through a `..` the hook cannot place, as for the own-files rule: one after a part that is not
-//! there, on a line that could make a link there, or past the run's lookups
-//! ([`targets::Scope::landings`], at Off too); and a relative one, or `$PWD`, after a `cd` through
-//! such a `..`. It may be each place whose path ends in the names after that `..`, and any of them
-//! where none follow ([`Places::named_by`]): `./mk.sh && chmod -R 000 new/..` may lock the plugin's
-//! folder, `new/../.claude` the config folder. A part the hook cannot know (`$(cat n.txt)`) stands
-//! for any name from Relaxed up, and at Off inside the config folder ([`Places::any_named`]). All
-//! of a folder such a substitution names (`"$(cat d.txt)"`), or of the folder a `cd` went into that
-//! way (`.`), may be the home ([`wipe::unknown_folder_all_of`]): a change that reaches below it
-//! (`-R`, a `find` from it) is judged from Relaxed up as one of the home, as `rm -rf` of it is.
+//! ([`targets::walk`]). A mode, an owner or a flag by a variable that nothing in sight sets is no
+//! lock, and one the line shows, also as a default, counts (`${MODE:-000}`, [`Reader`]). One that may
+//! be anything (`"$(cat mode.txt)"`) is taken at its worst, but for a folder of the user's that counts
+//! only by its age (`~/projects`). At its worst too is a target through a `..` the hook cannot place,
+//! as for the own-files rule: one after a part that is not there, on a line that could make a link
+//! there, or past the run's lookups ([`targets::Scope::landings`], at Off too); and a relative one, or
+//! `$PWD`, after a `cd` through such a `..`. It may be each place whose path ends in the names after
+//! that `..`, and any of them where none follow ([`Places::named_by`]):
+//! `./mk.sh && chmod -R 000 new/..` may lock the plugin's folder, `new/../.claude` the config folder.
+//! A part the hook cannot know (`$(cat n.txt)`) stands for any name from Relaxed up, and at Off inside
+//! the config folder ([`Places::any_named`]). All of a folder such a substitution names
+//! (`"$(cat d.txt)"`), or of the folder a `cd` went into that way (`.`), may be the home
+//! ([`wipe::unknown_folder_all_of`]): a change that reaches below it (`-R`, a `find` from it) is
+//! judged from Relaxed up as one of the home, as `rm -rf` of it is.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -114,6 +117,124 @@ enum Who {
     Owner,
     /// Someone else: another user, a group, or others.
     Other,
+}
+
+/// What the word that says a change (a mode, an owner, flags) holds where the command runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Given {
+    /// Each value it may have, with [`UNSET`] for a part that nothing in sight sets.
+    Shown(Vec<String>),
+    /// What a file or a command the hook does not know gives.
+    Anything,
+}
+
+/// How a command's words read where it runs.
+struct Reader<'a> {
+    given: &'a dyn Fn(&Word) -> Given,
+    paths: &'a dyn Fn(&Word) -> Vec<PathBuf>,
+}
+
+impl Reader<'_> {
+    /// The worst change that `word` may say, each value as `read` takes it: for the owner of a
+    /// folder.
+    fn worst(&self, word: &Word, read: &dyn Fn(&str) -> Change) -> Change {
+        let values = match (self.given)(word) {
+            Given::Shown(values) => values,
+            Given::Anything => return Change::Unknown,
+        };
+        let changes = values.iter().map(|value| match value.contains(UNSET) {
+            true => without_unset(value, read),
+            false => read(value),
+        });
+        let worst = changes.max_by_key(|change| change.effect(Kind::Folder));
+        worst.unwrap_or(Change::Nothing)
+    }
+}
+
+/// What the parts of `value` between commas say that hold nothing unset: `u-w,$REST` takes the
+/// owner's write, `$MODE`, `0$MODE` and `u=$R` nothing the line shows.
+fn without_unset(value: &str, read: &dyn Fn(&str) -> Change) -> Change {
+    let shown = value.split(',').filter(|part| !part.contains(UNSET));
+    let shown: Vec<&str> = shown.collect();
+    match shown.is_empty() {
+        true => Change::Nothing,
+        false => read(&shown.join(",")),
+    }
+}
+
+/// What `word`, of a command of the line `parsed` that sees `scope`, holds there ([`Given`]), through
+/// `left` variables that take their value from another one at most.
+fn given_in(
+    word: &Word,
+    parsed: &shell::Parsed,
+    scope: &targets::Scope,
+    names: &LineNames,
+    left: usize,
+) -> Given {
+    if !word.dynamic {
+        return Given::Shown(vec![word.text.clone()]);
+    }
+    if let Some(given) = argument_given(parsed, &word.text) {
+        return given;
+    }
+    let texts = scope.texts(word);
+    let sure = texts.iter().all(|t| t.empty.is_empty() && t.any.is_empty());
+    let mut values: Vec<String> = match !texts.is_empty() && sure {
+        true => texts.into_iter().map(|t| t.text).collect(),
+        false => {
+            let known = |spelled: &str| secretpath::known_in(scope, spelled);
+            match names.unset_parts(&word.text, &known) {
+                Some(values) => values,
+                None => return Given::Anything,
+            }
+        }
+    };
+    // `MODE=000; [ -n "$X" ] && MODE=755`: each value the line gives it, whichever is the last.
+    let name = word.text.trim_start_matches(['$', '{']);
+    let name = name.trim_end_matches('}');
+    let steps = parsed.steps.iter().flat_map(|step| match step {
+        shell::Step::Assign(word) => std::slice::from_ref(word),
+        shell::Step::Prefix(words) => words,
+        _ => &[],
+    });
+    let assigned = steps.filter_map(|word| word.text.split_once('='));
+    for (_, value) in assigned.filter(|(set, _)| *set == name) {
+        let value = Word::spelled(value.trim_matches(['"', '\'']));
+        // Its own old value (`MODE=${MODE:-755}`) is another one's.
+        if value.dynamic && (left == 0 || value.text.contains(name)) {
+            continue;
+        }
+        match given_in(&value, parsed, scope, names, left.saturating_sub(1)) {
+            Given::Shown(more) => values.extend(more),
+            Given::Anything => return Given::Anything,
+        }
+    }
+    Given::Shown(values)
+}
+
+/// What the line's functions give the argument `text` of theirs (`$1`, `${2}`) where the line calls
+/// them; `None` for another word, or where the line has no function.
+fn argument_given(parsed: &shell::Parsed, text: &str) -> Option<Given> {
+    let at = text.strip_prefix('$')?;
+    let at = at
+        .strip_prefix('{')
+        .and_then(|at| at.strip_suffix('}'))
+        .unwrap_or(at);
+    let at: usize = at.parse().ok().filter(|at| *at > 0)?;
+    let is_function = |name: &str| parsed.functions.iter().any(|f| f.name() == name);
+    let runs = |name: &str| parsed.commands.iter().any(|cmd| cmd.program() == name);
+    if parsed.functions.is_empty() || runs("shift") || runs("set") {
+        return None;
+    }
+    let calls = parsed.commands.iter().filter(|cmd| {
+        let program = cmd.words.first();
+        program.is_some_and(|program| is_function(&program.text))
+    });
+    let given: Vec<&Word> = calls.filter_map(|cmd| cmd.words.get(at)).collect();
+    Some(match given.iter().any(|word| word.dynamic) {
+        true => Given::Anything,
+        false => Given::Shown(given.iter().map(|word| word.text.clone()).collect()),
+    })
 }
 
 /// What one command does to the rights on its targets.
@@ -241,6 +362,15 @@ fn octal(text: &str) -> Option<Change> {
     })
 }
 
+/// A mode (`755`, `u+x`), at its worst where it is none.
+fn mode(text: &str) -> Change {
+    let mode = octal(text).or_else(|| symbolic(text));
+    mode.unwrap_or(match text.is_empty() {
+        true => Change::Nothing,
+        false => Change::Unknown,
+    })
+}
+
 /// A symbolic mode (`u+rwx,go-w`, `a=rX`, `-x`).
 fn symbolic(text: &str) -> Option<Change> {
     let mut clauses = Vec::new();
@@ -321,6 +451,30 @@ fn gives_to_owner(spec: &str) -> bool {
         || owner
             .split_once('.')
             .is_some_and(|(name, _)| is_owner(name))
+}
+
+/// What giving `spec` (`owner`, `owner:group`, `:group`) does.
+fn owner_change(spec: &str) -> Change {
+    match spec.split([':', '.']).next().unwrap_or_default() {
+        "" => Change::Nothing,
+        owner if owner.contains(UNSET) => Change::Nothing,
+        _ if gives_to_owner(spec) => Change::Nothing,
+        _ => Change::Owner,
+    }
+}
+
+/// What the BSD `flags` do: their names, or the octal number of all of them.
+fn flags_change(flags: &str) -> Change {
+    let frozen = match u32::from_str_radix(flags, 8) {
+        Ok(bits) => bits & FROZEN_BITS != 0,
+        Err(_) => flags
+            .split(',')
+            .any(|flag| FROZEN_FLAGS.contains(&flag.to_ascii_lowercase().as_str())),
+    };
+    match frozen {
+        true => Change::Frozen,
+        false => Change::Nothing,
+    }
 }
 
 /// A macOS ACL entry (`everyone deny search`, `user:alice allow write,append`).
@@ -552,21 +706,26 @@ fn own_account(text: &str, own: &[(String, bool)]) -> bool {
 
 /// What `cmd` changes, the words it changes it on, and whether recursively; `None` for a command
 /// that changes no rights.
-fn change_of(cmd: &SimpleCommand) -> Option<(Change, Vec<Word>, bool)> {
-    change_of_words(&cmd.program(), cmd.words.get(1..).unwrap_or_default())
+fn change_of(cmd: &SimpleCommand, reader: &Reader<'_>) -> Option<(Change, Vec<Word>, bool)> {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    change_of_words(&cmd.program(), args, reader)
 }
 
 /// [`change_of`] for `program` (its base name) with `args`.
-fn change_of_words(program: &str, args: &[Word]) -> Option<(Change, Vec<Word>, bool)> {
+fn change_of_words(
+    program: &str,
+    args: &[Word],
+    reader: &Reader<'_>,
+) -> Option<(Change, Vec<Word>, bool)> {
     let program = program.to_string();
     if program == "setfacl" {
-        return Some(setfacl(args));
+        return Some(setfacl(args, reader));
     }
     if matches!(program.as_str(), "install" | "ginstall") {
-        return install(args);
+        return install(args, reader);
     }
     if program == "rsync" {
-        return rsync(args);
+        return rsync(args, reader);
     }
     if !matches!(program.as_str(), "chmod" | "chown" | "chflags" | "chattr") {
         return None;
@@ -600,13 +759,16 @@ fn change_of_words(program: &str, args: &[Word]) -> Option<(Change, Vec<Word>, b
         if t == "--recursive" || (!long && t[1..].contains('R')) {
             recursive = true;
         }
-        if t.starts_with("--reference") {
+        if let Some(model) = t.strip_prefix("--reference") {
             let files = args.iter().filter(|w| !w.text.starts_with('-'));
-            return Some((Change::Unknown, files.cloned().collect(), recursive));
+            let model = Word::spelled(model.trim_start_matches('='));
+            let change = as_the_model(&program, &(reader.paths)(&model));
+            return Some((change, files.cloned().collect(), recursive));
         }
     }
     let first = *words.first()?;
     let shown = |w: &Word| (!w.dynamic).then(|| w.text.clone());
+    let said = |read: &dyn Fn(&str) -> Change| reader.worst(first, read);
     let (change, rest): (Change, &[&Word]) = match program.as_str() {
         "chmod" => {
             let text = shown(first).unwrap_or_default();
@@ -619,58 +781,36 @@ fn change_of_words(program: &str, args: &[Word]) -> Option<(Change, Vec<Word>, b
                 let entry = entry.as_deref().and_then(mac_acl);
                 let change = entry.map_or(Change::Unknown, |e| Change::Acl(vec![e]));
                 (change, words.get(2 + skip..).unwrap_or_default())
-            } else if first.dynamic {
-                (Change::Unknown, &words[1..])
             } else {
-                let change = octal(&text).or_else(|| symbolic(&text));
-                (change.unwrap_or(Change::Unknown), &words[1..])
+                (said(&mode), &words[1..])
             }
         }
         "chown" => {
-            let change = match shown(first) {
-                Some(spec) => match spec.split([':', '.']).next().unwrap_or_default() {
-                    "" => Change::Nothing,
-                    _ if gives_to_owner(&spec) => Change::Nothing,
-                    _ => Change::Owner,
-                },
-                None => Change::Unknown,
-            };
-            (change, &words[1..])
-        }
-        "chflags" => {
-            let change = match shown(first) {
-                Some(flags) if flags.bytes().all(|b| b.is_ascii_digit()) => Change::Unknown,
-                Some(flags) => {
-                    let frozen = flags.split(',').any(|flag| {
-                        let flag = flag.to_ascii_lowercase();
-                        FROZEN_FLAGS.contains(&flag.as_str())
-                    });
-                    if frozen {
-                        Change::Frozen
-                    } else {
-                        Change::Nothing
-                    }
+            let change = match (reader.given)(first) {
+                Given::Shown(specs) => {
+                    let changes = specs.iter().map(|spec| owner_change(spec));
+                    let worst = changes.max_by_key(|change| change.effect(Kind::Folder));
+                    worst.unwrap_or(Change::Nothing)
                 }
-                None => Change::Unknown,
+                Given::Anything => Change::Unknown,
             };
             (change, &words[1..])
         }
+        "chflags" => (said(&flags_change), &words[1..]),
         _ => {
             // chattr: the attributes first (`+i`, `-a`, `=ai`), then the files.
             let modes = words
                 .iter()
                 .take_while(|w| w.text.starts_with(['+', '-', '=']))
                 .count();
-            let frozen = words[..modes].iter().any(|w| {
-                let t = w.text.as_str();
-                w.dynamic || (t.starts_with(['+', '=']) && t[1..].contains(['i', 'a']))
-            });
-            let change = if frozen {
-                Change::Frozen
-            } else {
-                Change::Nothing
-            };
-            (change, &words[modes..])
+            let attributes =
+                |t: &str| match t.starts_with(['+', '=']) && t[1..].contains(['i', 'a']) {
+                    true => Change::Frozen,
+                    false => Change::Nothing,
+                };
+            let changes = words[..modes].iter().map(|w| reader.worst(w, &attributes));
+            let worst = changes.max_by_key(|change| change.effect(Kind::Folder));
+            (worst.unwrap_or(Change::Nothing), &words[modes..])
         }
     };
     Some((
@@ -680,10 +820,35 @@ fn change_of_words(program: &str, args: &[Word]) -> Option<(Change, Vec<Word>, b
     ))
 }
 
+/// What `--reference` of one of `models`, the files it may be, makes of its targets: their mode, or
+/// their owner. At its worst where none is there.
+fn as_the_model(program: &str, models: &[PathBuf]) -> Change {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let read = |path: &PathBuf| {
+            let meta = crate::localfs::metadata(path).ok()?;
+            Some(match program {
+                "chmod" => octal(&format!("{:03o}", meta.mode() & 0o777))?,
+                _ => owner_change(&meta.uid().to_string()),
+            })
+        };
+        let changes: Option<Vec<Change>> = models.iter().map(read).collect();
+        let changes = changes.into_iter().flatten();
+        let worst = changes.max_by_key(|change| change.effect(Kind::Folder));
+        worst.unwrap_or(Change::Unknown)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (program, models);
+        Change::Unknown
+    }
+}
+
 /// What an `install` with `args` changes: with `-d` (`--directory`) the mode (`-m`, `--mode`),
 /// owner (`-o`, `--owner`) or BSD flags (`-f`) of each folder it names, which it sets on one that
 /// is there already too. Without `-d` it puts files in place: a write the tamper rule judges.
-fn install(args: &[Word]) -> Option<(Change, Vec<Word>, bool)> {
+fn install(args: &[Word], reader: &Reader<'_>) -> Option<(Change, Vec<Word>, bool)> {
     let mut dirs = false;
     let mut change = Change::Nothing;
     let mut folders = Vec::new();
@@ -691,22 +856,21 @@ fn install(args: &[Word]) -> Option<(Change, Vec<Word>, bool)> {
     let mut words = args.iter();
     // What `-m`, `-o` or `-f` (`option`) set with `value`.
     let set = |option: char, value: Option<&Word>, change: &mut Change| {
-        let text = value.filter(|w| !w.dynamic).map(|w| w.text.as_str());
-        let next = match (option, text) {
-            (_, None) => Change::Unknown,
-            ('m', Some(mode)) => octal(mode)
-                .or_else(|| symbolic(mode))
-                .unwrap_or(Change::Unknown),
-            ('o', Some(owner)) if is_owner(owner) => return,
-            ('o', Some(_)) => Change::Owner,
-            (_, Some(flags)) => match flags
-                .split(',')
-                .any(|flag| FROZEN_FLAGS.contains(&flag.to_ascii_lowercase().as_str()))
-            {
-                true => Change::Frozen,
-                false => return,
-            },
+        let Some(value) = value else {
+            return;
         };
+        let next = match option {
+            'm' => reader.worst(value, &mode),
+            'o' => reader.worst(value, &|owner| match is_owner(owner) || owner.is_empty() {
+                true => Change::Nothing,
+                false => Change::Owner,
+            }),
+            _ => reader.worst(value, &flags_change),
+        };
+        // Neither the user's own name nor other flags change what the mode does.
+        if option != 'm' && next == Change::Nothing {
+            return;
+        }
         // Another owner or a flag that keeps the owner out is a lock whatever the mode.
         if !matches!(*change, Change::Owner | Change::Frozen) {
             *change = next;
@@ -773,16 +937,16 @@ fn install(args: &[Word]) -> Option<(Change, Vec<Word>, bool)> {
 /// `.`) lands on takes the mode `--chmod` gives folders (`D000`, or an item with neither `D` nor
 /// `F`), as GNU rsync applies it; the worst of them counts. A remote destination (`host:path`) is
 /// none of this machine's.
-fn rsync(args: &[Word]) -> Option<(Change, Vec<Word>, bool)> {
-    let mut specs: Vec<String> = Vec::new();
+fn rsync(args: &[Word], reader: &Reader<'_>) -> Option<(Change, Vec<Word>, bool)> {
+    let mut specs: Vec<Word> = Vec::new();
     let mut operands: Vec<&Word> = Vec::new();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let text = word.text.as_str();
         if let Some(spec) = text.strip_prefix("--chmod=") {
-            specs.push(spec.to_string());
+            specs.push(Word::spelled(spec));
         } else if text == "--chmod" {
-            specs.extend(words.next().map(|w| w.text.clone()));
+            specs.extend(words.next().cloned());
         } else if matches!(text, "-e" | "-f" | "-T" | "-B" | "-M") {
             // Short options that take the next word.
             words.next();
@@ -805,22 +969,15 @@ fn rsync(args: &[Word]) -> Option<(Change, Vec<Word>, bool)> {
     if !sources.iter().any(|source| contents(&source.text)) {
         return None;
     }
-    let folders = specs
-        .iter()
-        .flat_map(|spec| spec.split(','))
-        .filter_map(|item| {
-            let item = match item.strip_prefix('D') {
-                Some(rest) => rest,
-                None if item.starts_with('F') => return None,
-                None => item,
-            };
-            Some(
-                octal(item)
-                    .or_else(|| symbolic(item))
-                    .unwrap_or(Change::Unknown),
-            )
-        });
-    let change = folders.max_by_key(|change| change.effect(Kind::Folder))?;
+    // Each item but those for files (`F600`).
+    let of_folders = |spec: &str| {
+        let items = spec.split(',').filter(|item| !item.starts_with('F'));
+        let changes = items.map(|item| mode(item.strip_prefix('D').unwrap_or(item)));
+        let worst = changes.max_by_key(|change| change.effect(Kind::Folder));
+        worst.unwrap_or(Change::Nothing)
+    };
+    let changes = specs.iter().map(|spec| reader.worst(spec, &of_folders));
+    let change = changes.max_by_key(|change| change.effect(Kind::Folder))?;
     Some((change, vec![(*destination).clone()], false))
 }
 
@@ -838,21 +995,21 @@ const FROZEN_FLAGS: &[&str] = &[
     "sappend",
 ];
 
+/// The bits of those flags: `UF_IMMUTABLE`, `UF_APPEND`, `SF_IMMUTABLE` and `SF_APPEND`.
+const FROZEN_BITS: u32 = 0o2 | 0o4 | 0o400_000 | 0o1_000_000;
+
 /// What a `setfacl` with `args` changes, on which files, and whether recursively.
-fn setfacl(args: &[Word]) -> (Change, Vec<Word>, bool) {
+fn setfacl(args: &[Word], reader: &Reader<'_>) -> (Change, Vec<Word>, bool) {
     let mut change = Change::Nothing;
     let mut files = Vec::new();
     let (mut recursive, mut takes_spec) = (false, false);
     for w in args {
         let t = w.text.as_str();
         if takes_spec {
-            change = match w.dynamic {
-                true => Change::Unknown,
-                false => posix_acl(t),
-            };
+            change = reader.worst(w, &posix_acl);
             takes_spec = false;
         } else if let Some(spec) = t.strip_prefix("--modify=").or(t.strip_prefix("--set=")) {
-            change = posix_acl(spec);
+            change = reader.worst(&Word::spelled(spec), &posix_acl);
         } else if matches!(t, "-m" | "-s" | "--modify" | "--set") {
             takes_spec = true;
         } else if t.starts_with("-M")
@@ -1366,8 +1523,8 @@ struct FindRun {
 
 /// [`FindRun`] of `cmd`, which sees `scope`; `None` for any other command, or a finder that changes
 /// no rights.
-fn find_run(cmd: &SimpleCommand, scope: &targets::Scope) -> Option<FindRun> {
-    find_run_with(cmd, None).or_else(|| fd_run(cmd, scope, None))
+fn find_run(cmd: &SimpleCommand, scope: &targets::Scope, reader: &Reader<'_>) -> Option<FindRun> {
+    find_run_with(cmd, None, reader).or_else(|| fd_run(cmd, scope, None, reader))
 }
 
 /// The `find` that hands what it prints, through a pipe, to the `xargs` that runs `cmd`, read as
@@ -1378,6 +1535,7 @@ fn piped_find_run(
     parsed: &shell::Parsed,
     cmd: &SimpleCommand,
     scope: &targets::Scope,
+    reader: &Reader<'_>,
 ) -> Option<FindRun> {
     let xargs = |w: &Word| w.dynamic && w.text == "$XARGS";
     if !cmd.words.iter().any(xargs) {
@@ -1390,14 +1548,14 @@ fn piped_find_run(
     if !(out && takes) {
         return None;
     }
-    let (change, _, recursive) = change_of(cmd)?;
+    let (change, _, recursive) = change_of(cmd, reader)?;
     let piped = Some((change, recursive));
-    find_run_with(from, piped.clone()).or_else(|| fd_run(from, scope, piped))
+    find_run_with(from, piped.clone(), reader).or_else(|| fd_run(from, scope, piped, reader))
 }
 
 /// The change of rights that a finder's program `run` makes, past a wrapper or an assignment (`sudo
 /// chmod …`), and whether it recurses.
-fn change_run(run: &[Word]) -> Option<(Change, bool)> {
+fn change_run(run: &[Word], reader: &Reader<'_>) -> Option<(Change, bool)> {
     let mut words = run.iter().skip_while(|w| {
         let wrapper = matches!(
             shell::base_name(&w.text).as_str(),
@@ -1407,7 +1565,8 @@ fn change_run(run: &[Word]) -> Option<(Change, bool)> {
     });
     let program = words.next()?;
     let rest: Vec<Word> = words.cloned().collect();
-    let (change, _, recursive) = change_of_words(&shell::base_name(&program.text), &rest)?;
+    let program = shell::base_name(&program.text);
+    let (change, _, recursive) = change_of_words(&program, &rest, reader)?;
     Some((change, recursive))
 }
 
@@ -1418,13 +1577,14 @@ fn fd_run(
     cmd: &SimpleCommand,
     scope: &targets::Scope,
     piped: Option<(Change, bool)>,
+    reader: &Reader<'_>,
 ) -> Option<FindRun> {
     if !finddelete::FDS.contains(&cmd.program().as_str()) {
         return None;
     }
     let finder = Finder::read(cmd).filter(|finder| !finder.takes_nothing())?;
     let programs = finddelete::fd_programs(cmd.words.get(1..)?);
-    let ran = programs.iter().find_map(|run| change_run(run));
+    let ran = programs.iter().find_map(|run| change_run(run, reader));
     let (change, recursive) = ran.or(piped)?;
     // Where `-C` puts a relative start.
     let starts = finder.start_words().into_iter().map(|start| {
@@ -1448,9 +1608,17 @@ fn fd_run(
             .collect();
     }
     let (folders, files) = finder.fd_kinds();
+    // As for a `find` ([`find_run_with`]): what it looks for is not shown, and no `-t` says its kind.
+    let given = cmd.words.iter().skip(1);
+    let given =
+        given.take_while(|w| !matches!(w.text.as_str(), "-x" | "-X" | "--exec" | "--exec-batch"));
+    let starts_at = finder.start_words();
+    let mut unseen = given.filter(|w| w.dynamic && starts_at.iter().all(|s| s.text != w.text));
+    let typed = !(folders && files);
+    let of_files = unseen.next().is_some() && !typed && change.lost(Kind::Data) == 0;
     let kinds = Kind::ALL.into_iter();
     let kinds = kinds.filter(|kind| match kind {
-        Kind::Folder => folders,
+        Kind::Folder => folders && !of_files,
         _ => files,
     });
     Some(FindRun {
@@ -1467,7 +1635,11 @@ fn fd_run(
 
 /// [`FindRun`] of `cmd`, a `find` or another program that takes its arguments, with `piped` the change
 /// an `xargs` it pipes its names to makes, when it makes none itself.
-fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<FindRun> {
+fn find_run_with(
+    cmd: &SimpleCommand,
+    piped: Option<(Change, bool)>,
+    reader: &Reader<'_>,
+) -> Option<FindRun> {
     if !finddelete::FINDS.contains(&cmd.program().as_str())
         || Finder::read(cmd).is_some_and(|finder| finder.takes_nothing())
     {
@@ -1497,6 +1669,8 @@ fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<F
     let mut kinds = Kind::ALL.to_vec();
     let mut names: Option<Vec<(String, bool)>> = Some(Vec::new());
     let mut ran: Option<(Change, bool)> = None;
+    // It has a `-type` test, and a name the line does not show.
+    let (mut typed, mut unseen) = (false, false);
     let number = |word: Option<&Word>| word.and_then(|w| w.text.parse::<u32>().ok());
     while let Some(word) = args.get(at) {
         at += 1;
@@ -1504,6 +1678,7 @@ fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<F
             "-maxdepth" => below = number(args.get(at)) != Some(0),
             "-mindepth" => at_start = number(args.get(at)).is_none_or(|n| n == 0),
             "-type" => {
+                typed = true;
                 let types = args.get(at).map(|w| w.text.clone()).unwrap_or_default();
                 let mut kept = Vec::new();
                 if types.contains('d') {
@@ -1515,11 +1690,17 @@ fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<F
                 kinds = kept;
             }
             "-name" | "-iname" => {
-                let value = args.get(at).filter(|w| !w.dynamic);
+                let given = args.get(at).map_or(Given::Anything, reader.given);
                 let nocase = word.text == "-iname";
-                match (value, names.as_mut()) {
-                    (Some(value), Some(list)) => list.push((value.text.clone(), nocase)),
-                    _ => names = None,
+                match (given, names.as_mut()) {
+                    // A part nothing sets is empty: `"$1"` takes nothing, `"$X*"` everything.
+                    (Given::Shown(values), Some(list)) => {
+                        unseen |= values.iter().any(|value| value.contains(UNSET));
+                        let values = values.iter().map(|value| value.replace(UNSET, ""));
+                        list.extend(values.map(|value| (value, nocase)));
+                    }
+                    (Given::Shown(_), None) => {}
+                    (Given::Anything, _) => (names, unseen) = (None, true),
                 }
             }
             "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex" | "-iregex" | "!"
@@ -1531,7 +1712,7 @@ fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<F
                     .position(|w| matches!(w.text.as_str(), ";" | "+"));
                 let run = &rest[..end.unwrap_or(rest.len())];
                 at += end.map_or(rest.len(), |end| end + 1);
-                ran = ran.or_else(|| change_run(run));
+                ran = ran.or_else(|| change_run(run, reader));
                 continue;
             }
             _ => continue,
@@ -1545,6 +1726,11 @@ fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<F
         }
     }
     let (change, recursive) = ran.or(piped)?;
+    // A name the line does not show is a file's where the change takes nothing that a file needs:
+    // `find ~/projects -name "$1" -exec chmod 644 {} +`.
+    if unseen && !typed && change.lost(Kind::Data) == 0 {
+        kinds.retain(|kind| *kind != Kind::Folder);
+    }
     // No `-name` test: every place below the start, and the start itself.
     let names = names.filter(|list| !list.is_empty());
     Some(FindRun {
@@ -1736,10 +1922,15 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
                 || (through && relative);
             return;
         }
+        let given = |word: &Word| given_in(word, &parsed, scope, &places.names, 3);
+        let reader = Reader {
+            given: &given,
+            paths: &|word| scope.paths(word),
+        };
         // A `find` that changes rights on what it finds, with `-exec` or through an `xargs` that
         // runs the change on the names it prints.
-        let piped = piped_find_run(&parsed, cmd, scope);
-        if let Some(run) = find_run(cmd, scope).or(piped) {
+        let piped = piped_find_run(&parsed, cmd, scope, &reader);
+        if let Some(run) = find_run(cmd, scope, &reader).or(piped) {
             for (target, recursive, unplaced) in places.find_targets(&run, scope, off) {
                 let word = unplaced.then(|| cmd.words.first().map(|w| w.text.clone()));
                 let kinds = Some(run.kinds.as_slice());
@@ -1755,7 +1946,7 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
             }
             return;
         }
-        let Some((change, words, recursive)) = change_of(cmd) else {
+        let Some((change, words, recursive)) = change_of(cmd, &reader) else {
             return;
         };
         let itself = link_itself(cmd);
@@ -1818,13 +2009,19 @@ fn judged(
     unplaced: Option<String>,
 ) -> Option<Found> {
     let file = crate::localfs::metadata(&target).is_ok_and(|meta| meta.is_file());
+    // What may be anything counts on no folder that is the user's only by its age.
+    let named = || {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        wipe::holds_stores(&name.to_lowercase())
+    };
+    let sure = file || *change != Change::Unknown || named();
     // A folder that holds a keypair further down is looked up only for a lock of it.
     let place = match places.ours(&target) {
         Some(place) => place,
         // A file of the user's counts only as a keypair whose owner loses read: no other change opens
         // it to look for one.
         None if file && change.lost(Kind::Key) == 0 => return None,
-        None if places.personal(&target) => Place::Personal,
+        None if sure && places.personal(&target) => Place::Personal,
         None if change.lost(Kind::Folder) != 0 && places.keyed_folder(&target) => Place::Personal,
         None => return None,
     };
@@ -2453,7 +2650,30 @@ fn first_number(arguments: &str) -> Option<String> {
 /// `0755`), a hexadecimal or a decimal number; [`Change::Unknown`] for one it does not spell
 /// (`stat.S_IRWXU`, a variable, perl's `oct("…")`).
 fn mode_in(arguments: &str) -> Change {
-    let Some(number) = first_number(arguments) else {
+    let mut depth = 0;
+    let given: Vec<&str> = arguments
+        .trim_start_matches('(')
+        .split(|c: char| {
+            depth += i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'));
+            c == ',' && depth == 0
+        })
+        .map(|argument| argument.trim().trim_start_matches("mode=").trim_start())
+        .collect();
+    // The argument that is a number, else one in an expression, but for what `int(sys.argv[1], 8)`
+    // reads.
+    let spelled = |argument: &&&str| argument.starts_with(|c: char| c.is_ascii_digit());
+    let read = |argument: &&str| {
+        let lower = argument.to_ascii_lowercase();
+        lower.contains("int(") || lower.contains('[')
+    };
+    let number = match given.iter().find(spelled) {
+        Some(argument) => first_number(argument),
+        None => given
+            .iter()
+            .filter(|a| !read(a))
+            .find_map(|a| first_number(a)),
+    };
+    let Some(number) = number else {
         return Change::Unknown;
     };
     let lower = number.to_ascii_lowercase();
@@ -2580,11 +2800,18 @@ pub fn decide_own(command: &str, cwd: &Path) -> Option<Verdict> {
 mod tests {
     use super::*;
 
-    fn mode(text: &str) -> Change {
-        octal(text)
-            .or_else(|| symbolic(text))
-            .unwrap_or(Change::Unknown)
+    /// [`change_of`] of `cmd` on its own: an expansion may be anything.
+    fn change_alone(cmd: &SimpleCommand) -> Option<(Change, Vec<Word>, bool)> {
+        change_of(cmd, &ALONE)
     }
+
+    const ALONE: Reader<'static> = Reader {
+        given: &|word| match word.dynamic {
+            true => Given::Anything,
+            false => Given::Shown(vec![word.text.clone()]),
+        },
+        paths: &|_| Vec::new(),
+    };
 
     /// Windows has no number for the account, and names it in `USERNAME` alone.
     #[test]
@@ -2876,7 +3103,7 @@ mod tests {
     fn install_find_and_typed_code_say_their_change() {
         let of = |line: &str| {
             let parsed = shell::parse(line);
-            change_of(&parsed.commands[0]).map(|(change, words, _)| {
+            change_alone(&parsed.commands[0]).map(|(change, words, _)| {
                 let words: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
                 (change.effect(Kind::Folder), words)
             })
@@ -2924,7 +3151,7 @@ mod tests {
         let run = |line: &str| {
             let parsed = shell::parse(line);
             let find = parsed.commands.iter().find(|c| c.program() == "find");
-            find_run_with(find.unwrap(), None)
+            find_run_with(find.unwrap(), None, &ALONE)
         };
         let r = run("find ~/.claude -maxdepth 0 -exec chmod 000 {} +").unwrap();
         assert!(!r.below && r.at_start && r.names.is_none());
@@ -2947,10 +3174,13 @@ mod tests {
             ("p, 0o777", Effect::Opened),
             ("p, 448", Effect::Kept),
             ("p, 0x1c0", Effect::Kept),
+            ("(p, mode=0o755)", Effect::Kept),
+            ("(p(1), 0o000)", Effect::Locked),
             ("p, stat.S_IRWXU", Effect::Locked),
         ] {
             assert_eq!(mode_in(arguments).effect(Kind::Folder), want, "{arguments}");
         }
+        assert_eq!(mode_in("p, int(sys.argv[1], 8)"), Change::Unknown);
         assert_eq!(first_number("p, -1, 20").as_deref(), Some("-1"));
         let code = "os.chmod('a,1', 0o7)";
         assert_eq!(masked(code, &string_spans(code)), "os.chmod('   ', 0o7)");
@@ -2960,7 +3190,7 @@ mod tests {
     fn a_command_says_its_change_its_targets_and_whether_it_recurses() {
         let of = |line: &str| {
             let parsed = shell::parse(line);
-            change_of(&parsed.commands[0]).map(|(change, words, recursive)| {
+            change_alone(&parsed.commands[0]).map(|(change, words, recursive)| {
                 let words: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
                 (change, words, recursive)
             })
