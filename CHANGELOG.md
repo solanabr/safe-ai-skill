@@ -19,10 +19,12 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - **Deploying a build folder no longer asks about the project's `.env`.** SafeAI now looks in the folder that is sent, so `cd dist && rsync -av ./ host:/srv/app/` asks only if `dist` holds an env or key file.
 - **Text about keys is only text.** A script that writes a README on SSH keys, or edits a heading that names `~/.aws/credentials`, runs.
 - **Listing names is not reading.** `git ls-files '.env*'`, `git check-ignore .env` and `env | cut -d= -f1 | tr '\n' ' '` pass, and so does a loop that lists env files. So does `git rm --cached .env`, which takes the file out of git and leaves it on disk.
-- **Code that mentions `env` is not an env file:** `{ ...process.env }`, `{ ...env }`, `config.env()`.
+- **Code that mentions `env` is not an env file:** `{ ...process.env }`, `{ ...env }`, `config.env()`. Neither is a search for it, such as `git grep -n 'process\.env'`.
+- **The text `.env` in a Perl or Ruby search or edit is only text:** `perl -pi -e 's/\.env/.env.local/' notes.txt`, `ruby -ne 'print if $_ =~ /\.env/' build.log`.
 - **Signing with the Solana wallet is left alone more often:**
   - a script that signs a login message and sends only the signature;
   - typed code that signs a devnet transaction or shows the public key;
+  - typed code that loads a program's keypair, or makes one where there is none;
   - a script whose own module loads the wallet and signs with it;
   - `solana balance --keypair <wallet>` started by a script;
   - a one-line check that the wallet file exists.
@@ -67,13 +69,14 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 - **From Medium, an env file counts too when a listing, `xargs` or a loop supplies its name.**
 - **`~/.pgpass`, PostgreSQL's password file, is a credential store.** `psql` itself keeps working.
 - **A key that `find` hands to a program,** or that a batch or config file uploads, is refused like the same command with the key's name typed.
+- **A credential file that typed Perl or awk opens** is refused like the path spelled out: Perl's `glob("~/…")`, awk's `system("cat ~/…")`.
 
 **Scripts and code the agent runs:**
 
 - **A new or changed script is read for a short list of things nothing brings back:** deleting, moving or locking your home or a personal folder, deleting the wallet or a keypair, showing or copying a keypair, and touching SafeAI's own files. It asks at Relaxed and Medium, and is refused at High and in headless runs. Scripts that sign with the wallet, clean `build/` or run tests say nothing, and committed scripts are not read for this. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed.
 - **What code starts is judged as the command it runs:** `subprocess.run(['rm', '-rf', …])`, `os.system`, `execSync`, and calls that do the same themselves, such as `shutil.rmtree`. So is code that git runs, as in `git submodule foreach` and `git rebase --exec`.
 - **Code that writes over a Solana keypair is judged like code that deletes it:** `open(path, 'w')`, `fs.writeFileSync`, or a redirect in a shell script. Typed code that does it is refused, whatever the file is called. A new or changed script asks at Relaxed and Medium, and is refused at High and in headless runs. Code that writes a keypair where there is none passes.
-- **A script that uses the wallet is judged by what happens to the key.** Sending the key to the network, to a file or to another program is refused.
+- **A script that uses the wallet is judged by what happens to the key.** Python or Node code that sends the key to the network or hands it to another program is refused. A script that writes the key to a file, and a shell script that sends it, asks first; at High and in headless runs it is refused.
 - **A Solana command that code starts on mainnet, or on a cluster that can't be told, is refused** if the same line typed would ask or be refused. Run it on its own line, and it gets its own answer.
 
 **Solana, with its rules on:**
