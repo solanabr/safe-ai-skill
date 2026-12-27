@@ -157,6 +157,28 @@ fn a_link_under_a_name_the_line_does_not_show_may_be_any_there() {
     w.assert_refused(&rows);
 }
 
+/// A link whose name holds brackets, which are text in quotes and after a `\`: `"n[x]"/*` is what is in it.
+#[test]
+fn brackets_in_a_links_name_are_text() {
+    let w = World::new("links-brackets");
+    let rows = [
+        "ln -s ~/Documents \"n[x]\" && rm -rf \"n[x]\"/*",
+        "ln -s ~/Documents n\\[x\\] && rm -rf n\\[x\\]/*",
+        "mkdir \"a[1]\" && ln -s ~/Documents \"a[1]/l\" && rm -rf \"a[1]\"/l/*",
+        "mkdir \"a[1]\" && ln -s ~/Documents \"a[1]/l\" && rm -rf \"a[1]\"/*/*",
+    ];
+    let row = |line: &str| (Call::bash(line), Call::bash("rm -rf ~/Documents/*"));
+    w.assert_refused(&rows.map(row));
+    let quiet = [
+        "ln -s ../shared \"[slug]\" && rm -rf \"[slug]\"/*",
+        "ln -sfn releases/3 \"v[1]\" && rm -rf \"v[1]\"/tmp",
+        "mkdir -p \"app/[slug]\" && ln -s ../../shared \"app/[slug]/shared\" && rm -rf \"app/[slug]\"/*",
+        "ln -s ~/Documents \"n[x]\" && rm -rf \"n[y]\"/*",
+        "ln -s ~/Documents \"n[x]\" && rm -rf \"n[x]\"",
+    ];
+    w.assert_silent(&quiet.map(Call::bash));
+}
+
 const EVERYDAY: &[&str] = &[
     "mv app/* b/ && rm -rf b/dist",
     "mv app/* b/ && rm -rf b/dist/*",

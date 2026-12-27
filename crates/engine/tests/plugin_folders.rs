@@ -309,6 +309,54 @@ fn git_updates_reads_and_deletes_of_a_clone_are_left_alone() {
     assert!(denied(&w.bash(&format!("rm -rf {clone}"), Tier::High)));
 }
 
+/// What an archive or a patch puts into a folder has names the line does not give, so in the plugins' folder
+/// it may replace the installed plugin.
+#[test]
+fn unpacking_over_the_plugin_is_denied_at_every_tier() {
+    let w = World::new("unpack");
+    with_clones(&w);
+    let plugins = "~/.claude/plugins";
+    for command in [
+        format!("tar xzf a.tgz -C {plugins}"),
+        format!("unzip a.zip -d {plugins}"),
+        format!("cd {plugins} && tar xzf a.tgz"),
+        format!("cd {plugins} && cpio -i < a.cpio"),
+        format!("curl -L https://example.org/a.tgz | tar xz -C {plugins}"),
+        format!("tar xzf a.tgz -C {plugins}/cache"),
+        format!("tar xzf a.tgz -C {plugins}/cache/stbr"),
+        format!("tar xzf a.tgz -C {plugins}/data"),
+        format!("tar xzf a.tgz -C {plugins}/marketplaces"),
+        format!("unzip a.zip -d {plugins}/marketplaces/stbr"),
+        format!("tar xzf a.tgz -C {plugins} cache/stbr"),
+        format!("cd {plugins} && patch -p1 < x.patch"),
+    ] {
+        for tier in TIERS {
+            let v = w.bash(&command, tier);
+            assert!(denied(&v), "{command} at {tier:?}: {v:?}");
+        }
+    }
+    for command in [
+        // Above it: a backup of the home or of the config folder.
+        "tar xzf a.tgz -C ~".to_string(),
+        "tar xzf ~/.claude/backup.tgz -C ~".to_string(),
+        "tar xzf a.tgz -C ~/.claude".to_string(),
+        "cd ~/.claude && tar xzf a.tgz".to_string(),
+        "cd ~ && git apply .claude/x.patch".to_string(),
+        // Beside it.
+        format!("tar xzf a.tgz -C {plugins}/cache/other"),
+        format!("tar xzf a.tgz -C {plugins}/cache/other/tool/1.0.0"),
+        format!("tar xzf a.tgz -C {plugins}/marketplaces/other"),
+        format!("tar xzf a.tgz -C {plugins} cache/other/tool"),
+        format!("cd {plugins}/cache/stbr && ls; cd /tmp && tar xzf a.tgz"),
+        format!("tar tzf {plugins}/a.tgz"),
+    ] {
+        for tier in [Tier::Off, Tier::Relaxed] {
+            let v = w.bash(&command, tier);
+            assert!(v.is_none(), "{command} at {tier:?}: {v:?}");
+        }
+    }
+}
+
 /// A config dir moved elsewhere (`CLAUDE_CONFIG_DIR`) counts as the default one. The path is
 /// quoted, as it must be in Git Bash: there an unquoted `C:\…` loses its backslashes to the
 /// shell and names a relative path, which the gate, reading the line as the shell does, rightly

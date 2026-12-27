@@ -349,6 +349,18 @@ impl Text {
                     let made = links.made.iter().filter(matches);
                     found.extend(made.map(|made| (made.clone(), after(i))));
                 }
+                // A name in quotes is text (`ln -s ~/x "n[x]"; rm -rf "n[x]"/*`), and one that no file
+                // matches stays as it is.
+                let spelled = at.join(name.as_ref());
+                if links.made.contains(&spelled) {
+                    found.push((spelled, after(i)));
+                    return found;
+                }
+                // So is a folder's that the line makes one in.
+                if links.made.iter().any(|made| made.starts_with(&spelled)) {
+                    at = spelled;
+                    continue;
+                }
                 return found;
             }
             at.push(name.as_ref());

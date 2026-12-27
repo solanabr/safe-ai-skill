@@ -7004,29 +7004,51 @@ fn plugin_source(rel: &str, root: &Path) -> bool {
     rest == MARKETPLACE_LIST && names_it()
 }
 
-/// The folders that `cmd` fills with files of names it does not give: where an unpacker writes, and where a
-/// `patch` or a `git apply` changes files.
+/// The folders that `cmd` fills with files of names it does not give: where an unpacker writes, or each thing it
+/// takes out of the archive by name, and where a `patch` or a `git apply` changes files.
 fn filled_folders(cmd: &SimpleCommand) -> Vec<String> {
+    let named = folders::unpacked(cmd);
+    if !named.is_empty() {
+        return named;
+    }
     let unpacked = unpack_targets(cmd).into_iter();
     let patched = crate::gates::unpack::patch_line(cmd).map(|patch| patch.into);
     unpacked.chain(patched).map(|word| word.text).collect()
 }
 
-/// Which of the places [`plugin_source`] says what fills one of the folders `paths` may change: those below
-/// it, of the known `surfaces`, and it itself where it is in one.
-fn sources_in(
-    paths: &[PathBuf],
-    surfaces: &[PathBuf],
-    cwd: &Path,
-    homes: &ConfigHomes,
-) -> Vec<PathBuf> {
-    let source = |path: &&PathBuf| surface_of(path, cwd, homes) == Some(Surface::PluginSource);
-    let mut out: Vec<PathBuf> = paths.iter().filter(source).cloned().collect();
-    let below = |known: &&PathBuf| paths.iter().any(|path| known.starts_with(path));
-    let clones = surfaces.iter().filter(below);
-    let clones = clones.filter(|known| crate::localfs::exists(known));
-    out.extend(clones.filter(source).cloned());
-    out
+/// Whether filling the folder `path` may replace the installed plugin, its data, or what an install copies it
+/// from ([`plugin_source`]): `plugins` in Claude Code's config dir and the folders below it that hold one, by the
+/// known `surfaces`. Not a folder above `plugins`: a backup of `~/.claude` is unpacked there.
+fn fills_ours(path: &Path, surfaces: &[PathBuf], cwd: &Path, homes: &ConfigHomes) -> bool {
+    let own = surface_of(path, cwd, homes);
+    if matches!(own, Some(Surface::PluginSource | Surface::PluginFolders)) {
+        return true;
+    }
+    let norm = normalize_path(&path.to_string_lossy());
+    let roots = homes.home.iter().map(|home| home.join(".claude"));
+    let mut roots = roots
+        .chain(homes.config_dir.clone())
+        .flat_map(|root| spellings_of(&root));
+    let below = roots.any(|root| rel_to(&norm, &root).is_some_and(|rel| is_under(rel, "plugins")));
+    let prefix = format!("{}/", norm.trim_end_matches('/'));
+    below
+        && surfaces.iter().any(|known| {
+            let known_norm = normalize_path(&known.to_string_lossy());
+            known_norm.starts_with(&prefix)
+                && crate::localfs::exists(known)
+                && surface(&known_norm, cwd, homes) == Some(Surface::PluginSource)
+        })
+}
+
+/// Why a command that fills `folder` is refused.
+fn fills_reason(folder: &str) -> String {
+    let shown: String = folder.chars().take(160).collect();
+    format!(
+        "safe-ai-skill tamper tripwire: this puts files into `{shown}` without naming them, and that folder \
+         holds the installed safe-ai-skill plugin, its data, or the copy it is installed from, which they may \
+         replace; unpack them somewhere else and copy what you need, or ask the user to make the change \
+         themselves."
+    )
 }
 
 /// A marketplace's list of its plugins, in its own folder.
@@ -10411,18 +10433,15 @@ fn decide_line_writes(
             continue;
         }
         for folder in filled_folders(&cmd) {
-            let sources = sources_in(&places.resolve(&folder, homes), &surfaces, cwd, homes);
-            touches.extend((!sources.is_empty()).then(|| Touch {
-                itself: false,
-                glob: false,
-                paths: sources,
-                here: None,
-                raw: folder.clone(),
-                op: Op::Write(Content::Unknown),
-                inferred: false,
-                unseen,
-                appends: false,
-            }));
+            // Where the line is by now, or each folder it may be in.
+            let now = places.where_now(&folder, homes).map(|path| vec![path]);
+            let paths = now.unwrap_or_else(|| places.resolve(&folder, homes));
+            if paths
+                .iter()
+                .any(|path| fills_ours(path, &surfaces, cwd, homes))
+            {
+                return Some(Verdict::Deny(fills_reason(&folder)));
+            }
         }
         for raw in folders::unpacked(&cmd) {
             let guards = |path: &PathBuf| {
