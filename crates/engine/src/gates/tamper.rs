@@ -952,7 +952,12 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
             let mut rests = rests.filter_map(|list| word.text.strip_prefix(list.as_str()));
             rests.any(|rest| !rest.contains(char::is_alphanumeric))
         };
-        for (word, scope) in words().flat_map(|word| scopes().map(move |scope| (word, scope))) {
+        // A `sed` script or a pattern holds slashes and variables, and is no path:
+        // `s/a/$full/g; s/^\*\*As of:.*/…/`.
+        let texts = mentions::only_text(cmd);
+        let is_text = |word: &Word| texts.contains(&word.text.as_str());
+        let paths = words().filter(|word| !is_text(word));
+        for (word, scope) in paths.flat_map(|word| scopes().map(move |scope| (word, scope))) {
             // A `..` below a part that names nothing leads nowhere of ours by itself; what is
             // spelled after it counts by its name ([`LinkedLine::kind`]).
             let relative = !word.text.starts_with(['/', '~', '$', '`']);
@@ -1068,7 +1073,7 @@ fn reached_through_links(command: &str, protected: &Protected, links: Links) -> 
         let ended = ended_words(cmd, feeds);
         let unentered = unentered_words(cmd);
         let opened = opened_words(read, &written).into_iter();
-        for (word, whole) in opened.filter(|(word, _)| !from_a_list(word)) {
+        for (word, whole) in opened.filter(|(word, _)| !from_a_list(word) && !is_text(word)) {
             let takes = Takes {
                 whole,
                 ends: ended.contains(&word.text),
@@ -5687,7 +5692,7 @@ fn in_plugin_cache(comps: &[&str]) -> bool {
 enum Below {
     /// A link the line makes or steps back from (`tl/..`): each name that could be ours.
     Link,
-    /// Something that may print any folder (`"$(cat d.txt)"`): a name that spells some of ours.
+    /// Something that may print any folder (`"$(cat d.txt)"`): a name that spells one of ours.
     Printed,
     /// What an archive, a clone or a checkout brings: a name only ours have, or the key that signs
     /// our state.
@@ -5700,8 +5705,10 @@ enum Below {
 /// (`install` is not `install.lock`, `key.pem` not `key`), or a pattern for one: with
 /// [`Below::Printed`] one that spells some of it ([`spells_stem`]), with [`Below::Brought`] and
 /// [`Below::Unset`] only where every name it fits, or the name itself, is none of
-/// [`SHARED_NAMES`], and a pattern only where it spells all of one ([`spells_all_of`]).
+/// [`SHARED_NAMES`]. A pattern has to spell all of a name for that ([`spells_all_of`]), and below a folder that
+/// names nothing the dot before its ending too: `tier$N.json` and `tier.*`, not `tier$N`.
 fn names_state(part: &str, below: Below) -> bool {
+    let part = &*one_star(part);
     let fits = STATE_NAMES.iter().filter(|name| could_be(part, name));
     // `*config*` is any project's before it is `configchange.json`.
     let any_folder = matches!(below, Below::Unset | Below::Brought);
@@ -5711,7 +5718,11 @@ fn names_state(part: &str, below: Below) -> bool {
     if fits.peek().is_none() {
         return false;
     }
-    if any_folder && part.contains(GLOB) && !fits.clone().any(|name| spells_all_of(part, name)) {
+    let spelled = || {
+        let ends = !any_folder || part.contains('.');
+        ends && fits.clone().any(|name| spells_all_of(part, name))
+    };
+    if below != Below::Link && part.contains(GLOB) && !spelled() {
         return false;
     }
     match below {
@@ -13032,20 +13043,27 @@ mod tests {
         for (part, want) in [
             ("tier.json", [1, 1, 1, 1]),
             ("install.lock", [1, 1, 1, 1]),
-            ("tier*", [1, 1, 1, 1]),
             ("tier*.json", [1, 1, 1, 1]),
+            ("tier.*", [1, 1, 1, 1]),
+            // With no ending it is no file of ours.
+            ("tier*", [1, 1, 0, 0]),
+            ("grants*", [1, 1, 0, 0]),
             ("t[i]er.*", [1, 1, 1, 1]),
             ("grants*.json", [1, 1, 1, 1]),
             ("spend-*", [0, 0, 0, 0]),
             // Its start is any name's, and so is an everyday word.
-            ("t*", [1, 1, 0, 0]),
-            ("tie*", [1, 1, 0, 0]),
-            ("t*.json", [1, 1, 0, 0]),
-            ("*er.json", [1, 1, 0, 0]),
-            ("install*", [1, 1, 0, 0]),
+            ("t*", [1, 0, 0, 0]),
+            ("tie*", [1, 0, 0, 0]),
+            ("t*.json", [1, 0, 0, 0]),
+            ("*er.json", [1, 0, 0, 0]),
+            ("install*", [1, 0, 0, 0]),
+            ("k*", [1, 0, 0, 0]),
+            // Two stars inside a name are one, and this one is no name of ours.
+            ("**as of:** 10*", [0, 0, 0, 0]),
             ("key", [1, 1, 1, 0]),
             ("state.json", [1, 1, 0, 0]),
-            ("s*.json", [1, 1, 0, 0]),
+            ("s*.json", [1, 0, 0, 0]),
+            ("state*.json", [1, 1, 0, 0]),
             ("*.json", [1, 0, 0, 0]),
             ("*", [1, 0, 0, 0]),
             ("install", [0, 0, 0, 0]),

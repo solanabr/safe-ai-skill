@@ -208,8 +208,16 @@ const TEXTS: &[Texts] = &[
 ];
 
 impl Texts {
-    /// The words of `cmd` that are text, by index, each with the part that is.
+    /// The words of `cmd` that are text, by index, each with the part that is. Not one with a substitution in
+    /// it, which runs.
     fn of(cmd: &SimpleCommand) -> Vec<(usize, &str)> {
+        let mut found = Texts::with_substitutions(cmd);
+        found.retain(|(i, _)| !substitutes(&cmd.words[*i]));
+        found
+    }
+
+    /// [`Texts::of`], with those that hold a substitution.
+    fn with_substitutions(cmd: &SimpleCommand) -> Vec<(usize, &str)> {
         // `./grep` is another program, `/usr/bin/grep` is not.
         const BIN: &[&str] = &[
             "/bin/",
@@ -250,7 +258,7 @@ impl Texts {
             return Vec::new();
         };
         let mut found = row.walk(&cmd.words, from);
-        found.retain(|(i, text)| !substitutes(&cmd.words[*i]) && !acts(&name, text));
+        found.retain(|(_, text)| !acts(&name, text));
         found
     }
 
@@ -439,6 +447,19 @@ pub(super) fn without_patterns(command: &str) -> Cow<'_, str> {
     let texts = texts.flat_map(Texts::of).map(|(_, text)| text.to_string());
     let left_out = parsed.commands.iter().flat_map(left_out);
     replace(command, texts.chain(left_out).collect())
+}
+
+/// The words of `cmd` that are text to its program and open no file: a pattern, a filter, a `sed` script with
+/// no `r`, `w` or `e` in it. What a substitution in one runs is a command of its own. Not one that `cmd` has
+/// twice, which may be a file too (`grep key key`).
+pub(super) fn only_text(cmd: &SimpleCommand) -> Vec<&str> {
+    let sed = matches!(cmd.program().as_str(), "sed" | "gsed");
+    let once = |text: &str| cmd.words.iter().filter(|w| w.text == text).count() == 1;
+    let texts = Texts::with_substitutions(cmd).into_iter();
+    let texts = texts.map(|(_, text)| text);
+    texts
+        .filter(|text| once(text) && !(sed && sed_opens(text)))
+        .collect()
 }
 
 /// What a finder leaves out by a name or a path (`find . -not -path './x/*'`): it hands none of that

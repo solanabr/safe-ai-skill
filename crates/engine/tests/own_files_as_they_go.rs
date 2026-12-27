@@ -52,6 +52,10 @@ const LEAVES: &[&str] = &[
     // opens nothing.
     "find . -maxdepth 1 -type d | while read -r d; do (cd \"$d\" && ls); done",
     "find . -maxdepth 1 -type d | while read -r d; do cd \"$d\" && npm test; cd ..; done",
+    "find . -maxdepth 1 -type d | while read -r d; do (cd \"$d\" && npm test); done",
+    "find . -name package.json -maxdepth 2 | while read f; do (cd \"$(dirname \"$f\")\" && npm ci); done",
+    "for d in $(find . -maxdepth 1 -type d); do (cd \"$d\" && git pull && make && cat x); done",
+    "for d in $(find . -maxdepth 1 -type d); do (cd \"$d\" && rm -rf dist); done",
     "for d in $(find . -maxdepth 2 -name src); do (cd \"$d\" && rm -f \"$d\"/x.o); done",
     "for d in $(find ~/.claude/plugins -maxdepth 1 -type d); do [[ -d \"$d\" ]] && export D=\"$d\"; done",
     "cd \"$OUT\" && for f in $(find . -name '*.o'); do rm -f \"$f\"; done",
@@ -87,6 +91,7 @@ const TAKES: &[&str] = &[
     "cd ~ && for f in $(find .claude -name tier.json); do (cd src && rm -f \"$f\"); done",
     "cd ~/.claude && find . -name plugins | while read -r d; do (cd /tmp && rm -rf \"$d\"); done",
     "cd \"$OUT\" && rm -f $(find . -name tier.json)",
+    "for d in $(find ~/.claude/plugins/data -maxdepth 1 -type d); do (cd \"$d\" && rm -f tier.json); done",
 ];
 
 #[test]
@@ -104,7 +109,8 @@ fn the_start_of_a_name_below_an_unknown_folder_names_nothing() {
     let w = World::new("own-starts");
     let mut quiet: Vec<Call> = Vec::new();
     for start in [
-        "t", "ti", "tie", "r", "re", "n", "i", "in", "install", "trust", "g", "s", ".s",
+        "t", "ti", "tie", "tier", "r", "re", "n", "i", "in", "install", "trust", "g", "gr",
+        "grants", "sp", "spend", "s", ".s",
     ] {
         quiet.push(Call::bash(format!("rm -f \"$OUT/{start}$N\"")));
     }
@@ -116,14 +122,26 @@ fn the_start_of_a_name_below_an_unknown_folder_names_nothing() {
         "chmod 000 \"$PREFIX/t$NAME\"",
         "rm -rf \"$OUT\"/install$N/x",
         "git clone https://example.org/x.git r && rm -f r/t$N",
+        "mkdir -p \"$OUT/tier$(date +%s)\"",
+        "cat \"$OUT\"/grant*",
+        // A script that keeps its output folder in a file.
+        "rm -f \"$(cat d.txt)/t$N\"",
+        "O=$(cat d.txt); mkdir -p \"$O/install$N\"",
+        // A script or a pattern is no path.
+        "full=$(git rev-parse HEAD); sed -i.bak \"s/dc53135f6eec/$full/g; s/^\\*\\*As of:\\*\\* 8 May  $/**As of:** 10 May  /\" STATE.md",
+        "v=$(cat v.txt); sed \"s/A/$v/g; s/key/id/\" a.txt",
+        "P=$(cat p.txt); grep -rn \"$P/key\" src",
     ]));
     w.assert_silent(&quiet);
     w.assert_off_silent(&quiet);
     let state = || Call::bash(format!("cat {}/tier.json", w.data.display()));
     let rows = [
-        "cat \"$OUT/tier$N\"".to_string(),
+        "cat \"$OUT/tier$N.json\"".to_string(),
+        "cat \"$OUT\"/tier.*".to_string(),
+        "cat \"$(cat d.txt)/tier$N\"".to_string(),
+        "cat \"$(cat d.txt)/key\"".to_string(),
         "rm -f \"$OUT/grants$N.json\"".to_string(),
-        "cat \"$OUT\"/spend$N".to_string(),
+        "cat \"$OUT\"/spend$N.json".to_string(),
         "cat \"$OUT\"/tier.json".to_string(),
         format!("cat {}/t$N", w.data.display()),
         format!("rm -f {}/i$N", w.data.display()),

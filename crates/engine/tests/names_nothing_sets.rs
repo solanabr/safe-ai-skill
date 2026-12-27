@@ -103,6 +103,7 @@ const SILENT: &[&str] = &[
     "cd \"$SG_DIR\" && tar -czf ../step.tgz .",
     "cd \"$SG_DIR\" && tar -czf x.tgz *",
     "cd \"$SG_DIR/app\" && grep -rn foo .",
+    "cat \"$SG_X/t$SG_Y.json\"",
     // A subshell's `cd` ends with it.
     "(cd \"$(cat d.txt)\" && ls); cat state.json",
 ];
@@ -127,7 +128,7 @@ const OURS: &[&str] = &[
     "find . -not -path './app/*' -path './.safe-ai-skill/*' -exec cat {} +",
     "shopt -s dotglob; ls; shopt -u dotglob; rm -rf ~/?claude",
     "cat \"$SG_X/sub\"/tier.json",
-    "cat \"$SG_X/t$SG_Y.json\"",
+    "cat \"$SG_X/tier$SG_Y.json\"",
     "rm \"$SG_X\"/install.lock",
     "cd \"$SG_X\" && rm install.lock",
     "cd \"$SG_X\" && rm -rf .claude/plugins",
