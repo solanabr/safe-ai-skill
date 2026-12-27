@@ -5855,6 +5855,10 @@ struct Line {
     dir: Option<PathBuf>,
     /// Why an archive the line builds can hold something secret, if one can.
     archive: Option<String>,
+    /// What it copies on this machine, looked at for such an archive.
+    copies: std::cell::OnceCell<Vec<crate::gates::tamper::folders::Copied>>,
+    /// The line itself, and the folder it starts in.
+    start: (String, PathBuf),
     /// It uses `shift`: a parameter's number does not say which argument it is.
     shifts: bool,
     /// The variables a statement of their own sets, whatever the rest of the line does; and
@@ -6162,6 +6166,7 @@ impl Line {
         let parsed = crate::context::shell::parse(command);
         let mut line = Line {
             dir: crate::localfs::is_dir(cwd).then(|| cwd.to_path_buf()),
+            start: (command.to_string(), cwd.to_path_buf()),
             ..Line::default()
         };
         let place = Place {
@@ -6606,7 +6611,11 @@ impl Line {
                 return Some(unknown());
             }
             let path = dir.join(expand_tilde(from)).join(expand_tilde(file));
-            match secret_below(&path, &packed.left_out, policy) {
+            let copies = self.copies.get_or_init(|| {
+                let (line, cwd) = &self.start;
+                exfil::folders::copies_of(&crate::context::shell::parse(line), cwd)
+            });
+            match exfil::folders::secret_in(&path, &packed.left_out, copies, policy) {
                 Below::Nothing => None,
                 Below::Secret(secret) => {
                     Some(format!("on a line that packs `{secret}` into an archive"))

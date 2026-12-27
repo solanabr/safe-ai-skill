@@ -3,13 +3,17 @@
 //! up it asks when what is sent holds an env file or a key file that the command does not leave out,
 //! found by the archive rule's own look below a path ([`secrets::secret_below`]). A relative path is
 //! looked at from the folder the line is in at that point ([`targets::walk`]); after a `cd` the hook
-//! cannot place it says nothing.
+//! cannot place it says nothing. What the line itself has copied into it by then counts under the
+//! name it has where it comes from (`cp .env dist/config.txt && scp -r dist host:`).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::{normalize_host, parse_url, positionals};
+use crate::context::shell::{Parsed, SimpleCommand, Streams, Word};
 use crate::gate::Verdict;
 use crate::gates::secrets::{self, Below};
+use crate::gates::tamper::folders::{dotglob, every_copy, leaves_out, Copied};
 use crate::gates::{copyargs, creddump, envread, targets};
 use crate::policy::Policy;
 
@@ -23,6 +27,8 @@ struct Sent {
     host: String,
     /// The folder the command runs in; `None` when that cannot be known.
     dir: Option<PathBuf>,
+    /// What the line has copied by then.
+    copies: Vec<Copied>,
 }
 
 /// Programs one of whose words starts a folder upload this reads.
@@ -48,7 +54,7 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
                 }
                 let full = cwd.join(secrets::expand_tilde(path));
                 let host = &sent.host;
-                match secrets::secret_below(&full, &sent.left_out, policy) {
+                match secret_in(&full, &sent.left_out, &sent.copies, policy) {
                     Below::Nothing => None,
                     Below::Secret(name) => Some(Verdict::Ask(format!(
                         "safe-ai-skill: this sends `{shown}` to `{host}`, and `{name}` is in it; \
@@ -66,18 +72,157 @@ pub(super) fn decide(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdi
     })
 }
 
-/// What each command of `command` sends to another host.
-fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
-    let parsed = crate::context::shell::parse(command);
+/// Most places that what is sent comes from by the line's own copies, and how long looking there may
+/// take in all: past either it holds more than is looked at.
+const MOST_ORIGINS: usize = 64;
+const MOST_TIME: Duration = Duration::from_millis(2500);
+
+/// [`secrets::secret_below`] of `path`, and of what `copies` put there or below it: a file under the
+/// name it comes from, a copy of a copy too. `left_out` goes by the name each has where it is sent
+/// from.
+pub(crate) fn secret_in(
+    path: &Path,
+    left_out: &[String],
+    copies: &[Copied],
+    policy: &Policy,
+) -> Below {
+    let started = Instant::now();
+    let found = secrets::secret_below(path, left_out, policy);
+    if found != Below::Nothing || copies.is_empty() {
+        return found;
+    }
+    let path = targets::lexical(path);
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut open = vec![path.clone()];
+    while let Some(place) = open.pop() {
+        for copy in copies {
+            let Some((from, below)) = copy.puts_at(&place) else {
+                continue;
+            };
+            let first = place == path;
+            let stays = |pattern: &String| leaves_out(pattern.trim_start_matches("./"), &below);
+            let name = Path::new(from.file_name().unwrap_or_default());
+            let skips = |pattern: &String| leaves_out(pattern.trim_start_matches("./"), name);
+            if (first && left_out.iter().any(stays))
+                || copy.left_out.iter().any(skips)
+                || seen.contains(&from)
+            {
+                continue;
+            }
+            if seen.len() == MOST_ORIGINS || started.elapsed() > MOST_TIME {
+                return Below::TooMany;
+            }
+            // A file goes by its new name, which is not left out.
+            let left_out = match crate::localfs::is_file(&from) {
+                true => Vec::new(),
+                false => [left_out, &copy.left_out].concat(),
+            };
+            match secrets::secret_below(&from, &left_out, policy) {
+                Below::Nothing => {}
+                found => return found,
+            }
+            seen.push(from.clone());
+            open.push(from);
+        }
+    }
+    Below::Nothing
+}
+
+/// What the line `parsed`, which starts in `cwd`, copies on this machine or packs into an archive.
+pub(crate) fn copies_of(parsed: &Parsed, cwd: &Path) -> Vec<Copied> {
+    let mut copies = Vec::new();
+    let dots = dotglob(&parsed.commands);
+    walk(parsed, cwd, &mut |cmd, streams, scope| {
+        follow_copies(cmd, streams, scope, dots, &mut copies)
+    });
+    copies
+}
+
+/// [`targets::walk`] of the line `parsed` from `cwd`.
+fn walk(
+    parsed: &Parsed,
+    cwd: &Path,
+    visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &targets::Scope<'_>),
+) {
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
     let home = homes.first().map(PathBuf::as_path);
     let root = envread::session_root(cwd);
     let start = targets::Scope::new(&env, home, root.as_deref(), cwd, true);
+    targets::walk(parsed, start, &mut |cmd, streams, scope| {
+        visit(cmd, streams, scope)
+    });
+}
+
+/// Add what `cmd` copies, moves, installs or packs to `copies`, and take out what it removes of it.
+fn follow_copies(
+    cmd: &SimpleCommand,
+    streams: Option<&Streams>,
+    scope: &targets::Scope<'_>,
+    dots: bool,
+    copies: &mut Vec<Copied>,
+) {
+    let places = |text: &str| -> Vec<PathBuf> {
+        let word = cmd.words.iter().find(|word| word.text == text);
+        let texts = scope.texts(&word.cloned().unwrap_or_else(|| Word::spelled(text)));
+        let dir = scope.dir.as_deref();
+        let paths = texts.iter().filter_map(|t| targets::absolute(&t.text, dir));
+        paths.collect()
+    };
+    if matches!(cmd.program().as_str(), "rm" | "unlink" | "shred") {
+        let gone = cmd.words.iter().skip(1);
+        let gone: Vec<PathBuf> = gone.flat_map(|word| places(&word.text)).collect();
+        copies.retain(|copy| !gone.iter().any(|place| copy.is_under(place)));
+        return;
+    }
+    let words: Vec<&str> = cmd.words.iter().map(|word| word.text.as_str()).collect();
+    let uploads = || {
+        let args = cmd.words.get(1..).unwrap_or_default();
+        let to = crate::gates::wipe::rsync_operands(args).pop();
+        cmd.program() == "rsync" && to.is_some_and(|w| copyargs::remote_path(&w.text).is_some())
+    };
+    let new = match secrets::packed(&words) {
+        Some(packed) => {
+            let named = packed.archive.filter(|archive| archive != "-");
+            let archives = match named {
+                Some(archive) => places(&archive),
+                None => {
+                    let written = streams.into_iter().flat_map(|s| s.written());
+                    written.flat_map(|word| places(&word.text)).collect()
+                }
+            };
+            let from = packed.files.iter();
+            let from: Vec<PathBuf> = from
+                .flat_map(|(dir, file)| places(&join(dir, file)))
+                .collect();
+            let new = archives.iter().flat_map(|archive| {
+                let left_out = &packed.left_out;
+                let from = from.iter().cloned();
+                from.map(|from| Copied::of(from, archive.clone(), left_out.clone()))
+            });
+            new.collect()
+        }
+        // What goes to another machine is no copy on this one.
+        None if uploads() => Vec::new(),
+        None => every_copy(cmd, dots, &places),
+    };
+    copies.extend(
+        new.into_iter()
+            .filter(|copy| !copies.contains(copy))
+            .collect::<Vec<_>>(),
+    );
+}
+
+/// What each command of `command` sends to another host.
+fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
+    let parsed = crate::context::shell::parse(command);
     let mut out = Vec::new();
-    // The words of each command that packs, with the folder it runs in.
-    let mut packers: Vec<(Vec<String>, Option<PathBuf>)> = Vec::new();
-    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+    // The words of each command that packs, with the folder it runs in and what is copied by then.
+    let mut packers: Vec<(Vec<String>, Option<PathBuf>, Vec<Copied>)> = Vec::new();
+    let mut copies: Vec<Copied> = Vec::new();
+    let dots = dotglob(&parsed.commands);
+    walk(&parsed, cwd, &mut |cmd, streams, scope| {
+        follow_copies(cmd, streams, scope, dots, &mut copies);
         let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
         let found = match cmd.program().as_str() {
             "scp" => scp(&words),
@@ -87,34 +232,52 @@ fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
                 let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
                 if secrets::packed(&words).is_some() {
                     let words = words.into_iter().map(str::to_string).collect();
-                    packers.push((words, scope.dir.clone()));
+                    packers.push((words, scope.dir.clone(), copies.clone()));
                 }
                 return;
             }
         };
         out.extend(found.into_iter().map(|sent| Sent {
+            paths: spelled_out(&sent.paths, cmd, scope),
             dir: scope.dir.clone(),
+            copies: copies.clone(),
             ..sent
         }));
     });
     for (words, sent) in streamed(command) {
         // A loop runs it in more folders than one.
-        let mut dirs: Vec<Option<PathBuf>> = Vec::new();
-        for (_, dir) in packers.iter().filter(|(packer, _)| *packer == words) {
-            if !dirs.contains(dir) {
-                dirs.push(dir.clone());
+        let mut runs: Vec<(Option<PathBuf>, Vec<Copied>)> = Vec::new();
+        for (_, dir, copies) in packers.iter().filter(|(packer, ..)| *packer == words) {
+            if !runs.iter().any(|(at, by)| (at, by) == (dir, copies)) {
+                runs.push((dir.clone(), copies.clone()));
             }
         }
         // One the walk does not show runs where the line starts.
-        if dirs.is_empty() {
-            dirs.push(Some(cwd.to_path_buf()));
+        if runs.is_empty() {
+            runs.push((Some(cwd.to_path_buf()), copies.clone()));
         }
-        out.extend(dirs.into_iter().map(|dir| Sent {
+        out.extend(runs.into_iter().map(|(dir, copies)| Sent {
             dir,
+            copies,
             ..sent.clone()
         }));
     }
     out
+}
+
+/// `paths`, words of `cmd`, with the variables of the line as what they stand for: `for d in app
+/// dist; do scp -r "$d" host:; done` sends both.
+fn spelled_out(paths: &[String], cmd: &SimpleCommand, scope: &targets::Scope<'_>) -> Vec<String> {
+    let texts = |path: &String| -> Option<Vec<String>> {
+        let word = cmd.words.iter().find(|word| word.text == *path)?;
+        let texts = scope.texts(word);
+        let texts: Vec<String> = texts.into_iter().map(|text| text.text).collect();
+        (path.contains('$') && !texts.is_empty()).then_some(texts)
+    };
+    let paths = paths.iter();
+    paths
+        .flat_map(|path| texts(path).unwrap_or_else(|| vec![path.clone()]))
+        .collect()
 }
 
 /// The host of a remote operand of scp or rsync: `[user@]host:path`, rsync's `host::module`, or a
@@ -149,7 +312,7 @@ fn upload(operands: &[&str], left_out: Vec<String>) -> Vec<Sent> {
         paths,
         left_out,
         host,
-        dir: None,
+        ..Sent::default()
     }]
 }
 
@@ -345,7 +508,7 @@ fn mirror(words: &[&str], host: Option<String>) -> Option<Sent> {
         paths: vec![path],
         left_out,
         host: host.unwrap_or_else(|| "the remote host".to_string()),
-        dir: None,
+        ..Sent::default()
     })
 }
 
@@ -405,7 +568,7 @@ fn streamed_to(
                     .collect(),
                 left_out: packed.left_out,
                 host,
-                dir: None,
+                ..Sent::default()
             };
             out.push((words.into_iter().map(str::to_string).collect(), sent));
         }
@@ -452,6 +615,7 @@ mod tests {
             left_out: left_out.iter().map(|p| p.to_string()).collect(),
             host: host.to_string(),
             dir: Some(PathBuf::from("/nonexistent-folders")),
+            copies: Vec::new(),
         };
         assert_eq!(
             sent_by("scp -r -P 22 . me@host:/srv"),

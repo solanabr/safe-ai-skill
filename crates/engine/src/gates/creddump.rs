@@ -83,7 +83,7 @@ use std::path::{Path, PathBuf};
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::cds::{self, Folder};
-use crate::gates::copyargs::{CopyArgs, Dest};
+use crate::gates::copyargs::{self, CopyArgs, Dest};
 use crate::gates::gitguard::GitRm;
 use crate::gates::innerlinks::{self, Inside};
 use crate::gates::targets::{cdpath_at, cdpath_search, Cdpath, Searched};
@@ -1034,7 +1034,8 @@ fn listed_host(host: &str, policy: &Policy, tier: Tier) -> bool {
 /// 2. a variable that holds the file's text, whole or several lines of it, in the words of a sink
 ///    (`E=$(cat .env)`, a `read` or `for` over it: [`Held`]);
 /// 3. a file a reader of it wrote, named later by a sink (`cat .env | tee /tmp/x; curl -T /tmp/x
-///    …`), also a copy of that one;
+///    …`), or a copy of it (`cp .env x.txt && scp x.txt host:`), also a copy of that one. A folder
+///    the line copies it into is [`crate::gates::exfil`]'s, which asks as for one that holds it;
 /// 4. a command naming an env file whose following words run a sink or network code, or load
 ///    a remote script or module (`dotenv -e .env -- curl …`, `docker run --env-file .env img
 ///    curl …`, `deno run --env-file=.env https://…`);
@@ -1076,6 +1077,9 @@ fn env_to_network(
         assigned: Vec::new(),
         held: Vec::new(),
         written: Vec::new(),
+        copied: Vec::new(),
+        folders: Vec::new(),
+        dirs: vec![cwd.to_path_buf()],
         headers: None,
         dumped: None,
         loader: None,
@@ -1121,6 +1125,12 @@ struct EnvToNetwork<'a> {
     held: Vec<(String, Held)>,
     /// The files env data was written to, each with the env file it is from.
     written: Vec<(String, String)>,
+    /// The same of the copies of an env file: one counts where it is named itself, not where the
+    /// folder it is in is sent.
+    copied: Vec<(String, String)>,
+    /// The folders the line makes, as spelled, and those it may be in.
+    folders: Vec<String>,
+    dirs: Vec<PathBuf>,
     headers: Option<Flow>,
     dumped: Option<Flow>,
     /// A loader that runs only requests sending nothing but their own words ([`Flow::Loaded`]).
@@ -1218,18 +1228,24 @@ impl Check for EnvToNetwork<'_> {
             return Err(Stop::Found(Flow::Values(file)));
         }
         self.record(stage, read.as_ref().or(given.as_ref()))?;
+        self.follow_folders(parsed);
         // The files the commands of a group write are theirs.
-        let outputs = match seen.body.filter(|_| apart) {
+        let (outputs, copies) = match seen.body.filter(|_| apart) {
             Some(body) if stage.text.contains(body) => {
-                shell::parse(&stage.text.replacen(body, ":", 1)).output_files
+                let around = shell::parse(&stage.text.replacen(body, ":", 1));
+                (around.output_files, Vec::new())
             }
-            Some(_) => Vec::new(),
-            None => self.outputs(parsed),
+            Some(_) => (Vec::new(), Vec::new()),
+            None => (self.outputs(parsed), self.copies(parsed)),
         };
         if let Some(file) = read.as_ref().or(given.as_ref()) {
-            let outputs = outputs.into_iter();
-            let outputs = outputs.filter(|f| !f.starts_with("/dev/") && !f.trim().is_empty());
-            self.written.extend(outputs.map(|f| (f, file.clone())));
+            let kept = |files: Vec<String>| {
+                let files = files.into_iter();
+                let files = files.filter(|f| !f.starts_with("/dev/") && !f.trim().is_empty());
+                files.map(|f| (f, file.clone()))
+            };
+            self.written.extend(kept(outputs));
+            self.copied.extend(kept(copies));
         }
         let Some(file) = read else {
             return Ok(given.clone());
@@ -1359,17 +1375,30 @@ impl EnvToNetwork<'_> {
         }
     }
 
-    /// The env file a stage reads through a file its data was written to ([`Self::written`]).
+    /// The env file a stage reads through a file its data was written to ([`Self::written`]) or a
+    /// copy of it ([`Self::copied`]).
     fn reads_copy(&self, parsed: &shell::Parsed) -> Option<String> {
-        if self.written.is_empty() {
+        self.reads_one_of(parsed, &self.written, true)
+            .or_else(|| self.reads_one_of(parsed, &self.copied, false))
+    }
+
+    /// The env file whose data a stage reads through one of `files`, or with `below` through a
+    /// folder one is in.
+    fn reads_one_of(
+        &self,
+        parsed: &shell::Parsed,
+        files: &[(String, String)],
+        below: bool,
+    ) -> Option<String> {
+        if files.is_empty() {
             return None;
         }
         let copy = |file: &str| {
             let file = file.trim_start_matches("./").trim_end_matches('/');
-            let mut written = self.written.iter();
-            let found = written.find(|(out, _)| {
+            let found = files.iter().find(|(out, _)| {
                 let rest = out.trim_start_matches("./").strip_prefix(file);
-                !file.is_empty() && rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+                let reached = |r: &str| r.is_empty() || (below && r.starts_with('/'));
+                !file.is_empty() && rest.is_some_and(reached)
             });
             found.map(|(_, from)| from.clone())
         };
@@ -1387,8 +1416,51 @@ impl EnvToNetwork<'_> {
         })
     }
 
-    /// The files a stage writes what it reads to: its redirects, what `tee` is given, and where a
-    /// copy of one of them goes.
+    /// Keep the folders the commands of a stage make or go into, for [`Self::name_of_copy`].
+    fn follow_folders(&mut self, parsed: &shell::Parsed) {
+        for cmd in &parsed.commands {
+            let given = cmd.words.iter().skip(1).map(|w| w.text.as_str());
+            let given = given.filter(|w| !w.starts_with('-'));
+            match cmd.program().as_str() {
+                "mkdir" => self
+                    .folders
+                    .extend(given.map(|w| w.trim_end_matches('/').to_string())),
+                "cd" | "pushd" => {
+                    let from = self.dirs.last().cloned().unwrap_or_default();
+                    self.dirs
+                        .extend(given.map(|w| from.join(secrets::expand_tilde(w))));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The name the one source of the copy `cmd` gets; `None` where it goes into a folder under its own.
+    fn name_of_copy(&self, cmd: &SimpleCommand) -> Option<String> {
+        let to = match copyargs::copy_args(cmd) {
+            Some(copy) if copy.sources.len() == 1 => match copy.dest? {
+                Dest::File(to) | Dest::Last(to) => to.text,
+                Dest::Into(_) => return None,
+            },
+            Some(_) => return None,
+            // rsync and ditto
+            None => match crate::gates::wipe::rsync_operands(cmd.words.get(1..)?)[..] {
+                [_, to] => to.text.clone(),
+                _ => return None,
+            },
+        };
+        let place = secrets::expand_tilde(&to);
+        let folder = to.ends_with(['/', '.'])
+            || self.folders.contains(&to)
+            || self
+                .dirs
+                .iter()
+                .any(|dir| crate::localfs::is_dir(dir.join(&place)));
+        (!folder).then_some(to)
+    }
+
+    /// The files a stage writes what it reads to: its redirects, what `tee` and `dd of=` are given,
+    /// and where a copy of one of those files goes, or the archive it is packed into.
     fn outputs(&self, parsed: &shell::Parsed) -> Vec<String> {
         let mut out = parsed.output_files.clone();
         for cmd in &parsed.commands {
@@ -1397,18 +1469,45 @@ impl EnvToNetwork<'_> {
             if program == "tee" {
                 let files = words.iter().skip(1).filter(|w| !w.starts_with('-'));
                 out.extend(files.map(|w| w.to_string()));
-            } else if ENV_RELOCATORS.contains(&program.as_str()) {
-                let copies = shell::Parsed {
+            } else if program == "dd" {
+                let files = words.iter().filter_map(|w| w.strip_prefix("of="));
+                out.extend(files.map(str::to_string));
+            } else {
+                let to = match ENV_RELOCATORS.contains(&program.as_str()) {
+                    true => {
+                        let to = relocation_destinations(&words).into_iter();
+                        let to = to.filter_map(|at| words.get(at));
+                        to.map(|w| w.to_string()).collect()
+                    }
+                    false => Vec::from_iter(secrets::packed_into(&words).filter(|w| w != "-")),
+                };
+                let one = shell::Parsed {
                     commands: vec![cmd.clone()],
                     ..shell::Parsed::default()
                 };
-                if self.reads_copy(&copies).is_some() {
-                    let to = relocation_destinations(&words).into_iter();
-                    out.extend(to.filter_map(|at| words.get(at)).map(|w| w.to_string()));
+                if !to.is_empty() && self.reads_one_of(&one, &self.written, true).is_some() {
+                    out.extend(to);
                 }
             }
         }
         out
+    }
+
+    /// The names a stage gives copies of an env file, or of such a copy.
+    fn copies(&self, parsed: &shell::Parsed) -> Vec<String> {
+        let copier = |cmd: &&SimpleCommand| {
+            let program = cmd.program();
+            ENV_RELOCATORS.contains(&program.as_str()) || program == "ditto"
+        };
+        let copies = parsed.commands.iter().filter(copier).filter(|cmd| {
+            let one = shell::Parsed {
+                commands: vec![(*cmd).clone()],
+                ..shell::Parsed::default()
+            };
+            self.reads_one_of(&one, &self.copied, false).is_some()
+                || matches!(stage_env_read(&one, self.cwd, self.policy), Ok(Some(_)))
+        });
+        copies.filter_map(|cmd| self.name_of_copy(cmd)).collect()
     }
 
     /// How `sinks` send the variables of env file `file` that the shell holds. The key of a wallet
@@ -6316,7 +6415,7 @@ fn path_check(
         // The target folder of a copy, move, install or link, however it is spelled
         // (`-t"$HOME"/.aws`, `--target=…`): what the line writes is in it. A last operand is one of
         // the operands below, a new file in `.ssh` among them.
-        let copy = crate::gates::copyargs::copy_args(cmd);
+        let copy = copyargs::copy_args(cmd);
         let dest = copy.as_ref().and_then(|copy| copy.dest.as_ref());
         if let Some(Dest::Into(word)) = dest {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;

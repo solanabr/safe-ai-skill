@@ -41,13 +41,13 @@ use crate::context::shell;
 use crate::gate::Verdict;
 use crate::gates::creddump::records;
 use crate::gates::secrets::{is_solana_triton_host, SOLANA_RPC_ALCHEMY, SOLANA_RPC_HOSTS};
-use crate::gates::{creddump, envread};
+use crate::gates::{copyargs, creddump, envread};
 use crate::headless::{self, Unattended};
 use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 use crate::{bip39, redact, seedphrase};
 
-mod folders;
+pub(crate) mod folders;
 mod netaddr;
 mod sends;
 mod weburl;
@@ -1185,12 +1185,10 @@ fn copy_request(words: &[&str]) -> Request {
             r.dests.push(dest);
             continue;
         }
-        let Some((authority, _)) = w.split_once(':') else {
+        let away = copyargs::remote_path(w).and(w.split_once(':'));
+        let Some((authority, _)) = away else {
             continue;
         };
-        if authority.contains('/') || authority.is_empty() {
-            continue;
-        }
         let host = authority.rsplit('@').next().unwrap_or(authority);
         if let Some(host) = normalize_host(host) {
             r.dests.push(Dest {

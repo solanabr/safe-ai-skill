@@ -7,6 +7,7 @@ use crate::gates::creddump::{tar_does, Tar};
 use std::path::{Path, PathBuf};
 
 /// The contents of a folder, or the files in it that a pattern names, and the place they go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Copied {
     from: PathBuf,
     names: Option<Names>,
@@ -14,10 +15,10 @@ pub(crate) struct Copied {
     /// Whether folders are copied too.
     deep: bool,
     /// The patterns of what `rsync` leaves out.
-    left_out: Vec<String>,
+    pub(crate) left_out: Vec<String>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Names {
     pattern: String,
     /// Whether a `*` stands for dotfiles too.
@@ -35,6 +36,17 @@ impl Names {
 }
 
 impl Copied {
+    /// All of `from`, but for what the patterns leave out, at `to`: what an archive holds, say.
+    pub(crate) fn of(from: PathBuf, to: PathBuf, left_out: Vec<String>) -> Copied {
+        Copied {
+            from,
+            names: None,
+            to,
+            deep: true,
+            left_out,
+        }
+    }
+
     /// The file or folder that is written to `path`, if `there` is one.
     pub(crate) fn brings(&self, path: &Path, there: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         let below = path.strip_prefix(&self.to).ok()?;
@@ -48,6 +60,43 @@ impl Copied {
             .then_some(file)
     }
 
+    /// What it puts at `place` or below it, `place` a file, a folder or a pattern for what is in one:
+    /// where that comes from, and its path below `place` (empty where it is `place`, or a part of it).
+    pub(crate) fn puts_at(&self, place: &Path) -> Option<(PathBuf, PathBuf)> {
+        let from = || match &self.names {
+            Some(names) => self.from.join(&names.pattern),
+            None => self.from.clone(),
+        };
+        if let Ok(rest) = place.strip_prefix(&self.to) {
+            let Some(first) = rest.components().next() else {
+                return Some((from(), PathBuf::new()));
+            };
+            let first = first.as_os_str().to_string_lossy();
+            let named = self.names.as_ref().is_none_or(|names| names.hold(&first));
+            return (named || is_wild(&first)).then(|| (self.from.join(rest), PathBuf::new()));
+        }
+        let (folder, last) = (place.parent()?, place.file_name()?.to_string_lossy());
+        let below = match is_wild(&last) {
+            true => {
+                let below = self.to.strip_prefix(folder).ok()?;
+                let first = below.components().next()?.as_os_str().to_string_lossy();
+                let pattern = last.into_owned();
+                let names = Names {
+                    pattern,
+                    dots: false,
+                };
+                names.hold(&first).then_some(below)?
+            }
+            false => self.to.strip_prefix(place).ok()?,
+        };
+        Some((from(), below.to_path_buf()))
+    }
+
+    /// Whether what it writes is at `place` or below it.
+    pub(crate) fn is_under(&self, place: &Path) -> bool {
+        self.to.starts_with(place)
+    }
+
     /// Whether it writes into the folder `path`.
     pub(crate) fn fills(&self, path: &Path) -> bool {
         let there = |file: &Path| crate::localfs::symlink_metadata(file).is_ok();
@@ -57,7 +106,7 @@ impl Copied {
 
 /// Whether `rsync --exclude <pattern>` leaves out the file `below` the source: the pattern fits the end of its
 /// path or of a folder on the way to it, the whole of it when it starts with `/`.
-fn leaves_out(pattern: &str, below: &Path) -> bool {
+pub(crate) fn leaves_out(pattern: &str, below: &Path) -> bool {
     let plain = pattern.trim_matches('/');
     let Ok(glob) = glob::Pattern::new(plain) else {
         return false;
@@ -213,6 +262,25 @@ pub(crate) fn copied(
     resolve: &dyn Fn(&str) -> Vec<PathBuf>,
     counts: &dyn Fn(&Path) -> bool,
 ) -> Vec<Copied> {
+    copies(cmd, dots, resolve, counts, false)
+}
+
+/// [`copied`], with the files it names one by one, wherever they go.
+pub(crate) fn every_copy(
+    cmd: &SimpleCommand,
+    dots: bool,
+    resolve: &dyn Fn(&str) -> Vec<PathBuf>,
+) -> Vec<Copied> {
+    copies(cmd, dots, resolve, &|_| true, true)
+}
+
+fn copies(
+    cmd: &SimpleCommand,
+    dots: bool,
+    resolve: &dyn Fn(&str) -> Vec<PathBuf>,
+    counts: &dyn Fn(&Path) -> bool,
+    single: bool,
+) -> Vec<Copied> {
     let program = cmd.program();
     let args = cmd.words.get(1..).unwrap_or_default();
     let Some((deep, (dest, sources))) = deep(cmd).zip(copy_operands(&program, args)) else {
@@ -241,7 +309,7 @@ pub(crate) fn copied(
             // A pattern in the word, or in the variable of a loop that goes through it.
             let looped = text.contains('$') && !whole && !text.ends_with('/') && is_wild(&name);
             let wild = looped || source.splits && is_wild(text);
-            if !wild && !deep {
+            if !wild && !deep && !(single && !crate::localfs::is_dir(&from)) {
                 continue;
             }
             for to in &targets {
@@ -267,6 +335,10 @@ pub(crate) fn copied(
                     "rsync" => (text.ends_with('/'), !text.ends_with('/')),
                     // `cp -R folder/`: the contents on macOS, the folder on Linux.
                     "cp" if text.ends_with('/') => (true, true),
+                    // `cp .env dist/`: a file goes into the folder, there or not.
+                    _ if single && dest.text.ends_with('/') && crate::localfs::is_file(&from) => {
+                        (false, true)
+                    }
                     _ => (!crate::localfs::is_dir(to), true),
                 };
                 if inside {
