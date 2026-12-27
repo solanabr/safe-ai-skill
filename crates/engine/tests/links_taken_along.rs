@@ -72,6 +72,41 @@ fn a_link_that_a_move_does_not_name_goes_along() {
     w.assert_off_like_targets(&rows);
 }
 
+/// Moves of `app/nl` to `b/` where there is no `b`: the link may become `b` itself.
+const BECOMES_IT: &[&str] = &[
+    "mv app/nl b/",
+    "mv app/nl b",
+    "cp -a app/nl b/",
+    "mv app/* b/",
+    "mv app/* b",
+    "find app -name nl -exec mv {} b/ \\;",
+    "find app -name nl | xargs -I{} mv {} b/",
+    "for f in app/*; do mv \"$f\" b/; done",
+];
+
+#[test]
+fn where_there_is_no_folder_the_link_may_become_it() {
+    let w = World::new("links-become");
+    let row = |moves: &&str| {
+        let line = format!("ln -s ~/.claude app/nl; {moves}; rm -rf b/plugins");
+        (Call::bash(line), Call::bash("rm -rf ~/.claude/plugins"))
+    };
+    let rows: Vec<(Call, Call)> = BECOMES_IT.iter().map(row).collect();
+    w.assert_refused(&rows);
+    w.assert_off_like_targets(&rows);
+    // One that the line makes, or that is there, holds the link. (A copy of a link to the folder that holds
+    // the state key is refused by that key's own guard.)
+    let quiet = |line: &str| {
+        let moves = BECOMES_IT.iter().filter(|moves| !moves.starts_with("cp"));
+        let lines =
+            moves.map(|moves| format!("{line}ln -s ~/.claude app/nl; {moves}; rm -rf b/dist"));
+        lines.map(Call::bash).collect::<Vec<Call>>()
+    };
+    w.assert_silent(&quiet("mkdir -p b; "));
+    std::fs::create_dir(w.proj.join("b")).unwrap();
+    w.assert_silent(&quiet(""));
+}
+
 /// Moves of `hh`, a link on disk to the home.
 const ON_DISK: &[&str] = &[
     "mv hh b/",
@@ -146,6 +181,10 @@ const EVERYDAY: &[&str] = &[
     "ln -sfn releases/3 app/current && rsync -a app/ b/ && rm -rf b/dist b/current/tmp",
     "ln -sfn releases/3 app/current && mv -t old app/* && rm -rf build/x/y",
     "ln -sfn \"$REL\" app/current && mv app/* b/ && rm -rf b/dist",
+    "ln -sfn \"$REL\" app/current && mkdir -p b && mv app/* b && rm -rf b/dist",
+    "ln -sfn \"$(cat REL)\" app/current && mv app/* b/ && rm -rf b/tmp/*",
+    "mkdir -p old && ln -s ~ app/h && mv app/* old/ && rm -rf old/tmp",
+    "mkdir -p old && ln -s ~ app/h && mv app/* old/ && rm -rf old/*",
     "ln -sfn releases/3 next && find . -name '*.log' -exec mv {} old/ \\; && rm -rf old",
     "ln -s ../x node_modules/.bin/x && mv node_modules/* old/ && rm -rf old",
     "ln -s ../shared app/shared && mv app/* b/ && echo x > b/config.json && cat b/shared/readme.md",
@@ -160,6 +199,9 @@ const EVERYDAY: &[&str] = &[
     "ln -s ~/.claude nl && find . -name '*.log' -exec mv {} old/ \\; && rm -rf old",
     "ln -s ~/.claude nl && find . -name '*.log' -exec mv {} old/ \\; && rm -rf old/tmp/dist",
     "ln -s ~/.claude nl && mv app/* b/ && rm -rf b/dist",
+    "ln -s ~/.claude nl && find app -type f -exec mv {} old/ \\; && rm -rf old/nl/plugins",
+    "ln -s ~/.claude nl && find app -type f -exec mv {} old/ \\; && rm -rf old/nl",
+    "cat ~/.claude/CLAUDE.md && find src -type f -newer x -exec mv {} old/ \\;",
     "ln -s ~/.claude nl && mv app/* b/ && rm -rf b/nl/plugins",
     "ln -s ~/.claude app/nl && mv app/*.js b/ && rm -rf b/nl/plugins",
     "ln -s ~/.claude app/nl && rsync -r app/ b/ && rm -rf b/nl/plugins",

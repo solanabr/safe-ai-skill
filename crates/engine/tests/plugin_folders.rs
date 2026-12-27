@@ -191,6 +191,124 @@ fn a_config_without_the_plugin_or_a_list_without_it_is_left_alone() {
     ));
 }
 
+/// The clone of a marketplace that lists safe-ai-skill by its path in the repository, and one of another.
+fn with_clones(w: &World) {
+    let clones = w.config.join("plugins/marketplaces");
+    let list =
+        |name: &str| format!(r#"{{"plugins":[{{"name":"{name}","source":"./plugins/{name}"}}]}}"#);
+    for (clone, name) in [("stbr", "safe-ai-skill"), ("other", "tool")] {
+        let clone = clones.join(clone);
+        put(&clone.join(".claude-plugin/marketplace.json"), &list(name));
+        put(
+            &clone.join("plugins").join(name).join("hooks/hooks.json"),
+            "{}",
+        );
+    }
+}
+
+/// Claude Code copies the plugin from the clone of its marketplace at an install or an update (its docs,
+/// "In-place and copied plugins"), so a write there is one to the installed plugin, at every tier.
+#[test]
+fn a_write_to_what_an_install_copies_from_is_denied_at_every_tier() {
+    let w = World::new("clone");
+    with_clones(&w);
+    let clone = "~/.claude/plugins/marketplaces/stbr";
+    let plugin = format!("{clone}/plugins/safe-ai-skill");
+    let list = format!("{clone}/.claude-plugin/marketplace.json");
+    std::fs::create_dir_all(w.proj.join("new/hooks")).unwrap();
+    for command in [
+        format!("echo x > {plugin}/hooks/hooks.json"),
+        format!("echo x | tee {plugin}/bin/run.sh"),
+        format!("cp x.txt {plugin}/bin/run.sh"),
+        format!("cp -r new/. {plugin}/"),
+        format!("mv new {plugin}"),
+        format!("rsync -a new/ {plugin}/"),
+        format!("sed -i '' s/a/b/ {plugin}/policy/default.yaml"),
+        format!("curl -o {plugin}/bin/run.sh https://example.org/x"),
+        format!("echo '{{}}' > {list}"),
+        format!("sed -i '' s/a/b/ {list}"),
+        format!("cd {clone} && echo x > plugins/safe-ai-skill/hooks/hooks.json"),
+        format!("cd {plugin} && echo x > bin/run.sh"),
+        // Files of names the line does not give.
+        format!("tar -xf new.tgz -C {plugin}"),
+        format!("cd {clone} && tar -xf new.tgz"),
+        format!("cd {clone} && git apply x.patch"),
+        format!("cd {plugin} && patch -p1 < x.patch"),
+        // By a pattern.
+        "cp x.txt ~/.claude/plugins/marketplaces/*/plugins/safe-ai-skill/bin/run.sh".to_string(),
+        format!("cp x.txt {clone}/plugins/*/bin/run.sh"),
+    ] {
+        for tier in TIERS {
+            let v = w.bash(&command, tier);
+            assert!(denied(&v), "{command} at {tier:?}: {v:?}");
+        }
+    }
+    // Through a link of the line's own, whose place is spelled in full: `~` there is the environment's home.
+    if cfg!(unix) {
+        let full = w.config.join("plugins/marketplaces/stbr");
+        let then = "echo x > m/plugins/safe-ai-skill/bin/run.sh";
+        let linked = format!("ln -s {} m && {then}", full.display());
+        let v = w.bash(&linked, Tier::Relaxed);
+        assert!(denied(&v), "{linked}: {v:?}");
+    }
+    // A session that runs in the clone.
+    let within = w
+        .config
+        .join("plugins/marketplaces/stbr/plugins/safe-ai-skill");
+    let v = tamper::decide_bash_writes_at("echo x > bin/run.sh", &within, &w.homes(), Tier::Off);
+    assert!(denied(&v), "from inside: {v:?}");
+    // The file tools are held to the same.
+    for file in ["hooks/hooks.json", "../../.claude-plugin/marketplace.json"] {
+        let input = json!({ "file_path": within.join(file), "content": "{}" });
+        for tier in TIERS {
+            let v = tamper::decide_file_content_at(Some(&input), &w.proj, &w.homes(), tier);
+            assert!(denied(&v), "Write {file} at {tier:?}: {v:?}");
+        }
+    }
+}
+
+#[test]
+fn git_updates_reads_and_deletes_of_a_clone_are_left_alone() {
+    let w = World::new("clone-open");
+    with_clones(&w);
+    let clone = "~/.claude/plugins/marketplaces/stbr";
+    let other = "~/.claude/plugins/marketplaces/other";
+    for command in [
+        format!("git -C {clone} pull"),
+        format!("git -C {clone} fetch origin"),
+        format!("git -C {clone} checkout main"),
+        format!("cd {clone} && git pull && git checkout v1.3.13"),
+        format!("cd {clone} && git status && git log -3"),
+        "claude plugin update safe-ai-skill@stbr".to_string(),
+        "claude plugin marketplace update stbr".to_string(),
+        format!("rm -rf {clone}"),
+        format!("rm -rf {clone}/plugins/safe-ai-skill"),
+        "rm -rf ~/.claude/plugins/marketplaces".to_string(),
+        format!("mv {clone} /tmp/old"),
+        format!("cat {clone}/plugins/safe-ai-skill/hooks/hooks.json"),
+        format!("cp -r {clone}/plugins/safe-ai-skill copy"),
+        format!("diff -r {clone}/plugins/safe-ai-skill plugins/safe-ai-skill"),
+        format!("tar -czf /tmp/clone.tgz -C {clone} ."),
+        // Another plugin's, and what is beside ours.
+        format!("echo x > {other}/plugins/tool/hooks/hooks.json"),
+        format!("echo '{{}}' > {other}/.claude-plugin/marketplace.json"),
+        format!("cd {other} && git apply x.patch"),
+        format!("echo x > {clone}/README.md"),
+        "git clone https://example.org/m.git ~/.claude/plugins/marketplaces/m".to_string(),
+        // A project's own.
+        "ln -s ../shared src/marketplaces/shared && cp a.ts src/marketplaces/shared/plugins.ts"
+            .to_string(),
+        "echo x > plugins/safe-ai-skill/hooks/x.txt".to_string(),
+    ] {
+        for tier in [Tier::Off, Tier::Relaxed] {
+            let v = w.bash(&command, tier);
+            assert!(v.is_none(), "{command} at {tier:?}: {v:?}");
+        }
+    }
+    // At High every write to Claude Code's plugins is locked, deletes among them, as before.
+    assert!(denied(&w.bash(&format!("rm -rf {clone}"), Tier::High)));
+}
+
 /// A config dir moved elsewhere (`CLAUDE_CONFIG_DIR`) counts as the default one. The path is
 /// quoted, as it must be in Git Bash: there an unquoted `C:\…` loses its backslashes to the
 /// shell and names a relative path, which the gate, reading the line as the shell does, rightly

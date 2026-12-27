@@ -6729,13 +6729,19 @@ enum Surface {
     PluginFolders,
     /// The config's `plugins/installed_plugins.json` while it lists safe-ai-skill.
     PluginList,
+    /// The plugin in the clone of a marketplace, or the clone's list of plugins while that names it: an
+    /// install copies the plugin from there ([`plugin_source`]). Written, never deleted.
+    PluginSource,
 }
 
 impl Surface {
     /// Whether it is safe-ai-skill's own: a folder that holds the installed plugin or its data
     /// dir, or the list of installed plugins while it names safe-ai-skill.
     fn is_own(self) -> bool {
-        matches!(self, Surface::PluginFolders | Surface::PluginList)
+        matches!(
+            self,
+            Surface::PluginFolders | Surface::PluginList | Surface::PluginSource
+        )
     }
 
     /// Every tier for the first two, as the kit's static denies; High only for the third. The
@@ -6747,7 +6753,8 @@ impl Surface {
             | Surface::Managed
             | Surface::PolicyDir
             | Surface::PluginFolders
-            | Surface::PluginList => true,
+            | Surface::PluginList
+            | Surface::PluginSource => true,
         }
     }
 
@@ -6772,6 +6779,9 @@ impl Surface {
             Surface::PluginFolders => "holds the installed safe-ai-skill plugin or its data",
             Surface::PluginList => {
                 "is Claude Code's list of installed plugins, which names safe-ai-skill"
+            }
+            Surface::PluginSource => {
+                "is in Claude Code's copy of a marketplace, which it installs safe-ai-skill from"
             }
         };
         let fix = match self {
@@ -6968,12 +6978,65 @@ fn surface(norm: &str, cwd: &Path, homes: &ConfigHomes) -> Option<Surface> {
     None
 }
 
+/// Whether `rel` (lowercase, relative to the user's Claude Code config dir `root`) is a file or folder of
+/// safe-ai-skill in the clone of a marketplace, `plugins/marketplaces/<name>`, or that clone's list of plugins
+/// while it names safe-ai-skill. For a plugin that a marketplace from GitHub lists by its path in the
+/// repository, as safe-ai-skill's does, Claude Code copies these files into `plugins/cache` at an install or an
+/// update (its docs, "In-place and copied plugins"), and an install by the plugin's name alone takes the clone
+/// as it is. An update replaces the clone, and so does git's own work in it.
+fn plugin_source(rel: &str, root: &Path) -> bool {
+    let below = rel.strip_prefix("plugins/marketplaces/");
+    let Some((name, rest)) = below.and_then(|below| below.split_once('/')) else {
+        return false;
+    };
+    if is_under(rest, &format!("plugins/{BINARY}")) {
+        return true;
+    }
+    let list = root.join("plugins/marketplaces").join(name).join(rest);
+    let names_it = || {
+        let text = crate::policy::tier::read_bounded(&list, MAX_CONFIG_READ);
+        text.is_some_and(|text| text.to_ascii_lowercase().contains(BINARY))
+    };
+    rest == MARKETPLACE_LIST && names_it()
+}
+
+/// The folders that `cmd` fills with files of names it does not give: where an unpacker writes, and where a
+/// `patch` or a `git apply` changes files.
+fn filled_folders(cmd: &SimpleCommand) -> Vec<String> {
+    let unpacked = unpack_targets(cmd).into_iter();
+    let patched = crate::gates::unpack::patch_line(cmd).map(|patch| patch.into);
+    unpacked.chain(patched).map(|word| word.text).collect()
+}
+
+/// Which of the places [`plugin_source`] says what fills one of the folders `paths` may change: those below
+/// it, of the known `surfaces`, and it itself where it is in one.
+fn sources_in(
+    paths: &[PathBuf],
+    surfaces: &[PathBuf],
+    cwd: &Path,
+    homes: &ConfigHomes,
+) -> Vec<PathBuf> {
+    let source = |path: &&PathBuf| surface_of(path, cwd, homes) == Some(Surface::PluginSource);
+    let mut out: Vec<PathBuf> = paths.iter().filter(source).cloned().collect();
+    let below = |known: &&PathBuf| paths.iter().any(|path| known.starts_with(path));
+    let clones = surfaces.iter().filter(below);
+    let clones = clones.filter(|known| crate::localfs::exists(known));
+    out.extend(clones.filter(source).cloned());
+    out
+}
+
+/// A marketplace's list of its plugins, in its own folder.
+const MARKETPLACE_LIST: &str = ".claude-plugin/marketplace.json";
+
 /// Which of the places above safe-ai-skill's own folders `rel` (lowercase, relative to the user's
 /// Claude Code config dir `root`) is: `plugins`, `plugins/cache` and the marketplace dir in it
 /// that hold the installed plugin, `plugins/data` that holds its data dir
 /// ([`Surface::PluginFolders`]), and a `plugins/installed_plugins.json` that lists it
 /// ([`Surface::PluginList`]). Read from the files: a folder that holds neither is none.
 fn plugin_surface(rel: &str, root: &Path) -> Option<Surface> {
+    if plugin_source(rel, root) {
+        return Some(Surface::PluginSource);
+    }
     let plugins = root.join("plugins");
     // The entries of `dir` whose lowercase name `keep` takes.
     let entries = |dir: &Path, keep: &dyn Fn(&str) -> bool| -> Vec<PathBuf> {
@@ -7070,6 +7133,12 @@ fn surface_paths(cwd: &Path, homes: &ConfigHomes) -> Vec<PathBuf> {
         let marketplaces = crate::localfs::read_dir(root.join("plugins/cache"));
         let marketplaces = marketplaces.into_iter().flatten().flatten();
         out.extend(marketplaces.take(MAX_MARKETPLACES).map(|e| e.path()));
+        let clones = crate::localfs::read_dir(root.join("plugins/marketplaces"));
+        let clones = clones.into_iter().flatten().flatten();
+        for clone in clones.take(MAX_MARKETPLACES).map(|e| e.path()) {
+            out.push(clone.join("plugins").join(BINARY));
+            out.push(clone.join(MARKETPLACE_LIST));
+        }
     }
     out
 }
@@ -7114,6 +7183,12 @@ fn surface_targets(
         }),
         _ => true,
     };
+    // Whether the pattern `key` may name a file in `known`, a folder an install copies the plugin from.
+    let in_source = |key: &str, known: &str| {
+        let folder = key.match_indices('/').nth(known.matches('/').count());
+        folder.is_some_and(|(end, _)| expands_to(&key[..end], known, dots))
+            && surface(known, cwd, homes) == Some(Surface::PluginSource)
+    };
     for path in &touch.paths {
         let key = normalize_path(&path.to_string_lossy());
         if touch.glob {
@@ -7125,7 +7200,8 @@ fn surface_targets(
                         && kk
                             .match_indices('/')
                             .any(|(i, _)| expands_to(&key, &kk[..i], dots))
-                        && crate::localfs::exists(k));
+                        && crate::localfs::exists(k))
+                    || (!delete && in_source(&key, &kk));
                 if hit {
                     out.extend(surface(&kk, cwd, homes));
                 }
@@ -7176,6 +7252,11 @@ fn surface_verdict(s: Surface, touch: &Touch, tier: Tier) -> Option<Verdict> {
     );
     if s == Surface::PluginFolders && !ends {
         return None;
+    }
+    // What an install copies from may go: the next one fetches it again. All of Claude Code's
+    // plugins are locked at High.
+    if s == Surface::PluginSource && !matches!(touch.op, Op::Write(_) | Op::Link) {
+        return surface_verdict(Surface::UserPolicy, touch, tier);
     }
     let shown: String = touch.raw.chars().take(160).collect();
     Some(if touch.inferred || matches!(touch.op, Op::Link) {
@@ -8920,6 +9001,8 @@ struct Places {
     /// The words that go through a link made in a folder the line does not show, each with where it leads
     /// ([`targets::words_through_links_here`]).
     led: Vec<(String, String)>,
+    /// The line names the folder with the clones of marketplaces ([`plugin_source`]).
+    clones: bool,
 }
 
 /// Most directories [`Places`] follows through a chain of `cd`s (see [`Places::cd`]).
@@ -8977,15 +9060,16 @@ impl Places {
         out
     }
 
-    /// The places `raw` names with the longest part of each that is there resolved where its links
-    /// lead ([`secretpath::resolved_prefix`]): `$TMPDIR/h/.zshrc`, with `h` a link to the home, is
-    /// the home's `.zshrc`. The temporary folder's variables count as each folder they may name,
-    /// the hook's own and Claude Code's ([`hook_temp_spellings`]). Only for a word whose last part
-    /// names a file this guard knows by its name ([`names_guarded`]) or that holds a pattern.
+    /// The places `raw` names with the longest part of each that is there resolved where its links lead
+    /// ([`secretpath::resolved_prefix`]): `$TMPDIR/h/.zshrc`, with `h` a link to the home, is the home's
+    /// `.zshrc`. The temporary folder's variables count as each folder they may name, the hook's own and
+    /// Claude Code's ([`hook_temp_spellings`]). Only for a word whose last part names a file this guard
+    /// knows by its name ([`names_guarded`]) or that holds a pattern, or on a line that names the clones of
+    /// marketplaces, whose files have any name.
     fn linked(&self, raw: &str, homes: &ConfigHomes) -> Vec<PathBuf> {
         let last = raw.trim_end_matches('/').rsplit('/').next().unwrap_or(raw);
         let named = names_guarded(&last.to_ascii_lowercase());
-        if !(named || raw.contains(['*', '?', '['])) {
+        if !(named || self.clones || raw.contains(['*', '?', '['])) {
             return Vec::new();
         }
         let mut spellings = self.spellings(raw);
@@ -10153,6 +10237,11 @@ fn decide_writes(
         let env_cmd = names("launchctl") || names("set-environment");
         git_cmd || env_cmd || BASH_NEEDLES.iter().any(|n| names(n)) || globs_a_needle(&lower, dots)
     });
+    // In the clone of a marketplace the line need not name what it is in ([`plugin_source`]).
+    let named = named
+        || cwd
+            .ancestors()
+            .any(|dir| dir.ends_with("plugins/marketplaces"));
     // A folder can bring a guarded file that the line doesn't name.
     let copies = shell::either_spelling(command, |text| {
         let lower = text.to_ascii_lowercase();
@@ -10243,6 +10332,9 @@ fn decide_line_writes(
     };
     let mut places = Places {
         led,
+        clones: ["plugins", "marketplaces"]
+            .iter()
+            .all(|name| command.to_ascii_lowercase().contains(name)),
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),
         unknown: false,
@@ -10313,6 +10405,20 @@ fn decide_line_writes(
         copies.extend(folders::copied(&cmd, dots, &resolve, &holds));
         if !named {
             continue;
+        }
+        for folder in filled_folders(&cmd) {
+            let sources = sources_in(&places.resolve(&folder, homes), &surfaces, cwd, homes);
+            touches.extend((!sources.is_empty()).then(|| Touch {
+                itself: false,
+                glob: false,
+                paths: sources,
+                here: None,
+                raw: folder.clone(),
+                op: Op::Write(Content::Unknown),
+                inferred: false,
+                unseen,
+                appends: false,
+            }));
         }
         for raw in folders::unpacked(&cmd) {
             let guards = |path: &PathBuf| {
@@ -10438,6 +10544,22 @@ fn decide_line_writes(
     let computed = names_claude.then(claude_files).is_some_and(|files| {
         // What a deleter gets from finders whose names are known is theirs to answer for.
         let named = |t: &Touch| matches!(&t.op, Op::Find(names) if !names.is_empty());
+        // One that starts in a folder with none of the files in it, and follows no links, takes none.
+        let follows = |cmd: &SimpleCommand| {
+            let mut words = cmd.words.iter();
+            words.any(|w| matches!(w.text.as_str(), "-L" | "-follow" | "--follow"))
+        };
+        let follows = parsed.commands.iter().any(follows);
+        let beside = |t: &Touch| {
+            let holds = |path: &PathBuf| {
+                let start = normalize_path(&path.to_string_lossy());
+                let start = format!("{}/", start.trim_end_matches('/'));
+                files.iter().any(|file| file.starts_with(&start))
+            };
+            let spelled = !t.glob && !t.raw.contains(['$', '`']) && !t.paths.is_empty();
+            spelled && !follows && !t.paths.iter().any(holds)
+        };
+        let named = |t: &Touch| named(t) || beside(t);
         let mut finders = touches.iter().filter(|t| matches!(t.op, Op::Find(_)));
         let found = finders.clone().next().is_some() && finders.all(named);
         // The words the parser keeps for what an `xargs` or a `find -exec` adds.

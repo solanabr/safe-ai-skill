@@ -38,6 +38,8 @@ pub(super) struct Moves<'p> {
     lists: OnceCell<bool>,
     looped: OnceCell<Vec<Loop>>,
     dots: OnceCell<bool>,
+    /// Whether anything on it may make a folder.
+    folders: OnceCell<bool>,
     /// Each link put somewhere so far, as where it is and where it leads, with the first command that does it.
     put: RefCell<HashMap<(PathBuf, Vec<PathBuf>), Place>>,
     /// The moves spelled out so far, each with the folder it runs in and how many links there were.
@@ -57,9 +59,26 @@ impl<'p> Moves<'p> {
             lists: OnceCell::new(),
             looped: OnceCell::new(),
             dots: OnceCell::new(),
+            folders: OnceCell::new(),
             put: RefCell::default(),
             done: RefCell::default(),
         }
+    }
+
+    /// Whether anything on the line, beside its copies, moves, links and finders, may make a folder: then one
+    /// that a copy or move goes to with a slash after it is taken to be there (`mkdir -p b && mv app/* b/`).
+    pub(super) fn makes_folders(&self) -> bool {
+        *self.folders.get_or_init(|| {
+            let rebinds = OnceCell::new();
+            let mut commands = self.parsed.commands.iter();
+            !self.parsed.opaque_shell_scripts.is_empty()
+                || commands.any(|cmd| match cmd.program().as_str() {
+                    "mkdir" | "gmkdir" => true,
+                    "ln" | "gln" | "xargs" | "for" | "foreach" | "select" | "read" => false,
+                    _ if takes_links(cmd) || Finder::read(cmd).is_some() => false,
+                    _ => super::may_make_link(self.parsed, cmd, &rebinds),
+                })
+        })
     }
 
     /// Whether the line puts more links somewhere than are looked at ([`MAX_PUT`]).
@@ -580,31 +599,30 @@ mod tests {
             assert!(taken(moves).is_some(), "{moves}");
         }
         // The folder that holds it becomes `b` where there is none, or goes into it.
-        let whole = "ln -s ~/x app/l; find app -maxdepth 0 -exec mv {} b/ \\;";
-        assert!(leads(whole, "b/l").is_some() && leads(whole, "b/app/l").is_some());
+        let above = "ln -s ~/x app/l; find app -maxdepth 0 -exec mv {} b/ \\;";
+        assert!(leads(above, "b/l").is_some() && leads(above, "b/app/l").is_some());
     }
 
     /// A line that moves everything again and again names each link once, and past a bound any place may have
     /// one: what is looked at does not grow with each move.
     #[test]
     fn many_moves_put_each_link_once() {
-        let line = |moves: &str| {
+        let times = |count: usize, moves: &str| {
             let made = (0..40).map(|n| format!("ln -s ~/x{n} app/l{n}; "));
-            let moved = (0..40).map(|n| moves.replace('#', &n.to_string()));
+            let moved = (0..count).map(|n| moves.replace('#', &n.to_string()));
             links(&made.chain(moved).collect::<String>())
         };
-        let again = line("mv app/* b/; ");
-        assert!(
-            again.made.len() <= 40 * 5 && !again.anywhere,
-            "{}",
-            again.made.len()
-        );
+        for moves in ["mv app/* b/; ", "find app -type l -exec mv {} b/ \\; ; "] {
+            let (twice, often) = (times(2, moves), times(40, moves));
+            assert_eq!(twice.made.len(), often.made.len(), "{moves}");
+            assert!(!often.anywhere, "{moves}");
+        }
         for moves in [
             "mv app/* b#/; ",
             "mv \"$f\" b#/; ",
             "find . -exec mv {} b#/ \\; ; ",
         ] {
-            let many = line(moves);
+            let many = times(40, moves);
             assert!(
                 many.made.len() < 4 * MAX_PUT && many.anywhere,
                 "{moves}{}",
