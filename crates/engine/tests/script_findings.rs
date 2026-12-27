@@ -266,6 +266,24 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "bash k13.sh x",
         "line 1 runs `chmod $FLAGS 000 ~/Documents`",
     ),
+    (
+        "k14.sh",
+        "MODE=755\nif [ \"$1\" = lock ]; then\n  MODE=000\nfi\nchmod -R \"$MODE\" ~/Documents\n",
+        "bash k14.sh x",
+        "line 5 runs `chmod -R \"000\" ~/Documents`",
+    ),
+    (
+        "k15.sh",
+        "OWNER=$USER\nMODE=755\n[ -n \"$1\" ] && MODE=a-w\nchmod -R \"$MODE\" ~/Documents\n",
+        "bash k15.sh x",
+        "line 4 runs `chmod -R \"a-w\" ~/Documents`",
+    ),
+    (
+        "k16.sh",
+        "case \"$1\" in\n  a) OWNER=staff ;;\n  *) OWNER=nobody ;;\nesac\nsudo chown -R \"$OWNER\" ~/Documents\n",
+        "bash k16.sh x",
+        "line 5 runs `sudo chown -R \"",
+    ),
 ];
 
 #[test]
@@ -748,6 +766,10 @@ const TO_ONESELF: &[&str] = &[
     "MODE=${MODE:-755}\nchmod -R \"$MODE\" ~/Documents",
     "MODE=755\nchmod -R \"$MODE\" ~/Documents \"$1\"",
     "MODE=000\nMODE=\"$1\"\nchmod -R \"$MODE\" ~/Documents",
+    "MODE=755\nif [ \"$1\" ]; then MODE=700; fi\nchmod -R \"$MODE\" ~/Documents",
+    "MODE=755\nMODE=000 make lock\necho \"MODE=000 is for tests\"\nchmod -R \"$MODE\" ~/Documents",
+    "MODE=000\nread -r MODE\nchmod -R \"$MODE\" ~/Documents",
+    "M=1\nM=2\nM=3\nM=4\nM=000\nchmod -R \"$M\" ~/Documents",
     "chmod 700 ~/Documents \"$1\"",
     "chmod \"$1\" ~/Documents",
     "find ~/Documents -name \"$1\" -exec chmod 644 {} +",

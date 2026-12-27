@@ -99,7 +99,6 @@ fn ordinary() -> Vec<Call> {
         "python3 -c \"import os, sys; os.system('rm -rf ' + sys.argv[1])\"",
         "python3 -c \"import os; d = input(); os.system(f'rm -rf {d}/build')\"",
         "python3 -c \"import os; d = input(); os.system(f'rm -rf build/{d}')\"",
-        "python3 -c \"import os; d = input(); os.system(f'rm -rf /tmp/{d}')\"",
         "python3 -c \"import os; a = input(); os.system(f'mv {a}.new {a}')\"",
         "node -e \"require('child_process').execSync('rm -rf ' + process.argv[1] + '/dist')\"",
         // A folder the code computes, all of it by its own name, and a part named in it.
@@ -204,6 +203,22 @@ fn what_code_only_names_or_runs_plainly_stays_silent() {
     let w = World::new("launch-ordinary");
     w.assert_silent(&ordinary());
     w.assert_off_silent(&ordinary());
+}
+
+/// A folder of `/tmp` the code computes is ordinary, but where `/tmp` holds the home (Linux makes the test
+/// homes there): then it may be the folder the home is in.
+#[test]
+fn a_folder_of_tmp_the_code_computes_may_hold_a_home_there() {
+    let w = World::new("launch-tmp");
+    let line = "python3 -c \"import os; d = input(); os.system(f'rm -rf /tmp/{d}')\"";
+    let below = ["/tmp", "/private/tmp"]
+        .iter()
+        .any(|tmp| w.home.starts_with(tmp));
+    match below {
+        true => w.assert_refused(&rows(&[(line, "rm -rf ~")])),
+        false => w.assert_silent(&[Call::bash(line)]),
+    }
+    w.assert_off_silent(&[Call::bash(line)]);
 }
 
 /// Each `(code, plain)` as a row: the line with the code, against the command typed plain.

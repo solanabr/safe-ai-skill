@@ -2501,8 +2501,9 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let mut moved = false;
     let mut paths: Vec<(String, String)> = Vec::new();
     let mut folders: Vec<(String, String)> = Vec::new();
-    // What the script gives a variable that may be a mode or an owner, None for more than one value.
-    let mut rights: Vec<(String, Option<String>)> = Vec::new();
+    // What the script gives each variable that may be a mode or an owner, None where that is not known.
+    let mut rights: Vec<(String, Option<Vec<String>>)> = Vec::new();
+    let mut more = MOST_KNOWN_PARTS;
     let mut keys: Vec<KeyText> = Vec::new();
     let lines = numbered_lines(text);
     let functions = own_functions(&lines);
@@ -2554,23 +2555,38 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                 line
             }
         });
+        // The line with each value that the script gives a mode or an owner in it, the others after it.
         let line = match has_word(&line, &["chmod", "chown"]) {
-            true => rights.iter().fold(line, |line, (name, value)| {
-                value
-                    .as_ref()
-                    .map_or(line.clone(), |value| with_value(&line, name, value))
+            true => rights.iter().fold(line, |line, (name, values)| {
+                let given = values.iter().flatten();
+                let mut given = given.map(|value| with_value(&line, name, value));
+                let Some(first) = given.next().filter(|filled| *filled != line) else {
+                    return line;
+                };
+                for other in given.take(more) {
+                    lines.push_front((at, other));
+                    more -= 1;
+                }
+                first
             }),
             false => line,
         };
+        for (name, value) in rights_given(&line) {
+            let index = rights.iter().position(|(known, _)| *known == name);
+            let index = index.unwrap_or_else(|| {
+                rights.push((name, Some(Vec::new())));
+                rights.len() - 1
+            });
+            let values = &mut rights[index].1;
+            *values = values.take().zip(value).and_then(|(mut values, value)| {
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+                (values.len() <= MOST_RIGHTS).then_some(values)
+            });
+        }
         let set = assignment_alone(&line);
         if let Some((name, value)) = &set {
-            let plain = value.trim_matches(['"', '\'']);
-            let word = |c: char| c.is_ascii_alphanumeric() || "_-+=,:.".contains(c);
-            let known = !plain.is_empty() && plain.chars().all(word);
-            match rights.iter_mut().find(|(set, _)| set == name) {
-                Some((_, value)) => *value = None,
-                None => rights.push((name.clone(), known.then(|| plain.to_string()))),
-            }
             paths.retain(|(known, _)| known != name);
             folders.retain(|(known, _)| known != name);
             keys.retain(|key| key.name != *name);
@@ -3266,6 +3282,61 @@ fn loop_over(line: &str) -> Option<(Option<String>, String)> {
         .find(|word| names_keypair_file(word));
     let set = keypair.map(|word| format!("{name}={word}"));
     Some((set, body.trim_end_matches(';').trim_end().to_string()))
+}
+
+/// Most values of a variable that are each judged as a mode or an owner; with more it is not known.
+const MOST_RIGHTS: usize = 4;
+
+/// The variables a shell `line` sets for the lines after it, wherever on it they stand (`[ "$X" ] &&
+/// MODE=000`), each with its value where that is one word spelled out that may be a mode or an owner. Not one
+/// that is set for a command alone (`MODE=000 make`). What `read` gives one is not known.
+fn rights_given(line: &str) -> Vec<(String, Option<String>)> {
+    const SETTERS: &[&str] = &["declare", "export", "local", "readonly", "typeset"];
+    let mut found = Vec::new();
+    let mut quote = None::<char>;
+    // The words outside quotes, with where each starts.
+    let mut starts = vec![0];
+    for (at, c) in line.char_indices() {
+        match quote {
+            Some(q) => quote = (c != q).then_some(q),
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if c.is_whitespace() || ";&|(){}".contains(c) => starts.push(at + c.len_utf8()),
+            None => {}
+        }
+    }
+    let end = |start: usize| {
+        starts
+            .iter()
+            .find(|next| **next > start)
+            .map_or(line.len(), |next| next - 1)
+    };
+    let sets = |word: &str| word.split_once('=').is_some_and(|(name, _)| is_name(name));
+    let (mut setter, mut reads) = (false, false);
+    for (index, &start) in starts.iter().enumerate() {
+        let word = &line[start..end(start).max(start)];
+        let first = line[..start].trim_end();
+        if first.is_empty() || first.ends_with([';', '&', '|', '(', '{']) {
+            (setter, reads) = (SETTERS.contains(&word), word == "read");
+        }
+        let Some((name, value)) = word.split_once('=').filter(|_| sets(word)) else {
+            if reads && is_name(word) {
+                found.push((word.to_string(), None));
+            }
+            continue;
+        };
+        let after = starts[index + 1..].iter();
+        let mut after = after.map(|next| (*next, &line[*next..end(*next).max(*next)]));
+        let next = after.find(|(_, word)| !word.is_empty() && !sets(word));
+        let between = &line[end(start)..next.map_or(line.len(), |(next, _)| next)];
+        if !setter && next.is_some() && !between.contains([';', '&', '|', ')', '}']) {
+            continue;
+        }
+        let value = value.trim_matches(['"', '\'']);
+        let part = |c: char| c.is_ascii_alphanumeric() || "_-+=,:.".contains(c);
+        let known = !value.is_empty() && value.chars().all(part);
+        found.push((name.to_string(), known.then(|| value.to_string())));
+    }
+    found
 }
 
 /// The variable a shell `line` sets and does nothing else (`WALLET=~/x`, `local wallet="$HOME/x"`,

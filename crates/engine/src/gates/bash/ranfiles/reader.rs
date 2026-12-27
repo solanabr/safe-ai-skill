@@ -153,8 +153,8 @@ impl Reader {
             .as_ref()
             .and_then(|p| real.strip_prefix(p).ok())
         {
-            Some(rel) => rel.display().to_string(),
-            None => path.display().to_string(),
+            Some(rel) => targets::spelled(rel),
+            None => targets::spelled(path),
         };
         Some(File { real, shown, text })
     }
