@@ -111,7 +111,14 @@ impl World {
         });
         let labels: Vec<String> = ["gate-bash", "gate-bash-secrets"]
             .iter()
-            .map(|hook| decision_label(&self.invocation(&[hook]).stdin(payload.to_string()).run()))
+            .map(|hook| {
+                let run = self.invocation(&[hook]).stdin(payload.to_string()).run();
+                // Shown when the test fails: which guard says what.
+                if !run.stdout.is_empty() {
+                    println!("{command}\n    {hook}: {}", run.stdout.trim());
+                }
+                decision_label(&run)
+            })
             .collect();
         ["deny", "ask", "allow"]
             .into_iter()

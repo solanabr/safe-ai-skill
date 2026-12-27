@@ -8,6 +8,7 @@
 //! line computes.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{guarded_paths, holds_rules, read_old, rules_go_reason, shown_path, ConfigHomes, Old};
@@ -99,7 +100,9 @@ fn with_rules(cwd: &Path, homes: &ConfigHomes) -> (Vec<PathBuf>, Vec<Target>) {
 }
 
 /// The commands of the line `command` that run on what a finder lists (`rm $(find …)`, a loop over it), each as
-/// the line of that finder with the command run on what it finds, with the folder it is in where that is known.
+/// the line of that finder with the command run on what it finds, and the folder that line starts in. A loop's
+/// finder runs where the loop reads it, whatever folder its body goes to. Where the finder's folder is not
+/// known, the `cd` before it leads the line, so its reader judges that as it does on any line.
 pub(super) fn runs_on_lists(
     command: &str,
     cwd: &Path,
@@ -115,17 +118,30 @@ pub(super) fn runs_on_lists(
     let root = project_root(cwd);
     let start = Scope::new(&env, home, Some(&root), cwd, false);
     let mut found = Vec::new();
+    // Where each command is: its folder, where that is known, and the last `cd` before it.
+    let mut places: HashMap<usize, (Option<PathBuf>, Option<String>)> = HashMap::new();
+    let mut moved: Option<String> = None;
     targets::walk(&parsed, start, &mut |cmd, _, scope| {
         let Some(at) = number(&parsed, cmd) else {
             return;
         };
         let dir = scope.dir.clone().filter(|_| !scope.unplaced_dir());
-        let runs = run_on_lists(&parsed, at, cmd, &looped);
-        let lines = runs.iter().filter_map(SimpleCommand::spelled);
-        for line in lines.map(|line| (line, dir.clone())) {
+        places.insert(at, (dir, moved.clone()));
+        for (head, run) in run_on_lists(&parsed, at, cmd, &looped) {
+            let place = places.get(&head.unwrap_or(at)).cloned();
+            let Some(line) = run.spelled() else {
+                continue;
+            };
+            let line = match place.unwrap_or_default() {
+                (None, Some(cd)) => (format!("{cd} && {line}"), Some(cwd.to_path_buf())),
+                (dir, _) => (line, dir),
+            };
             if !found.contains(&line) {
                 found.push(line);
             }
+        }
+        if matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
+            moved = cmd.spelled();
         }
     });
     found
@@ -188,31 +204,50 @@ pub(super) fn surely_in(parsed: &Parsed, cwd: &Path, home: Option<&Path>) -> Vec
 }
 
 /// The finders whose names the command `at` of `parsed`, `cmd`, is given by a loop it is in or by a
-/// substitution among its words, each with the command run on what it finds.
+/// substitution among its words, each with the command run on what it finds, and the number of the loop's head.
+/// None for a command that the shell keeps to itself ([`OWN_TO_THE_SHELL`]).
 pub(super) fn run_on_lists(
     parsed: &Parsed,
     at: usize,
     cmd: &SimpleCommand,
     looped: &[Loop],
-) -> Vec<SimpleCommand> {
+) -> Vec<(Option<usize>, SimpleCommand)> {
+    if OWN_TO_THE_SHELL.contains(&cmd.program().as_str()) {
+        return Vec::new();
+    }
+    let before = parsed.commands.get(..at).unwrap_or_default();
+    let names = cmd.words.iter().skip(1).filter_map(variable);
+    let mut heads = names.filter_map(|name| before.iter().rposition(|cmd| fills(cmd, name)));
+    let head = heads.next();
     let finder = |turn| match turn {
-        Turn::Finder(finder, _) => Some(finder),
+        Turn::Finder(finder, _) => Some((head, finder)),
         Turn::Command(_) => None,
     };
     let turns = loops::turns(looped, parsed, at, cmd).into_iter();
-    let mut out: Vec<SimpleCommand> = turns.filter_map(finder).collect();
-    if heads_a_loop(cmd) {
-        return out;
-    }
+    let mut out: Vec<_> = turns.filter_map(finder).collect();
     for (i, word) in cmd.words.iter().enumerate().skip(1) {
         let Some((finder, _)) = substituted(&word.text).and_then(lister) else {
             continue;
         };
         let mut run = cmd.words.clone();
         run[i] = Word::spelled("{}");
-        out.push(finddelete::acting(&finder, &run));
+        out.push((None, finddelete::acting(&finder, &run)));
     }
     out
+}
+
+/// Commands that open no file they are given: they change the shell, or test a word, or head a loop.
+const OWN_TO_THE_SHELL: &[&str] = &[
+    "cd", "chdir", "pushd", "popd", "[[", "export", "local", "declare", "typeset", "readonly",
+    "set", "unset", "let", "read", "return", "case", "if", "for", "foreach", "select",
+];
+
+/// The variable that starts `word`.
+fn variable(word: &Word) -> Option<&str> {
+    let name = word.text.strip_prefix('$')?;
+    let name = name.strip_prefix('{').unwrap_or(name);
+    let end = name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+    Some(&name[..end.unwrap_or(name.len())]).filter(|name| !name.is_empty())
 }
 
 /// The words of the command `at` of `parsed`, `cmd`, that stand for nothing but names that finders on the line

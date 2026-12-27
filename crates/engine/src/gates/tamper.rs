@@ -10153,6 +10153,7 @@ fn decide_line_writes(
             let listed = found::only_listed(parsed, at, &cmd, looped);
             found.retain(|(word, op)| !matches!(op, Op::Delete) || !listed.contains(&word.text));
             let runs = found::run_on_lists(parsed, at, &cmd, looped);
+            let runs: Vec<SimpleCommand> = runs.into_iter().map(|(_, run)| run).collect();
             found.extend(
                 runs.iter()
                     .flat_map(|run| command_touches(run, None, false)),

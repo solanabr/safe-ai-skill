@@ -48,6 +48,14 @@ const LEAVES: &[&str] = &[
     "find ~/.claude/plugins -name '*.map' -delete",
     "find ~/.claude/plugins -name '*.map' -exec rm {} +",
     "rm -rf $(find . -name dist)",
+    // A loop's finder runs where the loop reads it, not in the folder its body goes to; and a `cd` or a test
+    // opens nothing.
+    "find . -maxdepth 1 -type d | while read -r d; do (cd \"$d\" && ls); done",
+    "find . -maxdepth 1 -type d | while read -r d; do cd \"$d\" && npm test; cd ..; done",
+    "for d in $(find . -maxdepth 2 -name src); do (cd \"$d\" && rm -f \"$d\"/x.o); done",
+    "for d in $(find ~/.claude/plugins -maxdepth 1 -type d); do [[ -d \"$d\" ]] && export D=\"$d\"; done",
+    "cd \"$OUT\" && for f in $(find . -name '*.o'); do rm -f \"$f\"; done",
+    "cd \"$OUT\" && rm -f $(find . -name '*.o')",
 ];
 
 /// Lines that take them.
@@ -76,6 +84,9 @@ const TAKES: &[&str] = &[
     "for f in $(find -L . -name plugins); do rm -rf \"$f\"; done",
     "find -L . -name plugins | while read -r f; do rm -rf \"$f\"; done",
     "cat $(find -L . -name tier.json)",
+    "cd ~ && for f in $(find .claude -name tier.json); do (cd src && rm -f \"$f\"); done",
+    "cd ~/.claude && find . -name plugins | while read -r d; do (cd /tmp && rm -rf \"$d\"); done",
+    "cd \"$OUT\" && rm -f $(find . -name tier.json)",
 ];
 
 #[test]
