@@ -74,6 +74,7 @@ mod output;
 mod patterns;
 mod project;
 pub(crate) mod records;
+mod strays;
 mod told;
 mod tools;
 
@@ -327,7 +328,15 @@ fn inspect(
         ]
         .into_iter()
         .chain(looped)
-        .map(|(what, files, cwds)| file_hit(what, files, cwds))
+        .map(|(what, files, cwds)| {
+            // An ssh key outside the ssh folder, where a file is opened and not only named.
+            let opened = || {
+                let mut files = files.iter().filter(|_| what != "assignment");
+                let key = files.find_map(|file| strays::named(file, false, cwds))?;
+                Some((format!("{what} {key}"), Matched::CredentialStore))
+            };
+            Ok(file_hit(what, files, cwds)?.or_else(opened))
+        })
         .find_map(Result::transpose)
         .transpose()?,
     };
@@ -6515,6 +6524,18 @@ fn path_check(
                     if let Some((hit, matched)) = hit {
                         let what = format!("{program} {hit}");
                         return Ok(Some((with_matches(what, &hit, cwds, exempt), matched)));
+                    }
+                    // An ssh key outside the ssh folder that the program reads, or that `mv` takes along.
+                    let reads = moved(i) || !(written || file.used == Use::Write);
+                    // A copy whose target is a new key in the ssh folder puts one where it belongs.
+                    let signs_in = match matches!(program.as_str(), "cp" | "install" | "mv") {
+                        true => !identity.is_empty(),
+                        false => identity.contains(&i),
+                    };
+                    let takes = reads && !signs_in && strays::takes_files(&program);
+                    let key = || strays::named(text, file.splits, cwds);
+                    if let Some(key) = takes.then(key).flatten() {
+                        return Ok(Some((format!("{program} {key}"), Matched::CredentialStore)));
                     }
                 }
             }

@@ -658,6 +658,10 @@ fn files_of(
                     if unseen && i == last && unknowns::spells_ssh_key(part) {
                         out.push(format!("{start}/.ssh/{}", glob_word(part)));
                     }
+                    // Elsewhere, one that is there outside the project counts wherever it lies.
+                    let key = at.as_deref().filter(|_| i == last && !own);
+                    let key = key.and_then(|at| super::strays::below(at, part));
+                    out.extend(key.map(|key| glob_word(&key.to_string_lossy())));
                     let named = credpaths::spelled_anywhere(part, i == last);
                     out.extend(named.iter().map(|n| format!("{start}/{}", glob_word(n))));
                     if i == last && picks_tables(part) && holds_profiles(at.as_deref()) {
