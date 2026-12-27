@@ -96,6 +96,79 @@ fn a_step_back_by_the_system_or_beside_a_made_link_is_taken_at_its_worst() {
     w.assert_refused(&rows);
 }
 
+/// What only looks like a way out: an option with a `P` in it, `ln` in a text, a link whose place the line
+/// shows, a script in a shell of its own.
+#[test]
+fn an_option_a_text_or_a_link_in_the_project_leaves_the_way_back_as_it_is() {
+    let w = World::new("back-looks-like");
+    let built = "mkdir build && cd build && cmake .. && make && cd ..";
+    let mut lines: Vec<String> = [
+        "scp -P 2222 dist/app.js host:/srv/",
+        "grep -oP 'v\\d+' README.md",
+        "cp -RP dist out",
+        "tar -cPf x.tar dist",
+        "pgrep -P 1",
+        "git commit -m 'add ln helper'",
+        "grep -rn 'symlink' src",
+        "rg 'ln_s|symlink' src",
+        "echo \"run ln -s if needed\"",
+        "cat docs/symlinks.md",
+        "echo 'echo hi' | sh",
+    ]
+    .iter()
+    .map(|step| format!("{built} && {step}; grep -rn TODO ."))
+    .collect();
+    lines.extend(
+        [
+            "mkdir -p rel/1 && ln -sfn rel/1 current && cd current && npm ci && cd .. && grep -rn TODO .",
+            "ln -sfn src code && cd code && ls && cd .. && tar -czf \"$TMPDIR\"/a.tgz .",
+            "ln -sfn src code && cd code && grep -rn TODO ..",
+            "source venv/bin/activate && mkdir build && cd build && cmake .. && cd .. && grep -rn TODO .",
+        ]
+        .map(String::from),
+    );
+    let quiet: Vec<Call> = lines.into_iter().map(Call::bash).collect();
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
+}
+
+/// The same words where they do make a link or change how a `cd` steps back.
+#[test]
+fn a_link_that_leads_out_counts_whatever_else_the_line_says() {
+    let w = World::new("back-leads-out");
+    let (home, data) = (w.home.display().to_string(), w.data.display().to_string());
+    let temp = w.temp.display().to_string();
+    let read = |line: String| {
+        (
+            Call::bash(line),
+            Call::bash(format!("cat {home}/.ssh/id_ed25519")),
+        )
+    };
+    w.assert_refused(
+        &[
+            format!("echo 'ln -s {home}/sub nl' | sh; cd nl && cat ../.ssh/id_ed25519"),
+            format!("echo \"$(ln -s {home}/sub nl)\"; cd nl && cat ../.ssh/id_ed25519"),
+            format!("grep ln README.md; ln -s {home}/sub nl; cd nl && cat ../.ssh/id_ed25519"),
+            format!("git commit -m ln; L=ln; $L -s {home}/sub nl; cd nl && cat ../.ssh/id_ed25519"),
+            format!("ln -s {temp}/link b && cd b && cat ../.ssh/id_ed25519"),
+            format!("cp -a {temp}/link a && ln -s a b && cd b && cat ../.ssh/id_ed25519"),
+            format!("ln -s src c && rm c && ln -s {home}/sub c && cd c && cat ../.ssh/id_ed25519"),
+            format!("set -P; ln -sfn src code; cd {temp}/link; cd ..; cat .ssh/id_ed25519"),
+            format!("eval 'set -P'; cd {temp}/link; cd ..; cat .ssh/id_ed25519"),
+        ]
+        .map(read),
+    );
+    let own = |line: String| (Call::bash(line), Call::bash(format!("cat {data}/key")));
+    let rows = [
+        format!("ln -s {data}/sub nl && cd nl && cat ../key"),
+        format!("ln -s {data} nl && cd nl && cat key"),
+        format!("git commit -m ln; ln -s {data}/sub nl && cd nl && cd .. && cat key"),
+    ]
+    .map(own);
+    w.assert_refused(&rows);
+    w.assert_off_like_targets(&rows);
+}
+
 /// At Off this holds too for a link the line makes itself: into our data, or where it does not say.
 #[test]
 fn a_step_back_out_of_a_link_the_line_made_reaches_our_files_at_off_too() {

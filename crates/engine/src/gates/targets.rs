@@ -2730,24 +2730,127 @@ pub(crate) fn only_steps_back(text: &str) -> bool {
     parts.all(|part| part != Component::ParentDir)
 }
 
-/// Whether a `..` of the line `parsed` may step back from where a link leads, not from the folder the
-/// shell spells: with `-P`, after `set -P` or zsh's `chaselinks`, or where a script the parse does not
-/// see into may set it. So too on a line that may make a link where it goes ([`enters_a_made_link`]),
-/// which a program's own `..` steps back from, and the `cd` of a shell that its user has set so. A build
-/// tool, an unpacker or a clone makes ordinary folders far more often:
-/// `cd build && cmake .. && make && cd ..` is back where it was.
-pub(crate) fn goes_by_links(parsed: &Parsed) -> bool {
-    let by_system = |cmd: &SimpleCommand| tamper::cd_is_physical(cmd) || tamper::sets_physical(cmd);
-    !parsed.opaque_shell_scripts.is_empty()
-        || enters_a_made_link(parsed)
-        || parsed.commands.iter().any(by_system)
+/// Whether a `..` of the line `parsed`, which starts in `dir`, may step back from where a link leads, not
+/// from the folder the shell spells: with a `cd -P`, after `set -P` or zsh's `chaselinks`, or where a
+/// script that the line's own shell runs (`eval`, `source`) and the parse does not see into may set it. So
+/// too on a line that may make a link where it goes ([`enters_a_made_link`]), which a program's own `..`
+/// steps back from, and the `cd` of a shell that its user has set so. A build tool, an unpacker or a clone
+/// makes ordinary folders far more often: `cd build && cmake .. && make && cd ..` is back where it was.
+pub(crate) fn goes_by_links(parsed: &Parsed, dir: Option<&Path>) -> bool {
+    let by_system = |cmd: &SimpleCommand| {
+        (changes_folder(cmd) && tamper::cd_is_physical(cmd)) || tamper::sets_physical(cmd)
+    };
+    let own = |cmd: &SimpleCommand| matches!(cmd.program().as_str(), "eval" | "source" | ".");
+    let unseen = !parsed.opaque_shell_scripts.is_empty() && parsed.commands.iter().any(own);
+    unseen || enters_a_made_link(parsed, dir) || parsed.commands.iter().any(by_system)
+}
+
+/// Whether `cmd` takes the shell to another folder.
+fn changes_folder(cmd: &SimpleCommand) -> bool {
+    matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd")
+}
+
+/// The line `parsed` without the words that only say, look for or record text, or name a file to show:
+/// `ln` in a commit message, `symlink` in a pattern. What `echo` and `printf` hand on may be run.
+fn without_said(parsed: &Parsed) -> String {
+    let mut source = parsed.source.clone();
+    for (at, cmd) in parsed.commands.iter().enumerate() {
+        let program = cmd.program();
+        let first = cmd.words.get(1).map(|word| word.text.as_str());
+        let says = match program.as_str() {
+            "echo" | "printf" => parsed
+                .streams_of(at)
+                .is_none_or(|streams| !streams.pipes_out && streams.written().next().is_none()),
+            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => true,
+            "cat" | "head" | "tail" | "less" | "more" | "wc" | "ls" => true,
+            "git" => matches!(first, Some("commit" | "tag" | "grep" | "log")),
+            _ => false,
+        };
+        // A substitution in a word runs, whatever is said of what it prints.
+        let runs = |word: &&Word| word.text.contains(['$', '`']) && names_a_link(&word.text);
+        for word in cmd.words.iter().skip(1).filter(|_| says) {
+            if names_a_link(&word.text) && !runs(&word) {
+                source = source.replacen(&word.text, "", 1);
+            }
+        }
+    }
+    source
+}
+
+/// Whether the link that `cmd`, an `ln` of the line `parsed` in the folder `dir`, makes leads to a folder the
+/// line shows, with nothing guarded in it nor in `steps` folders above it: `ln -sfn rel/1 current`. Where a
+/// `..` in there leads is no secret then, and the shell's own `cd ..` is back at the link.
+fn leads_to_a_plain_folder(parsed: &Parsed, cmd: &SimpleCommand, dir: &Path, steps: usize) -> bool {
+    let operands: Vec<&Word> = cmd.words.iter().skip(1).collect();
+    let operands = operands.into_iter().filter(|w| !w.text.starts_with('-'));
+    let operands: Vec<&Word> = operands.collect();
+    let [to, link] = operands[..] else {
+        return false;
+    };
+    // The folder the link is in, which a relative target is taken from. Into a folder that is there it
+    // goes under another name, and so it does through a link that is there without `-n` or `-h`.
+    let link = lexical(&dir.join(&link.text));
+    let options = cmd.words.iter().map(|word| word.text.as_str());
+    let mut options = options.filter(|text| text.starts_with('-') && !text.starts_with("--"));
+    let replaces = options.any(|text| text.contains(['n', 'h']))
+        && crate::localfs::symlink_metadata(&link).is_ok_and(|meta| meta.is_symlink());
+    let taken = !replaces && crate::localfs::is_dir(&link);
+    let Some(folder) = link.parent().filter(|_| !taken) else {
+        return false;
+    };
+    if to.text.starts_with('~') || !crate::localfs::is_dir(folder) {
+        return false;
+    }
+    let target = lexical(&folder.join(&to.text));
+    let made = parsed.commands.iter().any(|other| {
+        let operands = other.words.iter().skip(1);
+        let mut folders = operands.filter(|word| !word.text.starts_with('-'));
+        other.program() == "mkdir"
+            && folders.any(|word| lexical(&dir.join(&word.text)).starts_with(&target))
+    });
+    let there = crate::localfs::canonicalize(&target).ok();
+    let Some(real) = there.or_else(|| made.then(|| target.clone())) else {
+        return false;
+    };
+    let homes = session_homes();
+    let Some(highest) = real.ancestors().nth(steps) else {
+        return false;
+    };
+    // Claude Code's folders may be elsewhere than in the home.
+    let kept = [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_PLUGIN_ROOT",
+        "CLAUDE_PLUGIN_DATA",
+    ];
+    let kept = kept.iter().filter_map(std::env::var_os);
+    let mut kept = kept.map(|path| {
+        let path = PathBuf::from(path);
+        crate::localfs::canonicalize(&path).unwrap_or(path)
+    });
+    if kept.any(|kept| kept.starts_with(highest) || highest.starts_with(&kept)) {
+        return false;
+    }
+    let plain = |home: &PathBuf| match highest.strip_prefix(home) {
+        Ok(below) => {
+            let mut parts = real.strip_prefix(home).unwrap_or(below).components();
+            below.components().next().is_some()
+                && !parts.any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+        }
+        Err(_) => !home.starts_with(highest),
+    };
+    homes.iter().all(plain)
 }
 
 /// Whether a folder that a `cd` of the line `parsed` names may be a link the line makes: it names a way to
 /// make one ([`names_a_link`]), and no `ln` that spells its links makes only others (`cd out && ln -s
-/// app current`). A `cp` or `mv` of such a link gives it its own names too.
-fn enters_a_made_link(parsed: &Parsed) -> bool {
+/// app current`), or only such as lead to a plain folder ([`leads_to_a_plain_folder`]). A `cp` or `mv` of
+/// such a link gives it its own names too.
+fn enters_a_made_link(parsed: &Parsed, dir: Option<&Path>) -> bool {
     if !names_a_link(&parsed.source) {
+        return false;
+    }
+    let source = without_said(parsed);
+    if !names_a_link(&source) {
         return false;
     }
     let spelled =
@@ -2775,15 +2878,33 @@ fn enters_a_made_link(parsed: &Parsed) -> bool {
     let is_name = |c: char| c.is_alphanumeric() || c == '_';
     let links = |cmd: &&SimpleCommand| matches!(cmd.program().as_str(), "ln" | "gln");
     // One that another program runs, or code names, is not read (`xargs ln -s`, `os.symlink`).
-    let named = parsed.source.split(|c: char| !is_name(c));
+    let named = source.split(|c: char| !is_name(c));
     let named = named.filter(|word| matches!(*word, "ln" | "gln") || word.starts_with("ln_s"));
-    if parsed.source.contains("symlink")
-        || named.count() != parsed.commands.iter().filter(links).count()
-    {
+    if source.contains("symlink") || named.count() != parsed.commands.iter().filter(links).count() {
         return true;
     }
+    // A link as the line spells it, in the folder it starts in: no other comes before it, and nothing after
+    // it may take it along.
+    let steps = parsed.source.matches("..").count();
+    let tars = parsed.commands.iter().filter(|c| c.program() == "tar");
+    let tars = tars.count();
+    let still = |cmd: &SimpleCommand| {
+        let at = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
+        let (before, after) = parsed.commands.split_at(at.unwrap_or_default());
+        let takes_along = |c: &SimpleCommand| {
+            let program = c.program();
+            let moves = ["cp", "mv", "gcp", "gmv", "rsync", "ditto"];
+            moves.contains(&program.as_str()) || (program == "tar" && tars > 1)
+        };
+        !before.iter().any(|c| changes_folder(c) || links(&c))
+            && !after.iter().any(takes_along)
+            && dir.is_some_and(|dir| leads_to_a_plain_folder(parsed, cmd, dir, steps))
+    };
     let mut made: Vec<String> = Vec::new();
     for cmd in &parsed.commands {
+        if links(&cmd) && still(cmd) {
+            continue;
+        }
         let moves = matches!(
             cmd.program().as_str(),
             "cp" | "mv" | "gcp" | "gmv" | "rsync" | "ditto"
@@ -2816,10 +2937,7 @@ fn enters_a_made_link(parsed: &Parsed) -> bool {
             made.extend(found);
         }
     }
-    let mut cds = parsed
-        .commands
-        .iter()
-        .filter(|cmd| matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd"));
+    let mut cds = parsed.commands.iter().filter(|cmd| changes_folder(cmd));
     cds.any(|cmd| {
         let mut words = cmd.words.iter().skip(1);
         words.any(|word| {
@@ -3995,7 +4113,7 @@ pub(crate) fn walk<'a>(
         false => may_make_links(parsed),
     };
     start.in_order = start.in_order && ordered;
-    start.by_links = goes_by_links(parsed);
+    start.by_links = goes_by_links(parsed, start.dir.as_deref());
     if parsed.substitution {
         start.retooled = Rc::new(Retooled::of(parsed));
     }
@@ -4047,7 +4165,7 @@ pub(crate) fn walk_failed_cds<'a>(
     }
     let mut start = start;
     start.links_may = may_make_links(parsed);
-    start.by_links = goes_by_links(parsed);
+    start.by_links = goes_by_links(parsed, start.dir.as_deref());
     start.cds_fail = true;
     start.round = Rc::new(Round {
         pass: usize::MAX,

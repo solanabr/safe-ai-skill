@@ -8967,7 +8967,7 @@ impl LineFacts {
         let names = unknowns::names_of(command, parsed, &start);
         let facts = LineFacts {
             may_link: crate::gates::targets::may_make_links(parsed),
-            by_links: crate::gates::targets::goes_by_links(parsed),
+            by_links: crate::gates::targets::goes_by_links(parsed, Some(cwd)),
             links: crate::gates::targets::makes_links(parsed, &start),
             vars: shell::same_line_assignments(command),
             project: Some(cwd.to_path_buf()),
