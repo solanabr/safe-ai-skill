@@ -3193,9 +3193,11 @@ pub(crate) fn line_links(parsed: &Parsed, start: &Scope) -> LineLinks {
     let known = !renames_link_makers(parsed);
     let moves = moved::Moves::new(parsed);
     walk(parsed, start.clone(), &mut |cmd, streams, scope| {
-        let place = (true, streams.map(|s| s.command));
+        let at = streams.map(|s| s.command);
+        let place = (true, at);
         let unnamed = unnamed_moves(&moves, cmd, place, scope, &links, known);
         if let Some(made) = link_maker(cmd, scope, &links.made) {
+            let made = in_folders_there(made, parsed, cmd, at);
             for (made, leads) in with_leads(cmd, scope, made, &links, known) {
                 links.add(&made, &leads, scope.dir.as_deref());
             }
@@ -3246,8 +3248,10 @@ impl LinksByThen {
             if (!unread && only_may_link(cmd, links_named)) || makes_only_folders(cmd) {
                 return;
             }
+            let at = streams.map(|s| s.command);
             let mut links = LineLinks::default();
             if let Some(made) = link_maker(cmd, scope, &found.line.made) {
+                let made = in_folders_there(made, parsed, cmd, at);
                 // Code that spells out where each of its links goes makes them there: that it may
                 // make others too counts with what the hook has not read.
                 if unread || !spells_each_link(cmd, scope) {
@@ -3259,7 +3263,6 @@ impl LinksByThen {
             for (link, leads) in carried(cmd, scope, &found.line, MAX_TEXTS) {
                 links.add(&Made::one(link), &leads, None);
             }
-            let at = streams.map(|s| s.command);
             let place = (at.and_then(|at| own.get(at)) == Some(&true), at);
             links.join(&unnamed_moves(
                 &moves,
@@ -3905,6 +3908,11 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
     // The names of a link's source `from`; `None` where one is not known (a pattern, an expansion left in
     // it, what a wrapper fills in).
     let names_of = |from: &Word| -> Option<Vec<PathBuf>> {
+        // One whose folder alone is not known (`"$(brew --prefix)"/include`).
+        let end = moved::name_after(from).filter(|name| !from.splits && !is_pattern(name));
+        if let Some(name) = end.filter(|_| scope.texts(from).is_empty()) {
+            return Some(vec![PathBuf::from(name)]);
+        }
         let names: Option<Vec<PathBuf>> = scope
             .texts(from)
             .iter()
@@ -3962,13 +3970,18 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
         let texts = scope.texts(word);
         !texts.is_empty() && texts.iter().all(|t| t.text.ends_with('/'))
     };
-    let only_inside = |made: Made, dest: &[PathBuf]| match made {
-        Made::At { links, within } => Made::At {
-            links: links.into_iter().filter(|l| !dest.contains(l)).collect(),
-            within,
-        },
+    // Where the name of one is not known (`named` false), any there may be it.
+    let only_inside = |made: Made, dest: &[PathBuf], named: bool| match made {
+        Made::At { links, within } => {
+            let unnamed = dest.iter().filter(|_| !named).cloned();
+            Made::At {
+                links: links.into_iter().filter(|l| !dest.contains(l)).collect(),
+                within: within.into_iter().chain(unnamed).collect(),
+            }
+        }
         made => made,
     };
+    let all_named = |sources: &[&Word]| sources.iter().all(|from| names_of(from).is_some());
     // Operands the input adds (`xargs ln -s`, `find … -exec ln -s {} … \;`): the link is made at an
     // operand the line gives after the first, or, where none is, at one only the input names.
     let appended = |w: &&Word| w.dynamic && matches!(w.text.as_str(), "$XARGS" | "$LAUNCHER");
@@ -4004,6 +4017,7 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
             let xargs = operands.last().is_some_and(|w| w.text == "$XARGS");
             let made = dests.iter().map(|dest| {
                 let sources = given.iter().filter(|w| !std::ptr::eq(**w, *dest));
+                let sources: Vec<&Word> = sources.copied().collect();
                 let dest = &match launched {
                     true => Word {
                         text: ["{//}", "{/.}", "{/}", "{.}"]
@@ -4013,9 +4027,10 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
                     },
                     false => (**dest).clone(),
                 };
-                let at = all(sources.map(|from| into(&named(dest), from)).collect());
+                let at = sources.iter().map(|from| into(&named(dest), from));
+                let at = all(at.collect());
                 let at = match spelled_folder(dest) {
-                    true => only_inside(at, &named(dest)),
+                    true => only_inside(at, &named(dest), all_named(&sources)),
                     false => at,
                 };
                 let within = match xargs || dest.text.contains("{}") {
@@ -4072,7 +4087,7 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
             }
             let made = all(sources.iter().map(|from| into(&dest, from)).collect());
             Some(match folder {
-                true => only_inside(made, &dest),
+                true => only_inside(made, &dest, all_named(sources)),
                 false => made,
             })
         }
@@ -4156,22 +4171,14 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
                 (false, false) => {
                     let all_names: Option<Vec<Vec<PathBuf>>> =
                         links.iter().map(|w| names(w)).collect();
-                    // Under a name that is not known, one may be anywhere in the folder.
-                    let within = match folder && all_names.is_none() {
-                        true => dest.clone(),
-                        false => Vec::new(),
-                    };
-                    let unnamed = Made::At {
-                        links: Vec::new(),
-                        within,
-                    };
+                    let named = all_names.is_some();
                     let made = match all_names {
                         Some(names) => vec![placed(&dest, Some(names.concat()))],
                         None => links.iter().map(|w| placed(&dest, names(w))).collect(),
                     };
-                    let made = all(made.into_iter().chain([unnamed]).collect());
+                    let made = all(made);
                     Some(match folder {
-                        true => only_inside(made, &dest),
+                        true => only_inside(made, &dest, named),
                         false => made,
                     })
                 }
@@ -4812,6 +4819,53 @@ fn may_make_link(
         && !*rebinds.get_or_init(|| may_rebind(parsed))
         && cmd.words.first().is_some_and(trusted_name);
     !program.is_empty() && !never
+}
+
+/// Whether something on the line `parsed` beside `cmd`, its command `at`, could make a folder: a `mkdir`, or a
+/// command that could make a link, but not an `ln`, nor what runs `cmd` or `cmd` runs. One of a script
+/// inside the line has the line beside it.
+fn may_make_folders(parsed: &Parsed, cmd: &SimpleCommand, at: Option<usize>) -> bool {
+    let is_it = |at: &usize| {
+        parsed
+            .commands
+            .get(*at)
+            .is_some_and(|c| c.words == cmd.words)
+    };
+    // The parse keeps no streams, and the walk gives no number, for what a finder runs.
+    let known = || parsed.commands.iter().position(|c| std::ptr::eq(c, cmd));
+    let Some(own) = at.filter(is_it).or_else(known) else {
+        return true;
+    };
+    let carried = |at: usize| parsed.streams_of(at).is_none_or(|s| s.carried);
+    let first = (0..own).rev().take_while(|at| carried(*at)).last();
+    let last = (own..parsed.commands.len()).find(|at| !carried(*at));
+    let run = first.unwrap_or(own)..=last.unwrap_or(own);
+    let rebinds = std::cell::OnceCell::new();
+    let others = parsed.commands.iter().enumerate();
+    let mut others = others.filter(|(at, _)| !run.contains(at)).map(|(_, c)| c);
+    let makes = |c: &SimpleCommand| match c.program().as_str() {
+        "ln" | "gln" => false,
+        "mkdir" | "gmkdir" => true,
+        _ => may_make_link(parsed, c, &rebinds),
+    };
+    !parsed.opaque_shell_scripts.is_empty() || others.any(makes)
+}
+
+/// The links `made` by `cmd`, the command `at` of the line `parsed`, without those in a folder that is not
+/// there and that nothing on the line could make: there an `ln`, a `cp` or a `mv` of a link fails.
+fn in_folders_there(made: Made, parsed: &Parsed, cmd: &SimpleCommand, at: Option<usize>) -> Made {
+    const FAIL: &[&str] = &["ln", "gln", "cp", "gcp", "mv", "gmv", "fd", "fdfind"];
+    if !FAIL.contains(&cmd.program().as_str()) {
+        return made;
+    }
+    let Made::At { links, mut within } = made else {
+        return made;
+    };
+    let gone = |folder: &PathBuf| crate::localfs::symlink_metadata(folder).is_err();
+    if within.iter().any(gone) && !may_make_folders(parsed, cmd, at) {
+        within.retain(|folder| !gone(folder));
+    }
+    Made::At { links, within }
 }
 
 /// Whether no command of the line `parsed` runs after one spelled later: it defines no function, has

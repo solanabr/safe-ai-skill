@@ -279,24 +279,30 @@ struct Around {
     name: Option<String>,
 }
 
+/// What may stand in a part of a word that the line does not show.
+const HIDDEN: &[char] = &['$', '`', '{', '}', '(', ')', '"', '\''];
+
+/// The last name of `word` where the line spells it after a part that it does not show
+/// (`"$(brew --prefix)"/include`).
+pub(super) fn name_after(word: &Word) -> Option<&str> {
+    let (_, name) = word.text.trim_end_matches('/').rsplit_once('/')?;
+    let spelled = !name.is_empty() && !name.contains(HIDDEN) && !matches!(name, "." | "..");
+    spelled.then_some(name)
+}
+
 impl Around {
     fn of(word: &Word, scope: &Scope) -> Around {
         let text = word.text.as_str();
-        let hidden = |c: char| "$`{}()\"'".contains(c);
-        let before = text.find(hidden).map_or(text, |at| &text[..at]);
+        let before = text.find(HIDDEN).map_or(text, |at| &text[..at]);
         let folder = before.rfind('/').map(|at| &before[..=at]);
         let folder = folder.map(|folder| scope.texts(&Word::spelled(folder)));
         let folder = match folder.as_deref() {
             Some([folder]) if !folder.pattern => absolute(&folder.text, scope.dir.as_deref()),
             _ => None,
         };
-        let last = text.trim_end_matches('/').rsplit_once('/');
-        let name = last
-            .map(|(_, name)| name)
-            .filter(|name| !name.contains(hidden));
         Around {
             folder,
-            name: name.map(str::to_string),
+            name: name_after(word).map(str::to_string),
         }
     }
 

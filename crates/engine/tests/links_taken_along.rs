@@ -102,6 +102,26 @@ fn so_does_a_link_that_is_there() {
     }
 }
 
+/// Lines that put a link in `lib/` under a name that they do not show: any name there may be it.
+const UNDER_ANY_NAME: &[&str] = &[
+    "tar xzf a.tgz && ln -s \"$(cat t.txt)\" lib/; rm -rf lib/x/*",
+    "mkdir -p lib && ln -s \"$(cat t.txt)\" lib/; rm -rf lib/x/*",
+    "mkdir -p lib && ln -s \"$(cat t.txt)\" lib/; rm -rf lib/foo/*",
+    "mkdir -p lib && ln -s \"$(cat t.txt)\" lib/ && rm -rf lib/foo/Documents",
+    "mkdir -p lib && ln -s -t lib \"$(cat t.txt)\"; rm -rf lib/foo/*",
+    "mkdir -p lib && for d in $(cat t.txt); do ln -s \"$d\" lib/; done; rm -rf lib/foo/*",
+    "mkdir -p lib && find ~ -maxdepth 1 -exec ln -s {} lib/ \\; ; rm -rf lib/foo/*",
+];
+
+#[test]
+fn a_link_under_a_name_the_line_does_not_show_may_be_any_there() {
+    let w = World::new("links-any-name");
+    std::fs::write(w.proj.join("a.tgz"), "").unwrap();
+    let row = |line: &&str| (Call::bash(*line), Call::bash("rm -rf ~/*"));
+    let rows: Vec<(Call, Call)> = UNDER_ANY_NAME.iter().map(row).collect();
+    w.assert_refused(&rows);
+}
+
 const EVERYDAY: &[&str] = &[
     "mv app/* b/ && rm -rf b/dist",
     "mv app/* b/ && rm -rf b/dist/*",
@@ -129,6 +149,13 @@ const EVERYDAY: &[&str] = &[
     "ln -sfn releases/3 next && find . -name '*.log' -exec mv {} old/ \\; && rm -rf old",
     "ln -s ../x node_modules/.bin/x && mv node_modules/* old/ && rm -rf old",
     "ln -s ../shared app/shared && mv app/* b/ && echo x > b/config.json && cat b/shared/readme.md",
+    // One under a name that the line does not show, or only the end of.
+    "mkdir -p lib && ln -s \"$(cat t.txt)\" lib/ && rm -rf lib/foo",
+    "mkdir -p lib && ln -s \"$(cat t.txt)\" lib/ && rm -rf lib/foo/dist",
+    "mkdir -p lib && ln -s \"$(cat t.txt)\" lib/ && rm -rf dist/foo/*",
+    "mkdir -p lib && ln -s \"$(brew --prefix)/include\" lib/ && rm -rf lib/foo/*",
+    "mkdir -p lib && ln -s \"$(which node)\" lib/ && cp x.txt lib/config && echo x > lib/foo/config.json",
+    "mkdir -p lib && ln -s ../shared lib/ && rm -rf lib/foo/*",
     // One to ours that the move does not take, or that stays where it is.
     "ln -s ~/.claude nl && find . -name '*.log' -exec mv {} old/ \\; && rm -rf old",
     "ln -s ~/.claude nl && find . -name '*.log' -exec mv {} old/ \\; && rm -rf old/tmp/dist",
