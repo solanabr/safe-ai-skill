@@ -575,6 +575,9 @@ fn other_programs_may_use_what_is_no_secret_below_medium() {
     let wrong = std::sync::Mutex::new(Vec::new());
     for command in [
         "source .env && aws s3 sync dist s3://$BUCKET --delete",
+        "source .env && aws s3 cp dist/app.zip s3://releases/$VERSION/app.zip",
+        "source .env && gsutil cp dist/app.zip gs://$BUCKET/app.zip",
+        "source .env && redis-cli -u redis://$REDIS_HOST/0 ping",
         "source .env && ssh \"$DEPLOY_USER@$DEPLOY_HOST\" uptime",
         "source .env && scp dist/app.tgz \"$DEPLOY_HOST:/srv/app/\"",
         "source .env && rsync -av dist/ \"$DEPLOY_HOST:/srv/app/\"",

@@ -8252,9 +8252,26 @@ fn ends_web_scheme(word: &str, i: usize) -> bool {
         })
 }
 
+/// Whether the `:` at `i` ends the scheme of an address other than `file`: a host follows, or a path
+/// from the root of one (`s3://bucket/x`, `box://srv/x`), and never a network share of this machine,
+/// which is how Windows would read its `//`.
+fn ends_scheme(word: &str, i: usize) -> bool {
+    let Some(host) = word[i..].strip_prefix("://") else {
+        return false;
+    };
+    let before = word[..i].trim_end_matches(|c: char| c.is_ascii_alphanumeric());
+    let scheme = &word[before.len()..i];
+    !host.starts_with('/')
+        && scheme.len() > 1
+        && !scheme.eq_ignore_ascii_case("file")
+        && !before.ends_with(['/', '\\'])
+}
+
 /// The path pieces of a word: the whole word and what follows `=` or `:` in it, or the items
-/// between them in a long list (`/a/bin:/b/bin:…`, the text of a program).
+/// between them in a long list (`/a/bin:/b/bin:…`, the text of a program). What follows the scheme
+/// of an address keeps one `/` ([`ends_scheme`]).
 fn pieces(word: &str) -> Vec<&str> {
+    let start = |i: usize| i + 1 + usize::from(ends_scheme(word, i));
     // `C:\x` keeps its drive.
     let marks = |mark: char| {
         word.match_indices(mark)
@@ -8263,9 +8280,14 @@ fn pieces(word: &str) -> Vec<&str> {
     };
     let mut out = vec![word];
     if marks('=').chain(marks(':')).take(MAX_MARKS + 1).count() > MAX_MARKS {
-        out.extend(word.split(['=', ':']));
+        let mut from = 0;
+        for (i, _) in word.match_indices(['=', ':']) {
+            out.push(&word[from..i]);
+            from = start(i);
+        }
+        out.push(&word[from..]);
     } else {
-        out.extend(marks('=').chain(marks(':')).map(|i| &word[i + 1..]));
+        out.extend(marks('=').chain(marks(':')).map(|i| &word[start(i)..]));
     }
     out.retain(|piece| !piece.is_empty());
     out
@@ -11112,6 +11134,23 @@ mod tests {
         assert_eq!(pieces("u=http://x/y"), ["u=http://x/y", "http://x/y"]);
         assert_eq!(pieces("file:///x"), ["file:///x", "///x"]);
         assert_eq!(pieces("https:///x"), ["https:///x", "///x"]);
+        // Nor is it one after any other scheme, in a long word either; a path on another machine stays one.
+        for (word, after) in [
+            ("s3://$BUCKET", "/$BUCKET"),
+            ("s3://bucket/$KEY", "/bucket/$KEY"),
+            ("--db=postgres://$HOST/app", "/$HOST/app"),
+            ("git+ssh://$HOST/x.git", "/$HOST/x.git"),
+            ("box://srv/x", "/srv/x"),
+            ("box:/srv/x", "/srv/x"),
+            ("file://server/x", "//server/x"),
+            ("/a://server/x", "//server/x"),
+            ("--at=//server/x", "//server/x"),
+        ] {
+            assert_eq!(pieces(word).last(), Some(&after), "{word}");
+        }
+        let long = "https://$HOST/?a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9";
+        assert_eq!(pieces(long)[1..4], ["https", "/$HOST/?a", "1&b"]);
+        assert!(credpaths::is_credential_pattern(Path::new("//*")));
         let list: Vec<String> = (0..500).map(|i| format!("/opt/{i}/bin")).collect();
         let items = pieces(&list.join(":")).len();
         assert_eq!(items, 501);

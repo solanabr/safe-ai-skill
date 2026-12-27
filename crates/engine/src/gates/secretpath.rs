@@ -1895,8 +1895,16 @@ mod tests {
         assert!(same_spelled_on(verbatim.0, verbatim.1, true));
         assert!(!same_spelled_on(verbatim.0, verbatim.1, false));
         assert!(!same_spelled_on(verbatim.0, Path::new(r"C:\y\p*"), true));
-        // A temporary folder without a link in it reads as spelled: no second reading.
-        let temp = std::env::temp_dir().join(format!("spelled-{}", std::process::id()));
+        // A temporary folder without a link in it reads as spelled: no second reading. Windows may spell
+        // it with a short name (`C:\Users\RUNNER~1`), which does read as another place.
+        let mut temp = std::env::temp_dir();
+        if cfg!(windows) {
+            let real = crate::localfs::canonicalize(&temp).unwrap();
+            temp = std::path::PathBuf::from(&*crate::localfs::without_verbatim(
+                &real.to_string_lossy(),
+            ));
+        }
+        let temp = temp.join(format!("spelled-{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();
         assert_eq!(resolved_prefix(&temp.join("p*")), None);
         std::fs::remove_dir_all(&temp).unwrap();
