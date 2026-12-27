@@ -1057,7 +1057,7 @@ impl Places {
                 .inside_unnamed(&rest, &word.text, scope, act)
                 .then(|| Hit::in_unnamed(&word.text));
         }
-        let mut texts = scope.texts(word);
+        let mut texts = readings_of(word, scope);
         // A part after the first with an expansion the hook cannot work out stands for any name
         // there, dot names included: `~/$(cat n.txt)` may be `~/.ssh`.
         let any_name = texts.is_empty();
@@ -1433,7 +1433,7 @@ impl Places {
             if !act.loses(kind) {
                 return None;
             }
-            let path = path.to_string_lossy().into_owned();
+            let path = targets::spelled(path);
             Some(Hit {
                 any_name: false,
                 failed_cd: false,
@@ -1549,7 +1549,7 @@ impl Places {
         (kind == Kind::Git).then(|| Hit {
             any_name: false,
             failed_cd: false,
-            shown: git.to_string_lossy().into_owned(),
+            shown: targets::spelled(git),
             kind,
             all: false,
             empty: None,
@@ -2398,26 +2398,52 @@ fn mover(cmd: &SimpleCommand) -> Option<(How, Vec<Word>)> {
         _ => &cmd.words[..],
     };
     let (first, args) = words.split_first()?;
-    // The parse's own word for what an `xargs` adds stands after the folder it moves to.
-    let args = match args.split_last() {
-        Some((last, before)) if last.dynamic && last.text == "$XARGS" => before,
+    // All but the word for what a launcher adds, which is no source; where a command puts what it takes
+    // away, [`as_given`] tells it apart.
+    let given = match args.split_last() {
+        Some((last, before)) if is_added(last) => before,
         _ => args,
     };
     let (how, sources) = match shell::base_name(&first.text).as_str() {
         "mv" | "gmv" => (How::Move, mv_sources(args)),
-        "trash" | "trash-put" => (How::Move, plain_operands(args)),
-        "gio" => match args.split_first() {
+        "trash" | "trash-put" => (How::Move, plain_operands(given)),
+        "gio" => match given.split_first() {
             Some((verb, rest)) if verb.text == "trash" => (How::Move, plain_operands(rest)),
             _ => return None,
         },
         "rclone" => (How::Move, rclone_sources(args)),
         "rsync" => (How::Remove, rsync_sources(args)),
-        "tar" | "gtar" | "bsdtar" => (How::Remove, tar_sources(args)),
-        "zip" => (How::Remove, zip_sources(args)),
-        "7z" | "7za" | "7zz" | "7zr" => (How::Remove, sevenzip_sources(args)),
+        "tar" | "gtar" | "bsdtar" => (How::Remove, tar_sources(given)),
+        "zip" => (How::Remove, zip_sources(given)),
+        "7z" | "7za" | "7zz" | "7zr" => (How::Remove, sevenzip_sources(given)),
         _ => return None,
     };
     (!sources.is_empty()).then_some((how, sources))
+}
+
+/// What `word` reads as in `scope`, one guess at a time: where the path starts at `/` only because the
+/// variable it starts with is empty, a later one that nothing sets either is empty too, and no name of
+/// the system's (`"$PREFIX/v$VERSION"` is not `/var`).
+fn readings_of(word: &Word, scope: &Scope) -> Vec<Text> {
+    let mut texts = scope.texts(word);
+    texts.retain(|text| text.any.is_empty() || !text.rooted_by_nothing(word));
+    texts
+}
+
+/// Whether `word` is the parse's own for what a launcher may add to the command it runs: `$XARGS` for an
+/// `xargs`, `$LAUNCHER` for a finder's `-exec` or `-x` and the like.
+fn is_added(word: &Word) -> bool {
+    word.dynamic && matches!(word.text.as_str(), "$XARGS" | "$LAUNCHER")
+}
+
+/// `operands`, the last of which is where the others go, as the line gives them: without the word for
+/// what a launcher adds ([`is_added`]), which stands after the folder in `find … -exec mv {} dir/ \;`. After
+/// one operand it is where that one goes (`xargs mv ~/Documents`), and stays.
+fn as_given<W: std::borrow::Borrow<Word>>(mut operands: Vec<W>) -> Vec<W> {
+    if operands.len() > 2 && operands.last().is_some_and(|w| is_added(w.borrow())) {
+        operands.pop();
+    }
+    operands
 }
 
 /// The worst hit of the `sources` a command takes away ([`mover`]): each read as a recursive
@@ -2480,6 +2506,7 @@ fn mv_sources(args: &[Word]) -> Vec<Word> {
             }
         }
     }
+    let mut operands = as_given(operands);
     if !into {
         operands.pop();
     }
@@ -2727,15 +2754,15 @@ fn rclone_sources(args: &[Word]) -> Vec<Word> {
         }
         operands.push(word);
     }
-    match operands.split_first() {
-        Some((verb, [sources @ .., _]))
-            if !dry && matches!(verb.text.as_str(), "move" | "moveto") =>
-        {
-            let local = sources.iter().filter(|w| !is_remote(&w.text));
-            local.map(|w| (*w).clone()).collect()
-        }
-        _ => Vec::new(),
+    let verb = operands.first().map(|verb| verb.text.as_str());
+    if dry || !matches!(verb, Some("move" | "moveto")) {
+        return Vec::new();
     }
+    let paths = as_given(operands.split_off(1));
+    let sources = paths.split_last().map(|(_, sources)| sources);
+    let local = sources.into_iter().flatten();
+    let local = local.filter(|w| !is_remote(&w.text));
+    local.map(|w| (*w).clone()).collect()
 }
 
 /// The sizes of a file read to tell whether it holds a Solana keypair, known from a stat before it is
@@ -2854,12 +2881,13 @@ fn keypair_read(
                 }
                 false => readings,
             };
-            let sized = crate::localfs::together(&paths, |path| may_hold_keypair(path));
-            let sized = paths.into_iter().zip(sized).filter(|(_, sized)| *sized);
-            let paths: Vec<PathBuf> = sized.map(|(path, _)| path).collect();
+            // Decided from the listing alone, as for a copy: none of them is looked at.
             if quiet && (!complete || reads.done + paths.len() > MAX_KEYPAIR_READS) {
                 continue;
             }
+            let sized = crate::localfs::together(&paths, |path| may_hold_keypair(path));
+            let sized = paths.into_iter().zip(sized).filter(|(_, sized)| *sized);
+            let paths: Vec<PathBuf> = sized.map(|(path, _)| path).collect();
             reads.unread |= !complete;
             let batches = paths.chunks(READ_TOGETHER);
             let read = batches.flat_map(|batch| batch.iter().zip(texts_to_parse(batch)));
@@ -2876,13 +2904,9 @@ fn keypair_read(
                 if !holds_keypair(&text) {
                     continue;
                 }
+                let below = |dir: &Option<&Path>| path.strip_prefix((*dir)?).ok();
                 let shown = match pattern {
-                    true => dirs
-                        .iter()
-                        .find_map(|dir| path.strip_prefix((*dir)?).ok())
-                        .unwrap_or(path)
-                        .to_string_lossy()
-                        .into_owned(),
+                    true => targets::spelled(dirs.iter().find_map(below).unwrap_or(path)),
                     false => word.text.clone(),
                 };
                 return Some(Hit {
@@ -3418,7 +3442,7 @@ fn rsync(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
             .then(|| Hit::in_unnamed(&dest.text));
     }
     // A destination the hook cannot work out reads as each name its parts may give.
-    let mut texts = scope.texts(&whole);
+    let mut texts = readings_of(&whole, scope);
     if texts.is_empty() {
         texts = any_name_texts(&whole, scope);
     }
@@ -3484,7 +3508,7 @@ pub(crate) fn rsync_operands(args: &[Word]) -> Vec<&Word> {
         operands.push(w);
         i += 1;
     }
-    operands
+    as_given(operands)
 }
 
 /// Whether `text` names a path on another host, or a remote's ([`copyargs::remote_path`]).
@@ -4702,6 +4726,10 @@ mod tests {
                     "ln -s releases/42 tmp && mv -fT tmp current && rm -rf current/../old",
                     "ln -s ../shared x && mv x lib/ && rm -rf lib/../build",
                     "python3 -c \"import os; os.makedirs('out/reports')\" && rm -rf out/tmp",
+                    // Code that only makes folders makes no link of them.
+                    "python3 -c \"import os; os.makedirs('out/x')\" && rm -rf out/x/*",
+                    "python3 -c \"from pathlib import Path; Path('out/x').mkdir(parents=True, exist_ok=True)\" && rm -rf out/*",
+                    "node -e \"require('fs').mkdirSync('out/x', {recursive: true})\" && rm -rf out/x/*",
                     "rm -rf app/*/* site/*/*/*",
                     "git clone https://h/y x && mv x/.git .",
                     // Settings and names that are not the tool's.
@@ -4753,7 +4781,9 @@ mod tests {
             "tar -xzf release.tgz && cd release && rm -rf *",
             "git clone https://h/y x && rm -rf x/pkg/*",
             "tar -xzf release.tgz && rm -rf release/Documents",
-            "python3 -c \"import os; os.makedirs('out/x')\" && rm -rf out/x/*",
+            "python3 -c \"import shutil; shutil.unpack_archive('a.zip', 'out')\" && rm -rf out/*",
+            "python3 -c \"import os; os.makedirs('out/x'); f('out/y')\" && rm -rf out/y/*",
+            "node -e \"require('./fs').mkdirSync('out/x')\" && rm -rf out/x/*",
         ];
         let refused = [
             format!("ln -s {h} l && rm -rf l/*"),
@@ -4770,6 +4800,9 @@ mod tests {
             format!("python3 - <<'PY' && rm -rf l/*\nimport os\nos.symlink('{h}', 'l')\nPY"),
             format!("python3 -c 'import os; os.system(\"ln -s {h} l\")' && rm -rf l/*"),
             format!("ruby -rfileutils -e 'FileUtils.ln_s \"{h}\", \"l\"' && rm -rf l/*"),
+            format!(
+                "python3() {{ ln -s {h} l; }}; python3 -c \"import os; os.mkdir('l')\" && rm -rf l/*"
+            ),
             format!(
                 "mkdir -p links && ln -s app site {h}/Documents links/ && rm -rf links/Documents/*"
             ),
@@ -5348,9 +5381,26 @@ mod tests {
                 "rm -rf ~/.s$RANDOM",
                 "rm -rf ~/Documents/old-$SAS_TEST_UNSET_N",
                 "rm -rf \"$TMPDIR\"/s$SAS_TEST_UNSET_N",
+                // Below another one that nothing sets: no name of the system's.
+                "rm -rf \"$SAS_TEST_UNSET_DIR/v$SAS_TEST_UNSET_N\"",
+                "rm -rf ${SAS_TEST_UNSET_DIR}/b${SAS_TEST_UNSET_N}/",
+                "mv \"$SAS_TEST_UNSET_DIR/v$SAS_TEST_UNSET_N\" old",
+                "find \"$SAS_TEST_UNSET_DIR/v$SAS_TEST_UNSET_N\" -delete",
+                "rsync -a --delete out/ \"$SAS_TEST_UNSET_DIR/v$SAS_TEST_UNSET_N/\"",
             ] {
                 if let Some(verdict) = decide_in(cmd, &session, &runtime) {
                     wrong.push(format!("{tier:?} {cmd}: {verdict:?}"));
+                }
+            }
+            // With both empty it is a folder of the system, and below the home the name counts.
+            for cmd in [
+                "rm -rf \"$SAS_TEST_UNSET_DIR/$SAS_TEST_UNSET_N\"",
+                "rm -rf \"$SAS_TEST_UNSET_DIR/usr$SAS_TEST_UNSET_N\"",
+                "rm -rf \"$SAS_TEST_UNSET_DIR\"/v*",
+                "rm -rf \"$HOME/$SAS_TEST_UNSET_DIR/.s$SAS_TEST_UNSET_N\"",
+            ] {
+                if !matches!(decide_in(cmd, &session, &runtime), Some(Verdict::Deny(_))) {
+                    wrong.push(format!("{tier:?} silent: {cmd}"));
                 }
             }
         }
@@ -5481,6 +5531,70 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Where a finder's `-exec` or an `xargs` runs a move or a mirror, the folder the line spells last is
+    /// where it goes, and not one that is taken away; a folder named before it is.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_launcher_moves_goes_to_the_folder_the_line_spells_last() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base =
+            std::env::temp_dir().join(format!("wipe-launched-{}-{nanos}", std::process::id()));
+        let (home, proj) = (base.join("home"), base.join("home/code/proj"));
+        for dir in ["Documents", "Downloads", "code/proj/.git", "code/proj/out"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let session = Session {
+            cwd: proj.clone(),
+            root: Some(proj.clone()),
+            homes: vec![home],
+            now: SystemTime::now() + Duration::from_secs(2 * 24 * 60 * 60),
+            part: false,
+        };
+        let silent = [
+            "find . -name '*.pdf' -exec mv {} ~/Documents/ \\;",
+            "find ~/Downloads -name '*.pdf' -exec mv -n {} ~/Documents \\;",
+            "find . -name '*.pdf' -exec mv -t ~/Documents {} +",
+            "find . -name '*.pdf' -exec mv {} ~/ \\;",
+            "fd -e pdf -x mv {} ~/Documents/",
+            "fd -e pdf -X mv {} ~/Documents/",
+            "find . -name '*.pdf' -exec rsync -a --remove-source-files {} ~/Documents/ \\;",
+            "find . -name '*.pdf' -exec rclone move {} ~/Documents/ \\;",
+            "ls *.pdf | xargs -I{} mv {} ~/Documents/",
+            "find dist -maxdepth 0 -exec rsync -a --delete {}/ out/ \\;",
+            "ls -d */ | xargs -I{} rsync -a --delete {} backup/{}",
+        ];
+        let refused = [
+            "find ~/Documents -maxdepth 0 -exec mv {} /tmp/d \\;",
+            "find out -maxdepth 0 -exec mv ~/Documents {} \\;",
+            "fd -d 1 -t d out -x mv ~/Documents",
+            "find . -maxdepth 1 -name out | xargs mv ~/Documents",
+            "find out -maxdepth 0 -exec rsync -a --remove-source-files ~/Documents/ {} \\;",
+            "find out -maxdepth 0 -exec rsync -a --delete {}/ ~/Documents/ \\;",
+            "ls -d */ | xargs -I{} rsync -a --delete {} ~/Documents/",
+            "find . -maxdepth 1 -name out | xargs rsync -a --delete dist/",
+        ];
+        let mut wrong = Vec::new();
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let mut runtime = Policy::default().runtime;
+            runtime.tier = tier;
+            for (cmd, denied) in silent
+                .map(|cmd| (cmd, false))
+                .iter()
+                .chain(&refused.map(|cmd| (cmd, true)))
+            {
+                let verdict = decide_in(cmd, &session, &runtime);
+                if matches!(verdict, Some(Verdict::Deny(_))) != *denied {
+                    wrong.push(format!("{tier:?} {cmd}: {verdict:?}"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Everything in a folder a pattern matches is judged as all of that folder where its links

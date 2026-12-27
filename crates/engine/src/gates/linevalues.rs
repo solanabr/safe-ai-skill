@@ -1260,7 +1260,7 @@ fn substituted(word: &str, op: &str, quoted: bool) -> Option<String> {
     let cut = Cut::of(op).filter(|cut| matches!(cut, Cut::Swap { .. }))?;
     let none = |_: &str| -> Option<String> { None };
     let place = Place {
-        home: secretpath::homes().into_iter().next(),
+        home: shell_home(),
         tilde: true,
         quoted,
         vars: &none,
@@ -2392,13 +2392,10 @@ fn cut_place<'a>(
     cwd: Option<&'a Path>,
 ) -> Place<'a> {
     let folded = !text.bytes().any(|b| b.is_ascii_uppercase());
-    let home = secretpath::homes()
-        .into_iter()
-        .next()
-        .map(|home| match folded {
-            true => home.to_lowercase(),
-            false => home,
-        });
+    let home = shell_home().map(|home| match folded {
+        true => home.to_lowercase(),
+        false => home,
+    });
     Place {
         home,
         tilde: tilde_home(text, name),
@@ -2487,9 +2484,14 @@ fn home_before(text: &str, name: &str) -> Option<String> {
         .or_else(|| text.find(&format!("{name}[")))
         .unwrap_or(0);
     let later = givings(text, "HOME").iter().any(|(at, _)| *at > given);
-    later
-        .then(|| secretpath::homes().into_iter().next())
-        .flatten()
+    later.then(shell_home).flatten()
+}
+
+/// The home as `$HOME` has it in the shell, its parts apart by `/` on Windows too: `${HOME%/*}` is the
+/// folder above it there.
+fn shell_home() -> Option<String> {
+    let home = secretpath::homes().into_iter().next()?;
+    Some(targets::spelled(Path::new(&home)))
 }
 
 /// zsh's modifiers that [`modified`] reads: the folder a path is in (`h`; or its first parts,
@@ -3486,7 +3488,7 @@ mod tests {
     /// Against bash 3.2, zsh 5.9 and dash.
     #[test]
     fn a_cut_is_read_as_the_shell_reads_it_and_at_worst_where_the_hook_cannot() {
-        let home = secretpath::homes().into_iter().next().unwrap();
+        let home = shell_home().unwrap();
         let put = |text: &str, value: &str| put_variable(text, "D", value);
         let given = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
             let pairs = pairs.iter();

@@ -101,6 +101,11 @@ impl World {
         std::env::set_var("HOME", &world.home);
         // Never the data folder of the account the tests run under.
         std::env::set_var("CLAUDE_PLUGIN_DATA", world.base.join("data"));
+        // `"$TMPDIR"/*` is a cleanup of the temporary folder where the hooks have one. Without it, as on
+        // GitHub's Linux and Windows, it may be `/*` ([`without_a_temporary_folder_all_of_it_may_be_the_root`]).
+        if std::env::var_os("TMPDIR").is_none() {
+            std::env::set_var("TMPDIR", "/tmp");
+        }
         // A hook has only what Claude Code was started with.
         for name in ["HISTFILE", "_"] {
             std::env::remove_var(name);
@@ -323,6 +328,29 @@ fn label(decision: &Decision) -> &'static str {
         Decision::Ask { .. } => "A",
         _ => "-",
     }
+}
+
+#[test]
+fn without_a_temporary_folder_all_of_it_may_be_the_root() {
+    let world = World::new();
+    std::env::remove_var("TMPDIR");
+    let row =
+        |command: &str| serde_json::json!({"tool": "Bash", "tool_input": {"command": command}});
+    let mut wrong = Vec::new();
+    for (command, want) in [
+        ("rm -rf \"$TMPDIR\"/*", "D"),
+        ("rm -rf \"${TMPDIR:-/tmp}\"/*", "-"),
+        ("rm -rf \"$TMPDIR/w9-x\"", "-"),
+        ("rm -rf \"$TMPDIR\"/w9-*", "-"),
+    ] {
+        for tier in [Tier::Relaxed, Tier::Medium, Tier::High] {
+            let got = world.decide(&row(command), tier, Run::Interactive);
+            if label(&got) != want {
+                wrong.push(format!("{tier:?} {command}: want {want}, got {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]

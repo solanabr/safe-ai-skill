@@ -964,6 +964,11 @@ impl BashWorld {
 
     /// [`BashWorld::verdict`] with `env` set for both hooks.
     pub fn verdict_with(&self, tier: Tier, command: &str, env: &[(&str, &str)]) -> String {
+        self.said_with(tier, command, env).0
+    }
+
+    /// The decision of [`BashWorld::verdict_with`], and what the hook that made it printed.
+    fn said_with(&self, tier: Tier, command: &str, env: &[(&str, &str)]) -> (String, String) {
         let input = serde_json::json!({
             "hook_event_name": "PreToolUse",
             "cwd": self.proj.path(),
@@ -979,7 +984,8 @@ impl BashWorld {
             for (key, value) in env {
                 inv = inv.env(key, value);
             }
-            decision_label(&inv.stdin(input.to_string()).run())
+            let run = inv.stdin(input.to_string()).run();
+            (decision_label(&run), run.stdout)
         };
         // Both at once, as Claude Code runs them.
         let decisions = std::thread::scope(|s| {
@@ -991,9 +997,9 @@ impl BashWorld {
         });
         ["deny", "ask", "allow"]
             .into_iter()
-            .find(|d| decisions.iter().any(|got| got == d))
+            .find_map(|d| decisions.iter().find(|(got, _)| got == d))
+            .cloned()
             .unwrap_or_default()
-            .to_string()
     }
 
     /// Whether a Bash hook denies `command` at `tier` as a SOL transfer on mainnet or an
@@ -1032,14 +1038,14 @@ impl BashWorld {
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
-    /// Fails with every command whose decision at `tier` is not `want`.
+    /// Fails with every command whose decision at `tier` is not `want`, and what the hook said of it.
     pub fn expect<S: AsRef<str>>(&self, tier: Tier, want: &str, commands: &[S]) {
         let wrong: Vec<String> = commands
             .iter()
             .map(AsRef::as_ref)
             .filter_map(|command| {
-                let got = self.verdict(tier, command);
-                (got != want).then(|| format!("want {want:?}, got {got:?}: {command}"))
+                let (got, said) = self.said_with(tier, command, &[]);
+                (got != want).then(|| format!("want {want:?}, got {got:?}: {command}\n    {said}"))
             })
             .collect();
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));

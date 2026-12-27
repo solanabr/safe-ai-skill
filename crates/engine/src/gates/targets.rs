@@ -123,6 +123,15 @@ impl Text {
         }
     }
 
+    /// Whether this reading of `word` starts at `/` only because the variable that the word starts with is
+    /// empty, nothing in sight setting it (`"$PREFIX/v$VERSION"`).
+    pub(crate) fn rooted_by_nothing(&self, word: &Word) -> bool {
+        let bare = word.text.trim_start_matches(['"', '\'']);
+        let name = bare.strip_prefix("${").or_else(|| bare.strip_prefix('$'));
+        let name = name.map(leading_name).unwrap_or_default();
+        self.text.starts_with('/') && self.empty.iter().any(|empty| empty == name)
+    }
+
     /// The paths it names for a command running in `dir`: as its text folds and, where a `..`
     /// follows a link, where the kernel takes it ([`readings`]); a pattern's matches either way.
     pub(crate) fn paths(&self, dir: Option<&Path>) -> Vec<PathBuf> {
@@ -2640,6 +2649,74 @@ fn only_may_link(cmd: &SimpleCommand, links_named: bool) -> bool {
     UNPACKERS.contains(&program.as_str()) || (runs_code && !links_named)
 }
 
+/// Whether `cmd` is Python or Node with typed code that does nothing but make folders it spells out
+/// (`python3 -c "import os; os.makedirs('out/x')"`): each is a folder there, and no link.
+fn makes_only_folders(cmd: &SimpleCommand) -> bool {
+    const KNOWN: &[&str] = &[
+        "",
+        "importos",
+        "importpathlib",
+        "importos,pathlib",
+        "frompathlibimportPath",
+        "constfs=FS",
+        "letfs=FS",
+        "varfs=FS",
+    ];
+    const MAKERS: &[&str] = &[
+        "os.makedirs(S",
+        "os.mkdir(S",
+        "Path(S).mkdir(",
+        "pathlib.Path(S).mkdir(",
+        "fs.mkdirSync(S",
+        "FS.mkdirSync(S",
+    ];
+    const OPTIONS: &[&str] = &["exist_ok=True", "parents=True", "{recursive:true}", ""];
+    let [_, option, code] = &cmd.words[..] else {
+        return false;
+    };
+    let program = cmd.program();
+    let typed = match option.text.as_str() {
+        "-c" => program.starts_with("python"),
+        "-e" | "--eval" => program == "node",
+        _ => false,
+    };
+    if !typed || code.text.contains(['$', '`', '\\']) {
+        return false;
+    }
+    // Each string as `S`, `require('fs')` as `FS`, and no spaces outside strings.
+    let (mut plain, mut rest) = (String::new(), code.text.as_str());
+    while let Some(at) = rest.find(['\'', '"']) {
+        let (before, from) = rest.split_at(at);
+        let Some((text, after)) = from[1..].split_once(&from[..1]) else {
+            return false;
+        };
+        plain.extend(before.split([' ', '\t']));
+        let builtin = after
+            .strip_prefix(')')
+            .filter(|_| matches!(text, "fs" | "node:fs") && plain.ends_with("require("));
+        match builtin {
+            Some(after) => {
+                plain.truncate(plain.len() - "require(".len());
+                plain.push_str("FS");
+                rest = after;
+            }
+            None => {
+                plain.push('S');
+                rest = after;
+            }
+        }
+    }
+    plain.extend(rest.split([' ', '\t']));
+    let makes = |statement: &str| {
+        let options = MAKERS
+            .iter()
+            .find_map(|call| statement.strip_prefix(call)?.strip_suffix(')'));
+        options.is_some_and(|given| given.split(',').all(|option| OPTIONS.contains(&option)))
+    };
+    let mut statements = plain.split([';', '\n']);
+    statements.all(|statement| KNOWN.contains(&statement) || makes(statement))
+}
+
 /// Whether `text`, a line with the code typed on it, names a way to make a link: `symlink` in a
 /// name (`os.symlink`, `symlinkSync`, `symlink_to`), Ruby's `ln_s`, or the program `ln`.
 fn names_a_link(text: &str) -> bool {
@@ -2816,7 +2893,7 @@ impl LinksByThen {
         let links_named = names_a_link(&parsed.source);
         let known = !renames_link_makers(parsed);
         walk(parsed, start.clone(), &mut |cmd, streams, scope| {
-            if !unread && only_may_link(cmd, links_named) {
+            if (!unread && only_may_link(cmd, links_named)) || makes_only_folders(cmd) {
                 return;
             }
             let mut links = LineLinks::default();
@@ -6784,7 +6861,7 @@ fn native(text: &str) -> Cow<'_, str> {
 
 /// `path` as the shell has it in a variable: on Windows with `/`, as Git Bash has its home and the
 /// directory it is in. A script made of one with `\` would lose them.
-fn spelled(path: &Path) -> String {
+pub(crate) fn spelled(path: &Path) -> String {
     let text = path.to_string_lossy();
     match cfg!(windows) {
         true => crate::localfs::without_verbatim(&text).replace('\\', "/"),
