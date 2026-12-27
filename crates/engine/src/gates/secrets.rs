@@ -1863,8 +1863,126 @@ fn config_value(rest: &str) -> String {
     value
 }
 
-/// The words of the options that a wget startup file's `text` holds that send a body or read a file
-/// ([`wgetrc_option`]), with whether those are all it holds, blank and `#` lines aside.
+/// The wgetrc commands (from GNU Wget's own table of them) that send, read, write and run nothing: how a file is
+/// fetched, named and shown, how often, and which links are followed. Not here, so not known: what sends
+/// something (a header, a user, a password, a proxy, a name server), what names a file to read or write
+/// (certificates, cookies, `.netrc`, a log, the output and its folder) and another config file. Without `_`
+/// and `-`, as wget reads them.
+const WGET_HARMLESS: &[&str] = &[
+    "accept",
+    "acceptregex",
+    "addhostdir",
+    "adjustextension",
+    "alwaysrest",
+    "background",
+    "backupconverted",
+    "backups",
+    "bindaddress",
+    "cache",
+    "checkcertificate",
+    "ciphers",
+    "compression",
+    "connecttimeout",
+    "contentdisposition",
+    "contentonerror",
+    "continue",
+    "convertfileonly",
+    "convertlinks",
+    "cookies",
+    "cutdirs",
+    "debug",
+    "defaultpage",
+    "deleteafter",
+    "dirstruct",
+    "dnscache",
+    "dnstimeout",
+    "domains",
+    "dotbytes",
+    "dotsinline",
+    "dotspacing",
+    "dotstyle",
+    "excludedirectories",
+    "excludedomains",
+    "followftp",
+    "followtags",
+    "forcehtml",
+    "ftpsimplicit",
+    "ftpsresumessl",
+    "ftpstmlf",
+    "glob",
+    "hsts",
+    "htmlextension",
+    "htmlify",
+    "httpkeepalive",
+    "httpsonly",
+    "ifmodifiedsince",
+    "ignorecase",
+    "ignorelength",
+    "ignoretags",
+    "includedirectories",
+    "inet4only",
+    "inet6only",
+    "iri",
+    "keepsessioncookies",
+    "limitrate",
+    "localencoding",
+    "maxredirect",
+    "mirror",
+    "noclobber",
+    "noparent",
+    "noproxy",
+    "numtries",
+    "pagerequisites",
+    "passiveftp",
+    "pinnedpubkey",
+    "preferfamily",
+    "preservepermissions",
+    "progress",
+    "protocoldirectories",
+    "quiet",
+    "quota",
+    "randomwait",
+    "readtimeout",
+    "reclevel",
+    "recursive",
+    "regextype",
+    "reject",
+    "rejectregex",
+    "relativeonly",
+    "remoteencoding",
+    "removelisting",
+    "reportspeed",
+    "restrictfilenames",
+    "retrsymlinks",
+    "retryconnrefused",
+    "retryonhosterror",
+    "retryonhttperror",
+    "robots",
+    "saveheaders",
+    "secureprotocol",
+    "serverresponse",
+    "showalldnsentries",
+    "showprogress",
+    "spanhosts",
+    "spider",
+    "startpos",
+    "strictcomments",
+    "timeout",
+    "timestamping",
+    "tries",
+    "trustservernames",
+    "unlink",
+    "useproxy",
+    "useservertimestamps",
+    "verbose",
+    "wait",
+    "waitretry",
+    "xattr",
+];
+
+/// The words of the options that a wget startup file's `text` holds that send something or read a file
+/// ([`wgetrc_option`], `user_agent`, `referer`), with whether those are all it holds, blank and `#` lines and
+/// commands that do neither ([`WGET_HARMLESS`]) aside.
 fn wget_config_words(text: &str) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let mut complete = true;
@@ -1872,9 +1990,22 @@ fn wget_config_words(text: &str) -> (Vec<String>, bool) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match wgetrc_option(line) {
+        let sent = || {
+            let (name, value) = wgetrc_command(line)?;
+            let flag = match name.as_str() {
+                "useragent" => "--user-agent",
+                "referer" => "--referer",
+                _ => return None,
+            };
+            Some((flag, value))
+        };
+        let harmless = || {
+            let command = wgetrc_command(line);
+            command.is_some_and(|(name, _)| WGET_HARMLESS.contains(&name.as_str()))
+        };
+        match wgetrc_option(line).or_else(sent) {
             Some((flag, value)) => words.extend([flag.to_string(), value.to_string()]),
-            None => complete = false,
+            None => complete &= harmless(),
         }
     }
     (words, complete)
@@ -8393,13 +8524,7 @@ fn wget_options(args: &[String]) -> Vec<HttpOption<'_>> {
 /// reads a file: `post_data`, `post_file`, `body_data`, `body_file`, `method`, `input`. The name
 /// ignores case, `_` and `-`, as wget reads it.
 fn wgetrc_option(command: &str) -> Option<(&'static str, &str)> {
-    let (name, value) = command.split_once('=')?;
-    let name: String = name
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '_' | '-'))
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let (name, value) = wgetrc_command(command)?;
     let flag = match name.as_str() {
         "postdata" => "--post-data",
         "postfile" => "--post-file",
@@ -8409,7 +8534,15 @@ fn wgetrc_option(command: &str) -> Option<(&'static str, &str)> {
         "input" => "--input-file",
         _ => return None,
     };
-    Some((flag, value.trim()))
+    Some((flag, value))
+}
+
+/// The name and the value of a wget startup command (`Post-File = f`), the name as wget compares it.
+fn wgetrc_command(command: &str) -> Option<(String, &str)> {
+    let (name, value) = command.split_once('=')?;
+    let name = name.trim().chars().filter(|c| !matches!(c, '_' | '-'));
+    let name = name.map(|c| c.to_ascii_lowercase()).collect();
+    Some((name, value.trim()))
 }
 
 /// The local file wget reads and sends for option `flag` with `value`: a body file, or the file
@@ -11055,6 +11188,8 @@ mod tests {
         // A write that surely runs, and a quiet config on disk: the typed verdict.
         for cmd in [
             "printf 'silent\\n' > c2.cfg; curl -K c2.cfg https://example.com",
+            "printf 'quiet = on\\ntries = 3\\n' > w2.cfg; wget --config=w2.cfg https://example.com/a",
+            "printf 'quiet = on\\nuser_agent = me/1\\n' > w3.cfg; WGETRC=w3.cfg wget https://example.com/a",
             "printf 'silent\\n' > c2.cfg && curl -K c2.cfg https://example.com",
             "printf 'silent\\n' > plain.cfg; curl -K plain.cfg https://example.com",
             "curl -K plain.cfg https://example.com",
@@ -11192,6 +11327,36 @@ mod tests {
         let (words, complete) = wget_config_words("# w\npost_file = .env\nheader = X: 1\n");
         assert!(!complete);
         assert_eq!(words, ["--post-file", ".env"]);
+        // What sends, reads, writes and runs nothing is no doubt, however it is spelled.
+        let (words, complete) = wget_config_words(
+            "quiet = on\nTries=3\n\ncontent-disposition = on\nRandom_Wait = off\n",
+        );
+        assert!(complete && words.is_empty(), "{words:?}");
+        let (words, complete) = wget_config_words("quiet = on\nuser_agent = a b\n");
+        assert!(complete);
+        assert_eq!(words, ["--user-agent", "a b"]);
+        for doubt in [
+            "header = X: 1",
+            "http_proxy = http://p.example",
+            "use_askpass = /bin/x",
+            "load_cookies = c.txt",
+            "ca_certificate = c.pem",
+            "private_key = k.pem",
+            "output_document = o",
+            "dir_prefix = d",
+            "log_file = l",
+            "netrc = on",
+            "password = x",
+            "auth_no_challenge = on",
+            "dns_servers = 192.0.2.1",
+            "choose_config = b.rc",
+            "quiett = on",
+            "quiet",
+        ] {
+            let text = format!("quiet = on\n{doubt}\n");
+            assert!(!wget_config_words(&text).1, "{doubt}");
+        }
+        assert!(WGET_HARMLESS.is_sorted());
     }
 
     #[test]
