@@ -47,6 +47,7 @@ The product is now called SafeAI. The command, the plugin id, the packages, your
 2. **Asked now.** A headless run refuses what asks.
    - **A new or changed script with a line that nothing brings back,** such as one that deletes a personal folder, or shows or writes over a keypair. It asks at Relaxed and Medium and is refused at High. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed. What is committed is not read for this ([scripts the line runs](tiers.md#scripts-the-line-runs)).
    - **A file in the place of a program such as `git` or `ssh`,** in a folder that comes before the system's in `PATH` (`cp x.sh ~/.cargo/bin/git`). From Medium, that is refused for any system program ([more](tiers.md#files-named-like-a-system-program)).
+   - **Deleting or moving away a Claude Code settings file** that holds a hook or a deny or ask rule, also when a finder takes it (`find . -name '*.json' -delete`).
    - **Sending a folder that holds a Solana keypair,** and from Medium archiving one. An Anchor project has them in `target/deploy`: leave it out with `tar czf ../p.tgz --exclude=target .` or `zip -r ../p.zip . -x 'target/*'`.
    - **A Solana command on a local cluster,** when the same line forwards that port to mainnet: it is judged as on mainnet.
    - **At Medium and High, reading from an archive** that the same line downloads.

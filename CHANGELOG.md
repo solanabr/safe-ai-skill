@@ -33,7 +33,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - **Long scripts given as one command,** such as solana-ai-kit's installer, are judged in under a second. They used to run into the time limit and ask.
 - **Removing a link is judged by the link,** not by what it points to.
 - **Git:** `GIT_AUTHOR_NAME=x git stash pop` no longer asks in a project with its own policy file. On Windows, neither does a discard that loses nothing (#83).
-- **Tidying Claude's folder passes:** `chmod -R go-rwx ~/.claude/plugins`, and `find ~/.claude -name '*.log' -mtime +7 -delete`. So does `find ~ -name '*.sh' -exec chmod +x {} +`.
+- **Tidying Claude's folder passes:** `chmod -R go-rwx ~/.claude/plugins`, and `find ~/.claude -name '*.log' -mtime +7 -delete`. So does `find ~ -name '*.sh' -exec chmod +x {} +`, and a loop over what `find` lists there: `for f in $(find ~/.claude -name '*.log'); do rm "$f"; done`.
 - **A curl or wget config file is judged by the options in it,** where its text is known. Every one used to ask.
 - **Settings files and `.mcp.json` that start with a byte order mark** are read as Claude Code reads them.
 - **Test data and code are no longer taken for SafeAI's own files,** such as a JSON fixture with an unclosed `[`.
@@ -89,6 +89,7 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 **Other:**
 
 - **Putting a file in the place of a program such as `git`, `ssh`, `sudo` or `cat`** asks at Relaxed, when its folder comes before the system's in `PATH`: `cp x.sh ~/.cargo/bin/git`. From Medium, that is refused for any system program.
+- **Deleting or moving away a Claude Code settings file that holds a hook or a deny or ask rule** asks first, since the rules go with it: `rm .claude/settings.json`. It also asks when a finder takes the file, as in `find . -name '*.json' -delete`. Without such rules it goes silently.
 - **Headless runs refuse a privileged container that mounts the root or a credential store,** also where a variable's default names the folder.
 - **Reading, on the same line, from an archive the line downloads** asks at Medium and High.
 - **`busybox` and `toybox`** are judged by the program they run.
