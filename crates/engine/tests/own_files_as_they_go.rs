@@ -85,6 +85,42 @@ fn what_leaves_our_files_as_they_are_is_silent() {
     w.assert_off_silent(&calls(LEAVES));
 }
 
+/// The start of a name of ours, or an everyday word, below a folder that names nothing is any script's own
+/// file. All of a name only ours have counts there, and below our own folder every start does (decision
+/// 400).
+#[test]
+fn the_start_of_a_name_below_an_unknown_folder_names_nothing() {
+    let w = World::new("own-starts");
+    let mut quiet: Vec<Call> = Vec::new();
+    for start in [
+        "t", "ti", "tie", "r", "re", "n", "i", "in", "install", "trust", "g", "s", ".s",
+    ] {
+        quiet.push(Call::bash(format!("rm -f \"$OUT/{start}$N\"")));
+    }
+    quiet.extend(calls(&[
+        "cat \"$OUT/t$N\"",
+        "echo x > \"$OUT/t$N\"",
+        "mkdir -p \"$OUT/t$N\"",
+        "cp a.txt \"$OUT/r$N.json\"",
+        "chmod 000 \"$PREFIX/t$NAME\"",
+        "rm -rf \"$OUT\"/install$N/x",
+        "git clone https://example.org/x.git r && rm -f r/t$N",
+    ]));
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
+    let state = || Call::bash(format!("cat {}/tier.json", w.data.display()));
+    let rows = [
+        "cat \"$OUT/tier$N\"".to_string(),
+        "rm -f \"$OUT/grants$N.json\"".to_string(),
+        "cat \"$OUT\"/spend$N".to_string(),
+        "cat \"$OUT\"/tier.json".to_string(),
+        format!("cat {}/t$N", w.data.display()),
+        format!("rm -f {}/i$N", w.data.display()),
+    ]
+    .map(|line| (Call::bash(line), state()));
+    w.assert_refused(&rows);
+}
+
 #[test]
 fn what_takes_our_files_is_refused_at_off_too() {
     let w = world("own-takes");

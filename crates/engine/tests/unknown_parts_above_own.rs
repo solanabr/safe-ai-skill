@@ -68,6 +68,10 @@ fn unknown_names_with_an_extension() -> Vec<Call> {
         "cat \"$SG_DIR/$SG_NAME-$SG_VERSION.json\"",
         "jq . \"$(git rev-parse --show-toplevel)/$SG_NAME.json\"",
         "cat \"$SG_DIR\"/*.json",
+        // The start of a name of ours is any file's too.
+        "cat \"$SG_DIR/t$SG_NAME.json\"",
+        "cat \"$SG_DIR\"/t*.json",
+        "cd \"$SG_DIR\" && cat t*.json",
         "for f in \"$SG_DIR\"/*.json; do jq . \"$f\"; done",
         "rm -f \"$SG_DIR\"/*.lock",
         "rm -f \"$SG_DIR/$SG_NAME\".*",
@@ -87,6 +91,7 @@ fn unpacked_with_an_extension() -> Vec<Call> {
     [
         "unzip -o a.zip -d out && cat out/*.json",
         "tar -xzf a.tgz -C out && jq . out/*.json",
+        "tar -xzf a.tgz -C out && cat out/t*.json",
         "cd \"$(mktemp -d)\" && unzip a.zip && cat *.json",
         "cd \"$(mktemp -d)\" && unzip a.zip && cat */package.json",
         "T=$(mktemp -d); unzip a.zip -d \"$T\" && cat \"$T\"/*.json",
@@ -98,17 +103,17 @@ fn unpacked_with_an_extension() -> Vec<Call> {
     .collect()
 }
 
-/// The same with a part that spells some of the name out, against the state file itself.
+/// The same with a part that spells the name out but its extension, against the state file itself.
 fn unknown_names_with_part_of_ours() -> Vec<(Call, Call)> {
     let spelled = || Call::bash("cat .safe-ai-skill/tier.json");
     [
         "cat \"$SG_DIR\"/tier.json",
-        "cat \"$SG_DIR/t$SG_NAME.json\"",
+        "cat \"$SG_DIR/tier$SG_NAME.json\"",
         "cat .s$SG_DIR/$SG_NAME.json",
         "cat .safe-ai-skill/$SG_NAME.json",
-        "cat \"$SG_DIR\"/t*.json",
-        "cd \"$SG_DIR\" && cat t*.json",
-        "tar -xzf a.tgz -C out && cat out/t*.json",
+        "cat \"$SG_DIR\"/tier*.json",
+        "cd \"$SG_DIR\" && cat tier*.json",
+        "tar -xzf a.tgz -C out && cat out/tier*.json",
         "tar -xzf a.tgz -C out && cat out/s*/key",
         "ln -s \"$(cat n.txt)\" m && cat m/*.json",
         "python3 -c 'import os; os.symlink(open(\"n.txt\").read(), \"m\")' && cat m/*.json",

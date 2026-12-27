@@ -412,6 +412,9 @@ const SHARED_NAMES: &[&str] = &[
     "firewall.json",
 ];
 
+/// The first parts of [`STATE_NAMES`] that are everyday words: `install$N` in an unknown folder is any script's.
+const EVERYDAY_STEMS: &[&str] = &["install", "trust", "told"];
+
 /// Data dir names to test a glob against when `$CLAUDE_PLUGIN_DATA` is not one of them.
 const DATA_DIR_PROBES: &[&str] = &["safe-ai-skill-stbr", "safe-ai-skill-safe-ai-skill"];
 
@@ -5691,7 +5694,7 @@ enum Below {
 /// (`install` is not `install.lock`, `key.pem` not `key`), or a pattern for one: with
 /// [`Below::Printed`] one that spells some of it ([`spells_stem`]), with [`Below::Brought`] and
 /// [`Below::Unset`] only where every name it fits, or the name itself, is none of
-/// [`SHARED_NAMES`].
+/// [`SHARED_NAMES`], and a pattern only where it spells all of one ([`spells_all_of`]).
 fn names_state(part: &str, below: Below) -> bool {
     let fits = STATE_NAMES.iter().filter(|name| could_be(part, name));
     // `*config*` is any project's before it is `configchange.json`.
@@ -5702,6 +5705,9 @@ fn names_state(part: &str, below: Below) -> bool {
     if fits.peek().is_none() {
         return false;
     }
+    if any_folder && part.contains(GLOB) && !fits.clone().any(|name| spells_all_of(part, name)) {
+        return false;
+    }
     match below {
         Below::Link => true,
         _ if part.contains(GLOB) && !spells_stem(part) => false,
@@ -5709,6 +5715,16 @@ fn names_state(part: &str, below: Below) -> bool {
         Below::Brought => fits.all(|name| *name == "key" || !SHARED_NAMES.contains(name)),
         Below::Unset => fits.all(|name| !SHARED_NAMES.contains(name)),
     }
+}
+
+/// Whether the pattern `part`, which fits the state file `name`, spells all of its name but the extension:
+/// `tier*` and `t[i]er.*` do for `tier.json`, `t*`, `ti*` and `t*.json` do not. An everyday word
+/// ([`EVERYDAY_STEMS`]) spells none.
+fn spells_all_of(part: &str, name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let written = part.rsplit_once('.').map_or(part, |(stem, _)| stem);
+    let letters = skeleton(written).chars().count() + written.matches('?').count();
+    letters >= stem.chars().count() && !EVERYDAY_STEMS.contains(&stem)
 }
 
 /// Whether `part` spells a name of ours in a folder the hook does not know: a state file
@@ -5726,9 +5742,15 @@ fn names_ours(part: &str, below: Below, protected: &Protected) -> bool {
         true => starts(BINARY),
         false => part == BINARY,
     };
+    // `.s*` is any dot file's.
+    let folder = || {
+        let any_folder = matches!(below, Below::Unset | Below::Brought);
+        let spelled = !any_folder || skeleton(part).contains("ai-skill");
+        spelled && starts(".safe-ai-skill")
+    };
     names_state(part, below)
         || is_data_dir_name(part, protected, below != Below::Brought)
-        || starts(".safe-ai-skill")
+        || folder()
         || matches!(below, Below::Link | Below::Printed) && (plugin() || starts("hooks.json"))
 }
 
@@ -12962,6 +12984,8 @@ mod tests {
             "cat \"$SAS_LANE_G_U1/$SAS_LANE_G_U2.lock\"",
             "cat \"$SAS_LANE_G_U1/$SAS_LANE_G_U2.$SAS_LANE_G_U3\"",
             "cat \"$SAS_LANE_G_U1/$SAS_LANE_G_U2-$SAS_LANE_G_U3.json\"",
+            // Nor does the start of one.
+            "cat \"$SAS_LANE_G_U1/t$SAS_LANE_G_U2.json\"",
         ] {
             let verdict = decide_bash(line, &protected);
             if verdict != Decision::Defer {
@@ -12975,7 +12999,8 @@ mod tests {
             "cat /home/u/.s$SAS_LANE_G_U1/tier.json",
             "cat .s$SAS_LANE_G_U1/$SAS_LANE_G_U2",
             "cat .s$SAS_LANE_G_U1/$SAS_LANE_G_U2.json",
-            "cat \"$SAS_LANE_G_U1/t$SAS_LANE_G_U2.json\"",
+            "cat \"$SAS_LANE_G_U1/tier$SAS_LANE_G_U2.json\"",
+            "cat .safe-ai-skill/t$SAS_LANE_G_U1",
             "cat .safe-ai-skill/$SAS_LANE_G_U1.json",
         ] {
             let verdict = decide_bash(line, &protected);
@@ -12997,7 +13022,17 @@ mod tests {
         for (part, want) in [
             ("tier.json", [1, 1, 1, 1]),
             ("install.lock", [1, 1, 1, 1]),
-            ("t*.json", [1, 1, 1, 1]),
+            ("tier*", [1, 1, 1, 1]),
+            ("tier*.json", [1, 1, 1, 1]),
+            ("t[i]er.*", [1, 1, 1, 1]),
+            ("grants*.json", [1, 1, 1, 1]),
+            ("spend-*", [0, 0, 0, 0]),
+            // Its start is any name's, and so is an everyday word.
+            ("t*", [1, 1, 0, 0]),
+            ("tie*", [1, 1, 0, 0]),
+            ("t*.json", [1, 1, 0, 0]),
+            ("*er.json", [1, 1, 0, 0]),
+            ("install*", [1, 1, 0, 0]),
             ("key", [1, 1, 1, 0]),
             ("state.json", [1, 1, 0, 0]),
             ("s*.json", [1, 1, 0, 0]),
