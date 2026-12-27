@@ -63,7 +63,7 @@ pub(super) fn language_of(path: &Path) -> Option<Language> {
 pub(super) fn may_run_a_script(text: &str) -> bool {
     const NAMES: &[&str] = &[
         "python", "node", "tsx", "ts-node", "esrun", "bun", "deno", "uv", "zx", "sh", "source",
-        ". ", "/", "\\", "npm", "yarn", "make",
+        ". ", "/", "\\", "npm", "yarn", "make", "run-s", "run-p",
     ];
     let lower = text.to_ascii_lowercase();
     NAMES.iter().any(|name| lower.contains(name))

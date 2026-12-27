@@ -14,8 +14,9 @@
 //!   findings only ([`shell_finding`]): from Medium, headless or not ([`reads_in_full`]), a send of a
 //!   key file or secret and a mainnet on-chain action; at every tier a line that would be refused
 //!   typed for what cannot be had back (below). A finding asks at Relaxed and Medium and is denied
-//!   at High and in a headless run; nothing else in the script has an opinion (#94). From Medium
-//!   the scripts and `Anchor.toml` commands it runs are read too.
+//!   at High and in a headless run; nothing else in the script has an opinion (#94). The scripts it
+//!   runs in its turn ([`nested`]), and what it runs by a name ([`recipes`]), are read too, below
+//!   Medium for what cannot be had back alone, and from Medium its `Anchor.toml` commands.
 //! - **Perl and Ruby scripts.** The file `perl` or `ruby` runs (`perl -w x.pl`, `ruby x.rb`), or
 //!   one run as a program whose `#!` line or extension says so ([`tongue_script`],
 //!   [`tongue_of`]), is read for the same findings, judged on the lines it starts that are known
@@ -55,6 +56,7 @@ mod functions;
 mod key_use;
 mod made_homes;
 mod modules;
+mod nested;
 mod overwrites;
 mod perl_ruby;
 mod program_imports;
@@ -138,12 +140,14 @@ fn reads(kind: Kind, policy: &Policy) -> bool {
 }
 
 /// Whether a shell script is read in full under `policy`: for both findings of 1.3.11
-/// ([`older_findings`]), and for the scripts and `Anchor.toml` commands it runs. From Medium
+/// ([`older_findings`]), and for the `Anchor.toml` commands it runs. From Medium
 /// ([`FULL_SHELL_PARITY`]: at every tier).
 fn reads_in_full(policy: &Policy) -> bool {
     FULL_SHELL_PARITY || policy.tier() >= Tier::Medium
 }
 
+/// Most lines of scripts and targets run by their name ([`recipes`]) that are read for one call.
+const MOST_NAMED_LINES: usize = 512;
 /// Most shell scripts whose text the Bash gates judge for one call; past it the rest are not judged.
 const MAX_SHELL_RUNS: usize = 64;
 /// What the files of a line say, the strictest verdict: `line`, run in `cwd`, and the shell code it
@@ -199,14 +203,18 @@ pub(crate) fn verdict(
         RUINOUS_JUDGED.set(0);
     }
     let mut shells = Vec::new();
-    // A file is judged once for each way it runs, whatever line runs it first.
-    let mut judged: HashSet<(PathBuf, Option<Kind>)> = HashSet::new();
-    // A script or a target run by its name is judged once ([`recipes`]).
+    // A file is judged once for each way it runs, and once more where it is read for its findings alone,
+    // whatever line runs it first.
+    let mut judged: HashSet<(PathBuf, Option<Kind>, bool)> = HashSet::new();
+    // A line of a script or a target run by its name is judged once in a folder ([`recipes`]).
     let mut named: HashSet<(PathBuf, String)> = HashSet::new();
     // A Perl or Ruby file is judged once ([`tongue_verdict`]).
     let mut tongues: HashSet<PathBuf> = HashSet::new();
     while let Some((text, dir, held, depth)) = texts.pop() {
         let dir = dir.as_path();
+        // What a script or a target runs in its turn is read below Medium for its findings alone
+        // ([`SCRIPT_FINDINGS`]).
+        let findings_alone = depth > 0 && !reads_in_full(policy);
         let run = held.as_deref();
         let parsed = shell::parse(&text);
         // The files the line feeds a shell that reads its script on its input.
@@ -246,8 +254,17 @@ pub(crate) fn verdict(
                     let Some((file, dir, lines)) = recipes::lines(runner, dir, &mut reader) else {
                         continue;
                     };
-                    let new = |of: &str| named.insert((file.real.clone(), of.to_string()));
-                    found.extend(recipe_verdicts(&file, &dir, &lines, what, new, policy));
+                    for line in lines {
+                        let new = named.len() < MOST_NAMED_LINES
+                            && named.insert((dir.clone(), line.text.clone()));
+                        if !new {
+                            continue;
+                        }
+                        found.push(recipe_verdict(&file, &dir, &line, what, policy));
+                        if depth < MAX_NESTED && may_run_a_script(&line.text) {
+                            texts.push((line.text, dir.clone(), held.clone(), depth + 1));
+                        }
+                    }
                 }
             }
             // Each file fed to it is read as `sh <file>` would be, in each folder it runs in.
@@ -291,7 +308,7 @@ pub(crate) fn verdict(
                     let kind = kind.filter(|kind| reads(*kind, policy));
                     let file = file
                         .zip(kind)
-                        .filter(|(f, k)| judged.insert((f.real.clone(), Some(*k))));
+                        .filter(|(f, k)| judged.insert((f.real.clone(), Some(*k), findings_alone)));
                     let Some((file, kind)) = file else {
                         continue;
                     };
@@ -307,6 +324,7 @@ pub(crate) fn verdict(
                                 false => Vec::new(),
                             },
                             script: &word.text,
+                            findings_alone,
                         };
                         found.push(judge_script(&file, &modules, &ran, kind, run, dir, policy));
                         continue;
@@ -328,17 +346,19 @@ pub(crate) fn verdict(
                             source: source.clone(),
                         });
                     }
-                    // Read below Medium for its findings alone ([`SCRIPT_FINDINGS`]): the scripts
-                    // and `Anchor.toml` commands it runs are read from Medium, as before.
-                    if depth >= MAX_NESTED || !reads_in_full(policy) {
+                    if depth >= MAX_NESTED {
                         continue;
                     }
                     // Line by line: the parser is not given a whole script, which can hold more
                     // than it reads within the hook's time.
-                    let lines = logical_lines(&file.text);
-                    for line in lines.iter().filter(|line| may_run_a_script(line)) {
-                        texts.push((line.clone(), dir.to_path_buf(), held.clone(), depth + 1));
+                    for (line, dir) in nested::lines(&file.text, &file.real, dir) {
+                        texts.push((line, dir, held.clone(), depth + 1));
                     }
+                    // The `Anchor.toml` commands it runs are read from Medium.
+                    if !reads_in_full(policy) {
+                        continue;
+                    }
+                    let lines = logical_lines(&file.text);
                     let anchor_lines = lines.iter().filter(|line| has_word(line, &["anchor"]));
                     let anchored = anchor_lines
                         .filter(|_| policy.solana())
@@ -372,7 +392,8 @@ pub(crate) fn verdict(
                 };
                 for path in reader.tests(given, dir) {
                     let file = reader.read(&path);
-                    let Some(file) = file.filter(|f| judged.insert((f.real.clone(), None))) else {
+                    let Some(file) = file.filter(|f| judged.insert((f.real.clone(), None, false)))
+                    else {
                         continue;
                     };
                     let modules = match language_of(&path) {
@@ -689,6 +710,8 @@ struct Ran<'a> {
     lines: Vec<&'a str>,
     /// The word that names it there.
     script: &'a str,
+    /// Whether another script runs it that is read for its findings alone.
+    findings_alone: bool,
 }
 
 /// The verdict on a script `what` runs: the rules of its code given inline ([`inline_rules`]), the
@@ -722,12 +745,25 @@ fn judge_script(
         true => &zx,
         false => file,
     };
-    let code = inline_rules(file, modules, Some(ran), kind, dir, policy).map(|v| reworded(v, said));
+    let code = match ran.findings_alone {
+        true => None,
+        false => inline_rules(file, modules, Some(ran), kind, dir, policy),
+    };
+    let code = code.map(|v| reworded(v, said));
     // A line it or a module of its own starts that would be refused typed; the zx line put first is
     // not one of its lines.
     let tongue = Tongue::of_kind(kind);
     let found = code_findings(file, modules, tongue, usize::from(prepended), dir, policy)
         .map(|finding| finding_verdict(said(finding), policy));
+    if ran.findings_alone {
+        // A keypair it sends is a finding of the script that runs it, as one that script sends is.
+        let (inline, typed) = (kind.inline(&file.text), typed_at_relaxed(policy));
+        let sent = match keys_sent(file, modules, &inline, Some(ran), dir, kind, &typed) {
+            Some(Verdict::Deny(reason)) => Some(finding_verdict(said(reason), policy)),
+            _ => None,
+        };
+        return crate::gates::shellcmd::strictest([sent, found]);
+    }
     let mainnet = mainnet_signer(&file.text).and_then(|(endpoint, call)| {
         let reason = said(format!(
             "it signs or sends (`{call}`) on mainnet (`{endpoint}`) and can send real \
@@ -804,7 +840,8 @@ fn inline_rules(
 /// asks whether it is there ([`only_checked`]). Past the bound of the paths code is searched for,
 /// code that names a key file asks, as inline. The keypairs are judged across the `modules` of its
 /// own the code imports, read as code before it ([`module_calls`]): the paths they name too, and a
-/// path or a keypair handed to a function of theirs.
+/// path or a keypair handed to a function of theirs. Keypairs alone where `ran` is read for its
+/// findings.
 fn keys_sent(
     file: &File,
     modules: &[Module],
@@ -883,9 +920,13 @@ fn keys_sent(
     let cli = CliLines::new(dir, policy).reading(placed);
     // What a file holds is read only while this lives.
     let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
+    let keypairs_alone = ran.is_some_and(|ran| ran.findings_alone);
     let named = paths
         .iter()
-        .filter(|path| !key(path) || keypair_sent(&all, &read, path, kind, &calls, &cli))
+        .filter(|path| match key(path) {
+            true => keypair_sent(&all, &read, path, kind, &calls, &cli),
+            false => !keypairs_alone,
+        })
         .filter(|path| !made_homes::only_in_a_made_home(&read, path, kind))
         .find_map(|path| creddump::code_path_deny(path, dir))
         .map(Verdict::Deny);
@@ -1696,33 +1737,20 @@ fn is_keypair(path: &str) -> bool {
         || name.ends_with("keypair.json")
 }
 
-/// The verdicts on the `lines` of `file` that `what` runs in `dir` by a name, each judged as a line of a
-/// shell script is ([`shell_verdict`]), those of a script or a target that is `new`.
-fn recipe_verdicts(
+/// The verdict on the `line` of `file` that `what` runs in `dir` by a name, judged as a line of a shell script
+/// is ([`shell_verdict`]).
+fn recipe_verdict(
     file: &File,
     dir: &Path,
-    lines: &[recipes::Line],
+    line: &recipes::Line,
     what: &str,
-    mut new: impl FnMut(&str) -> bool,
     policy: &Policy,
-) -> Vec<Option<Verdict>> {
-    let runs: Vec<&str> = lines.iter().map(|line| line.of.as_str()).collect();
-    let first = |at: usize| at == 0 || runs[at - 1] != runs[at];
-    let mut judged = false;
-    let mut found = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        if first(at) {
-            judged = new(&line.of);
-        }
-        if judged {
-            let source = format!(
-                "`{}` (new or changed since the last commit), whose {} `{what}` runs",
-                file.shown, line.of
-            );
-            found.push(shell_verdict(&line.placed(), dir, &source, policy));
-        }
-    }
-    found
+) -> Option<Verdict> {
+    let source = format!(
+        "`{}` (new or changed since the last commit), whose {} `{what}` runs",
+        file.shown, line.of
+    );
+    shell_verdict(&line.placed(), dir, &source, policy)
 }
 
 /// The verdict on shell code `text`, run in `dir` by what `source` says, when it holds a finding

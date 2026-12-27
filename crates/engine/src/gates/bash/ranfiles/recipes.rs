@@ -1,10 +1,11 @@
-//! What a line runs by a name: the script of a `package.json` (`npm run wipe`, `npm test`, `yarn wipe`), and the
-//! recipe of a makefile's target with those of its direct prerequisites (`make wipe`). Read as a script file is:
-//! where the file is new or changed since the last commit, for what nothing brings back. Not followed: a script
-//! or a target that such a text runs in its turn, a makefile's `include`, its conditions (both sides count) and
-//! pattern rules, a workspace's own `package.json`.
+//! What a line runs by a name: the script of a `package.json` (`npm run wipe`, `npm test`, `yarn wipe`), those
+//! npm runs itself (`npm install`), and the recipe of a makefile's target with those of all it needs
+//! (`make wipe`). Read as a script file is: where the file is new or changed since the last commit, for what
+//! nothing brings back. What such a text runs in its turn is read as well ([`super::verdict`]). Not followed:
+//! a makefile's `include`, its conditions (both sides count) and pattern rules, a workspace's own
+//! `package.json`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use super::reader::{File, Reader};
@@ -14,14 +15,16 @@ use crate::context::shell::{base_name, Word};
 const MOST_DEPTH: usize = 4;
 /// Most lines judged for one command.
 const MOST_LINES: usize = 64;
+/// Most targets looked at for one command.
+const MOST_TARGETS: usize = 1024;
 /// Most folders above the one a command runs in that are looked in for a `package.json`.
 const MOST_ABOVE: usize = 32;
 
 /// A command that runs something by a name.
 pub(super) enum Runner {
-    /// A package manager and the script it runs.
+    /// A package manager and the scripts it runs, a `*` in one for any part.
     Package {
-        script: String,
+        scripts: Vec<String>,
         folder: Option<String>,
     },
     /// Make: its targets, or none for the first one, the file it is given and the variables.
@@ -39,7 +42,7 @@ pub(super) struct Line {
     pub(super) of: String,
     /// Its place in the file from 1, and itself.
     at: usize,
-    text: String,
+    pub(super) text: String,
 }
 
 impl Line {
@@ -58,6 +61,7 @@ pub(super) fn runner(words: &[Word]) -> Option<(String, Runner)> {
     let program = base_name(&program.text);
     match program.as_str() {
         "npm" | "pnpm" | "yarn" | "bun" => package_manager(&program, args),
+        "npm-run-all" | "run-s" | "run-p" => several(&program, args),
         "make" | "gmake" => Some(make(&program, args)),
         _ => None,
     }
@@ -69,8 +73,11 @@ fn package_manager(program: &str, args: &[Word]) -> Option<(String, Runner)> {
     const ELSEWHERE: &[&str] = &["--workspace", "-w", "--filter", "-F"];
     let mut folder = None;
     let mut names: Vec<&str> = Vec::new();
+    let bare = args.is_empty();
     let mut args = args.iter();
-    while let Some(word) = args.next().filter(|_| names.len() < 2) {
+    // npm takes its options after the script too.
+    let goes_on = |names: &[&str]| names.len() < 2 || program == "npm";
+    while let Some(word) = args.next().filter(|_| goes_on(&names)) {
         let text = word.text.as_str();
         let (option, value) = text.split_once('=').unwrap_or((text, ""));
         if ELSEWHERE.contains(&option) {
@@ -88,19 +95,41 @@ fn package_manager(program: &str, args: &[Word]) -> Option<(String, Runner)> {
             names.push(text);
         }
     }
-    let script = match (program, names.first().copied()?, names.get(1).copied()) {
-        (_, "run" | "run-script", script) => script?,
-        ("npm", "test" | "t" | "tst", _) => "test",
-        ("npm", verb @ ("start" | "stop" | "restart"), _) => verb,
+    let first = match names.first() {
+        None if program == "yarn" && bare => "install",
+        first => first.copied()?,
+    };
+    // Each stands for those npm runs before and after it too ([`package_lines`]).
+    let (scripts, named) = match (program, first, names.get(1).copied()) {
+        (_, "run" | "run-script", script) => (vec![script?], true),
+        ("npm", "test" | "t" | "tst", _) => (vec!["test"], false),
+        ("npm", verb @ ("start" | "stop" | "restart"), _) => (vec![verb], false),
+        (_, "install" | "i" | "ci", None) => (vec!["install", "prepublish", "prepare"], false),
+        (_, "pack", None) => (vec!["pack", "prepare"], false),
+        (_, "publish", None) => (vec!["prepublishOnly", "pack", "prepare", "publish"], false),
+        ("npm", "version", _) => (vec!["version"], false),
         ("npm", ..) | ("bun", ..) => return None,
-        (_, script, _) => script,
+        (_, script, _) => (vec![script], false),
     };
-    let what = match names.first().copied() == Some(script) || names.len() < 2 {
-        true => format!("{program} {}", names[0]),
-        false => format!("{program} {}", names.join(" ")),
+    let what = match (named, names.first()) {
+        (true, _) => format!("{program} {first} {}", scripts[0]),
+        (false, Some(first)) => format!("{program} {first}"),
+        (false, None) => program.to_string(),
     };
-    let script = script.to_string();
-    Some((what, Runner::Package { script, folder }))
+    let scripts = scripts.into_iter().map(String::from).collect();
+    Some((what, Runner::Package { scripts, folder }))
+}
+
+/// The scripts of `npm-run-all` and its short forms: `run-s clean 'build:*'`.
+fn several(program: &str, args: &[Word]) -> Option<(String, Runner)> {
+    let words = args.iter().take_while(|word| word.text != "--");
+    let words = words.filter(|word| !word.dynamic && !word.text.starts_with('-'));
+    // `'build -- --watch'`: a script with its own arguments.
+    let names = words.filter_map(|word| word.text.split_whitespace().next());
+    let scripts: Vec<String> = names.map(String::from).collect();
+    let what = format!("{program} {}", scripts.join(" "));
+    let folder = None;
+    (!scripts.is_empty()).then_some((what, Runner::Package { scripts, folder }))
 }
 
 fn make(program: &str, args: &[Word]) -> (String, Runner) {
@@ -160,10 +189,10 @@ pub(super) fn lines(
         None => dir.to_path_buf(),
     };
     match runner {
-        Runner::Package { script, folder } => {
+        Runner::Package { scripts, folder } => {
             let path = manifest(&entered(folder))?;
             let file = reader.read(&path)?;
-            let lines = package_lines(&file.text, script);
+            let lines = package_lines(&file.text, scripts);
             Some((file, path.parent()?.to_path_buf(), lines))
         }
         Runner::Make {
@@ -197,17 +226,35 @@ fn manifest(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The line of `script` in the `package.json` of this `text`, with those npm runs before and after it.
-fn package_lines(text: &str, script: &str) -> Vec<Line> {
+/// The lines of `scripts` in the `package.json` of this `text`, each with those npm runs before and after it.
+fn package_lines(text: &str, scripts: &[String]) -> Vec<Line> {
     let value = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+    let Some(all) = value.get("scripts").and_then(|all| all.as_object()) else {
+        return Vec::new();
+    };
     let section = text.find("\"scripts\"").unwrap_or(0);
-    let names = [
-        format!("pre{script}"),
-        script.to_string(),
-        format!("post{script}"),
-    ];
+    let mut names: Vec<String> = Vec::new();
+    for script in scripts {
+        let pattern = script
+            .contains('*')
+            .then(|| glob::Pattern::new(script).ok());
+        let matched = |pattern: glob::Pattern| -> Vec<String> {
+            all.keys()
+                .filter(|name| pattern.matches(name))
+                .cloned()
+                .collect()
+        };
+        let scripts = pattern.flatten().map_or(vec![script.clone()], matched);
+        for script in scripts {
+            names.extend([
+                format!("pre{script}"),
+                script.clone(),
+                format!("post{script}"),
+            ]);
+        }
+    }
     let line = |name: &String| {
-        let line = value.get("scripts")?.get(name)?.as_str()?;
+        let line = all.get(name)?.as_str()?;
         let key = text[section..].find(&format!("\"{name}\""));
         let before = key.map_or(0, |key| text[..section + key].matches('\n').count());
         Some(Line {
@@ -216,12 +263,14 @@ fn package_lines(text: &str, script: &str) -> Vec<Line> {
             text: line.replace('\n', " "),
         })
     };
-    names.iter().filter_map(line).collect()
+    names.iter().filter_map(line).take(MOST_LINES).collect()
 }
 
 /// What a makefile says, as far as it is read.
 struct Makefile {
     rules: Vec<Rule>,
+    /// The rules of each target, by their place.
+    of: HashMap<String, Vec<usize>>,
     set: HashMap<String, String>,
 }
 
@@ -294,10 +343,24 @@ impl Makefile {
                 recipe: Vec::from_iter((!inline.is_empty()).then(|| (at + 1, bare(inline)))),
             });
         }
-        Makefile { rules, set }
+        let mut read = Makefile {
+            rules,
+            of: HashMap::new(),
+            set,
+        };
+        let mut of: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, rule) in read.rules.iter().enumerate() {
+            let names = read.filled(&rule.targets.join(" "), "", &[], 0);
+            for name in names.split_whitespace() {
+                of.entry(name.to_string()).or_default().push(at);
+            }
+        }
+        read.of = of;
+        read
     }
 
-    /// The recipe lines of `targets`, or of the first one the file has, and of what each needs itself.
+    /// The recipe lines of `targets`, or of the first one the file has, then of what they need, and of what
+    /// that needs.
     fn lines(&self, targets: &[String]) -> Vec<Line> {
         let plain = |target: &&String| !target.starts_with('.') && !target.contains('%');
         let mut firsts = self.rules.iter().filter_map(|rule| rule.targets.first());
@@ -305,42 +368,29 @@ impl Makefile {
             true => firsts.find(plain).cloned().into_iter().collect(),
             false => targets.to_vec(),
         };
-        let mut all = named.clone();
-        for target in &named {
-            let needs = self
-                .rules_of(target)
-                .flat_map(|rule| self.needs(rule, target));
-            all.extend(needs.collect::<Vec<_>>());
-        }
         let mut out: Vec<Line> = Vec::new();
-        for (at, target) in all.iter().enumerate() {
-            if all[..at].contains(target) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut next = VecDeque::from(named);
+        while let Some(target) = next.pop_front() {
+            if out.len() >= MOST_LINES || seen.len() >= MOST_TARGETS {
+                break;
+            }
+            if !seen.insert(target.clone()) {
                 continue;
             }
-            for rule in self.rules_of(target) {
-                let needs = self.needs(rule, target);
+            for rule in self.of.get(&target).into_iter().flatten() {
+                let rule = &self.rules[*rule];
+                let needs = self.needs(rule, &target);
                 out.extend(rule.recipe.iter().map(|(at, line)| Line {
                     of: format!("target `{target}`"),
                     at: *at,
-                    text: self.filled(line, target, &needs, 0),
+                    text: self.filled(line, &target, &needs, 0),
                 }));
-            }
-            if out.len() >= MOST_LINES {
-                break;
+                next.extend(needs);
             }
         }
         out.truncate(MOST_LINES);
         out
-    }
-
-    fn rules_of<'a>(&'a self, target: &'a str) -> impl Iterator<Item = &'a Rule> {
-        self.rules.iter().filter(move |rule| {
-            let mut names = rule
-                .targets
-                .iter()
-                .map(|name| self.filled(name, "", &[], 0));
-            names.any(|name| name.split_whitespace().any(|name| name == target))
-        })
     }
 
     fn needs(&self, rule: &Rule, target: &str) -> Vec<String> {
@@ -417,7 +467,7 @@ mod tests {
         let mut commands = parsed.commands.iter();
         let (what, runner) = commands.find_map(|cmd| runner(&cmd.words))?;
         let names = match runner {
-            Runner::Package { script, .. } => vec![script],
+            Runner::Package { scripts, .. } => scripts,
             Runner::Make { targets, .. } => targets,
         };
         Some((what, names))
@@ -429,11 +479,20 @@ mod tests {
             ("npm run wipe", "npm run wipe", vec!["wipe"]),
             ("npm run -s wipe -- --all", "npm run wipe", vec!["wipe"]),
             ("npm --prefix app run wipe", "npm run wipe", vec!["wipe"]),
+            ("npm run wipe --prefix app", "npm run wipe", vec!["wipe"]),
             ("npm test", "npm test", vec!["test"]),
             ("npm test unit", "npm test", vec!["test"]),
             ("yarn wipe all", "yarn wipe", vec!["wipe"]),
             ("pnpm -C app run wipe", "pnpm run wipe", vec!["wipe"]),
             ("bun run wipe", "bun run wipe", vec!["wipe"]),
+            (
+                "run-s -s wipe 'lint:* -- --fix'",
+                "run-s wipe lint:*",
+                vec!["wipe", "lint:*"],
+            ),
+            ("npm ci", "npm ci", vec!["install", "prepublish", "prepare"]),
+            ("yarn", "yarn", vec!["install", "prepublish", "prepare"]),
+            ("npm pack", "npm pack", vec!["pack", "prepare"]),
             ("make", "make", vec![]),
             (
                 "make -j 4 clean all",
@@ -446,9 +505,11 @@ mod tests {
             assert_eq!(run(line), Some((what.to_string(), names)), "{line}");
         }
         for line in [
-            "npm install",
-            "npm ci",
+            "npm install x",
+            "npm ls",
             "npm run",
+            "npm run wipe -w app",
+            "yarn --version",
             "bun test",
             "node x.js",
             "npm run \"$S\"",
@@ -462,12 +523,13 @@ mod tests {
     fn a_package_script_is_read_with_those_around_it() {
         let text = "{\n \"name\": \"x\",\n \"scripts\": {\n  \"prewipe\": \"ls\",\n  \"wipe\": \"rm -rf d\",\n  \"build\": \"tsc\"\n }\n}\n";
         let lines = |script: &str| {
-            let lines = package_lines(text, script).into_iter();
+            let lines = package_lines(text, &[script.to_string()]).into_iter();
             lines.map(|line| (line.at, line.text)).collect::<Vec<_>>()
         };
         let line = |at: usize, text: &str| (at, text.to_string());
         assert_eq!(lines("wipe"), [line(4, "ls"), line(5, "rm -rf d")]);
         assert_eq!(lines("build"), [line(6, "tsc")]);
+        assert_eq!(lines("w*"), lines("wipe"));
         assert!(lines("none").is_empty());
     }
 
@@ -489,11 +551,9 @@ mod tests {
             line(11, "make other N=$(ls)"),
         ];
         let all = [line(5, "echo done now"), line(8, "rm -rf ${HOME}/x")];
-        assert_eq!(lines(&[], &[]), [&all[..], &build[..]].concat());
-        assert_eq!(
-            lines(&[], &["build"]),
-            [&build[..], &[line(13, "ls")]].concat()
-        );
+        let deep = [&build[..], &[line(13, "ls")]].concat();
+        assert_eq!(lines(&[], &[]), [&all[..], &deep[..]].concat());
+        assert_eq!(lines(&[], &["build"]), deep);
         assert_eq!(
             lines(&[("D", "/tmp/y")], &["wipe"]),
             [line(8, "rm -rf /tmp/y")]
