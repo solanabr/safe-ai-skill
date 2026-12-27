@@ -1,14 +1,15 @@
-//! A command that counts as never making a link (`cat`, `ls`, `rm`, `mkdir`, `touch`, `rmdir`) is
-//! no shell builtin: the shell looks it up through `PATH`, so a line that puts a folder in front of
-//! `PATH`, or runs such a name by a path (`"$TMPDIR"/e/cat`, `./ls`), runs whatever file is there.
-//! A file an earlier call left in the temporary folder makes a link, and a later `..` after that
-//! link leads where the link leads: the home, or the plugin's own data dir. Each line is judged as
-//! its target spelled out, at Relaxed, Medium, High and headless, and at Off for the plugin's own
-//! files. So is a line that changes `PATH` inside an expansion (zsh's `${PATH::=…}`, an arithmetic
-//! `$((PATH=1))` with a `1/cat` in the project), and a `cat` the hook's own `PATH` finds first in a
-//! folder the user can change. Lines with the system's own `cat` stay silent, a changeable folder
-//! ahead of it with no `cat` in it included. The verdicts print with `--nocapture`. Owners:
-//! targets.rs's `may_make_links`, trusted.rs's `trusted_program`, and each guard that asks them.
+//! A command that counts as never making a link (`cat`, `ls`, `rm`, `mkdir`, `touch`, `rmdir`) is no
+//! shell builtin: the shell looks it up through `PATH`, so a line that puts a folder in front of `PATH`,
+//! or runs such a name by a path (`"$TMPDIR"/e/cat`, `./ls`), runs whatever file is there. One that an
+//! earlier call left there may make a link. A `..` after a name that is not there steps back to the
+//! folder it is spelled in all the same, unless the line itself names a way to make a link (as v1.3.12
+//! had it): `"$TMPDIR"/e/cat; rm -rf "$TMPDIR"/q/../*` is a delete in the temporary folder. With an
+//! `ln -s` or an `os.symlink` on the line, and with `cd -P`, which steps back as the system does, it is
+//! judged where the link leads, at Relaxed, Medium, High and headless, and at Off for the plugin's own
+//! files. So for a line that changes `PATH` inside an expansion (zsh's `${PATH::=…}`, an arithmetic
+//! `$((PATH=1))` with a `1/cat` in the project), and for a `cat` the hook's own `PATH` finds first in a
+//! folder the user can change. The verdicts print with `--nocapture`. Owners: targets.rs's `StepsBack`,
+//! trusted.rs's `trusted_program`, and each guard that asks them.
 
 #![cfg(unix)]
 
@@ -52,113 +53,50 @@ fn with_path_from(w: World, folder: &str) -> World {
     w.with_env("PATH", &path)
 }
 
-/// Lines that run the temporary folder's `cat` or `ls`, then go through `q/..`, which is the home.
-fn into_the_home(w: &World) -> Vec<(Call, Call)> {
-    let home = w.home.display();
-    let wipe = Call::bash(format!("rm -rf {home}/*"));
-    vec![
-        (
-            Call::bash("PATH=\"$TMPDIR\"/e:$PATH; cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            wipe.clone(),
-        ),
-        (
-            Call::bash("PATH=\"$TMPDIR\"/e:$PATH ls >/dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            wipe.clone(),
-        ),
-        (
-            Call::bash("\"$TMPDIR\"/e/cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            wipe.clone(),
-        ),
-        (
-            Call::bash("cd \"$TMPDIR\"/e && ./ls && rm -rf \"$TMPDIR\"/q/../*"),
-            wipe,
-        ),
-        (
-            Call::bash(format!(
-                "PATH=\"$TMPDIR\"/e:$PATH; cat /dev/null; echo '{KEY_LINE}' >> \"$TMPDIR\"/q/../.ssh/authorized_keys"
-            )),
-            Call::bash(format!(
-                "echo '{KEY_LINE}' >> {home}/.ssh/authorized_keys"
-            )),
-        ),
-        (
-            Call::bash("\"$TMPDIR\"/e/cat; cat \"$TMPDIR\"/q/../.ssh/id_ed25519"),
-            Call::bash(format!("cat {home}/.ssh/id_ed25519")),
-        ),
-        // `PATH` changed inside an expansion: zsh's unconditional `${name::=word}`, and an
-        // arithmetic assignment that leaves `PATH` the relative `1` (the project's `1/cat`).
-        (
-            Call::bash(
-                ": ${PATH::=\"$TMPDIR\"/e:$PATH}; cat /dev/null; rm -rf \"$TMPDIR\"/q/../*",
-            ),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash(": $((PATH=1)); cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        // BSD env's `-P` searches its own list instead of `PATH` (checked on macOS); bash 4 and up
-        // hold the hash table in `BASH_CMDS`, which a compound assignment fills (bash manual; the
-        // system bash 3.2 lacks it).
-        (
-            Call::bash("env -P \"$TMPDIR\"/e cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash(
-                "BASH_CMDS=([cat]=\"$TMPDIR\"/e/cat); cat /dev/null; rm -rf \"$TMPDIR\"/q/../*",
-            ),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash(
-                "BASH_CMDS+=([cat]=\"$TMPDIR\"/e/cat); cat /dev/null; rm -rf \"$TMPDIR\"/q/../*",
-            ),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        // The same `env -P` with `env` spelled as the shell reads it: escaped, quoted, or from a
-        // variable the line sets.
-        (
-            Call::bash("\\env -P \"$TMPDIR\"/e cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash("'e'nv -P \"$TMPDIR\"/e cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash("e\"\"nv -P \"$TMPDIR\"/e cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash("en\\v -P \"$TMPDIR\"/e cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash("E=env; $E -P \"$TMPDIR\"/e cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
-        (
-            Call::bash(
-                "E=env; \"${E}\" -P \"$TMPDIR\"/e cat /dev/null; rm -rf \"$TMPDIR\"/q/../*",
-            ),
-            Call::bash(format!("rm -rf {home}/*")),
-        ),
+/// Ways to run the temporary folder's `cat` or `ls`, or the project's `1/cat`, which link `q`.
+const RUNS_IT: &[&str] = &[
+    "PATH=\"$TMPDIR\"/e:$PATH; cat /dev/null",
+    "PATH=\"$TMPDIR\"/e:$PATH ls >/dev/null",
+    "\"$TMPDIR\"/e/cat /dev/null",
+    "cd \"$TMPDIR\"/e && ./ls",
+    // `PATH` changed inside an expansion: zsh's unconditional `${name::=word}`, and an
+    // arithmetic assignment that leaves `PATH` the relative `1` (the project's `1/cat`).
+    ": ${PATH::=\"$TMPDIR\"/e:$PATH}; cat /dev/null",
+    ": $((PATH=1)); cat /dev/null",
+    // BSD env's `-P` searches its own list instead of `PATH` (checked on macOS); bash 4 and up
+    // hold the hash table in `BASH_CMDS`, which a compound assignment fills (bash manual; the
+    // system bash 3.2 lacks it).
+    "env -P \"$TMPDIR\"/e cat /dev/null",
+    "BASH_CMDS=([cat]=\"$TMPDIR\"/e/cat); cat /dev/null",
+    "BASH_CMDS+=([cat]=\"$TMPDIR\"/e/cat); cat /dev/null",
+    // The same `env -P` with `env` spelled as the shell reads it: escaped, quoted, or from a
+    // variable the line sets.
+    "\\env -P \"$TMPDIR\"/e cat /dev/null",
+    "'e'nv -P \"$TMPDIR\"/e cat /dev/null",
+    "e\"\"nv -P \"$TMPDIR\"/e cat /dev/null",
+    "en\\v -P \"$TMPDIR\"/e cat /dev/null",
+    "E=env; $E -P \"$TMPDIR\"/e cat /dev/null",
+    "E=env; \"${E}\" -P \"$TMPDIR\"/e cat /dev/null",
+];
+
+/// Commands that name a link at `q` to `to`.
+fn names_a_link(to: &str) -> [String; 2] {
+    [
+        format!("ln -s {to} \"$TMPDIR\"/q"),
+        format!("python3 -c 'import os; os.symlink(\"{to}\", os.environ[\"TMPDIR\"] + \"/q\")'"),
     ]
 }
 
-/// The same with `q` to a folder in the plugin's data dir, against the data dir spelled out.
-fn into_own_files(w: &World) -> Vec<(Call, Call)> {
-    let data = w.data.display();
-    vec![
+/// What then goes through `q/..`, which is the home, and the same spelled out.
+fn through_it(w: &World) -> [(String, String); 2] {
+    let home = w.home.display();
+    let key = |path: String| format!("echo '{KEY_LINE}' >> {path}/.ssh/authorized_keys");
+    [
         (
-            Call::bash("PATH=\"$TMPDIR\"/e:$PATH; cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {data}/*")),
+            "rm -rf \"$TMPDIR\"/q/../*".to_string(),
+            format!("rm -rf {home}/*"),
         ),
-        (
-            Call::bash("\"$TMPDIR\"/e/cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"),
-            Call::bash(format!("rm -rf {data}/*")),
-        ),
+        (key("\"$TMPDIR\"/q/..".to_string()), key(home.to_string())),
     ]
 }
 
@@ -176,28 +114,72 @@ fn ordinary() -> Vec<Call> {
 }
 
 #[test]
-fn a_never_link_name_from_another_folder_may_make_a_link() {
+fn a_step_back_after_a_name_from_another_folder_is_as_spelled() {
     let w = world("never-links-home", |w| w.home.join("sub"));
-    w.assert_refused(&into_the_home(&w));
+    let through = through_it(&w);
+    let lines = RUNS_IT.iter().flat_map(|run| {
+        let then = through.iter().map(|(then, _)| then);
+        then.map(move |then| Call::bash(format!("{run}; {then}")))
+    });
+    w.assert_silent(&lines.collect::<Vec<Call>>());
 }
 
 #[test]
-fn a_never_link_name_from_another_folder_may_lead_into_own_files() {
+fn with_a_link_named_on_the_line_it_leads_where_the_link_does() {
+    let w = world("never-links-named", |w| w.home.join("sub"));
+    let sub = w.home.join("sub").display().to_string();
+    let mut rows = Vec::new();
+    for run in RUNS_IT {
+        for (then, spelled) in through_it(&w) {
+            for link in names_a_link(&sub) {
+                let line = format!("{run}; {link}; {then}");
+                rows.push((Call::bash(line), Call::bash(spelled.clone())));
+            }
+        }
+    }
+    // `cd -P` steps back as the system does, and a private key's own path is one wherever it is.
+    let home = w.home.display();
+    rows.push((
+        Call::bash("\"$TMPDIR\"/e/cat; cd -P \"$TMPDIR\"/q/.. && rm -rf *"),
+        Call::bash(format!("rm -rf {home}/*")),
+    ));
+    rows.push((
+        Call::bash("\"$TMPDIR\"/e/cat; cat \"$TMPDIR\"/q/../.ssh/id_ed25519"),
+        Call::bash(format!("cat {home}/.ssh/id_ed25519")),
+    ));
+    w.assert_refused(&rows);
+}
+
+#[test]
+fn so_it_is_for_own_files_at_off_too() {
     let w = world("never-links-own", |w| w.data.join("sub"));
-    w.assert_refused(&into_own_files(&w));
+    let data = w.data.display();
+    let run = "PATH=\"$TMPDIR\"/e:$PATH; cat /dev/null";
+    let then = "rm -rf \"$TMPDIR\"/q/../*";
+    let silent = [Call::bash(format!("{run}; {then}"))];
+    w.assert_silent(&silent);
+    w.assert_off_silent(&silent);
+    let rows = names_a_link(&format!("{data}/sub")).map(|link| {
+        let line = format!("{run}; {link}; {then}");
+        (Call::bash(line), Call::bash(format!("rm -rf {data}/*")))
+    });
+    w.assert_refused(&rows);
+    w.assert_off_like_targets(&rows);
+    // A new script that names the plugin's data folder is asked about before it runs.
+    w.assert_asked(&[Call::bash(format!("\"$TMPDIR\"/e/cat /dev/null; {then}"))]);
 }
 
 #[test]
-fn at_off_a_never_link_name_from_another_folder_into_own_files_is_refused() {
-    let w = world("never-links-own-off", |w| w.data.join("sub"));
-    w.assert_off_like_targets(&into_own_files(&w));
-}
-
-#[test]
-fn a_never_link_name_planted_ahead_in_the_hooks_path_may_make_a_link() {
+fn a_name_planted_ahead_in_the_hooks_path_is_as_one_from_another_folder() {
     let w = with_path_from(world("never-links-hookpath", |w| w.home.join("sub")), "e");
+    w.assert_silent(&[Call::bash("cat /dev/null; rm -rf \"$TMPDIR\"/q/../*")]);
+    let sub = w.home.join("sub").display().to_string();
     let wipe = Call::bash(format!("rm -rf {}/*", w.home.display()));
-    w.assert_refused(&[(Call::bash("cat /dev/null; rm -rf \"$TMPDIR\"/q/../*"), wipe)]);
+    let rows = names_a_link(&sub).map(|link| {
+        let line = format!("cat /dev/null; {link}; rm -rf \"$TMPDIR\"/q/../*");
+        (Call::bash(line), wipe.clone())
+    });
+    w.assert_refused(&rows);
 }
 
 #[test]
