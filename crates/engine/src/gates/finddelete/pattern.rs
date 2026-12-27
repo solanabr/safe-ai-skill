@@ -3,6 +3,9 @@
 //! `regex` syntax). Each says whether a pattern matches a name; `None` where the reader cannot
 //! read the pattern, which a caller takes at its worst.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 /// Most instructions a regular expression compiles to; past them it is not read.
 const MAX_STATES: usize = 4096;
 
@@ -18,9 +21,22 @@ const MAX_BRACES: usize = 64;
 /// `]` closes is itself. With `fold`, case aside. `None` for a set the reader does not know
 /// (`[=a=]`, `[.a.]`, an unknown class).
 pub(super) fn fnmatch(pattern: &str, text: &str, fold: bool) -> Option<bool> {
-    let pieces = pieces(pattern)?;
+    let pieces = LAST_READ.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.0 != pattern {
+            *last = (pattern.to_string(), pieces(pattern).map(Rc::new));
+        }
+        last.1.clone()
+    })?;
     let text: Vec<char> = text.chars().collect();
     Some(glob_matches(&pieces, &text, fold))
+}
+
+thread_local! {
+    /// The shell pattern [`fnmatch`] read last, with its pieces: a finder's test asks one of each of tens
+    /// of thousands of names. At first the empty one, which has none.
+    static LAST_READ: RefCell<(String, Option<Rc<Vec<Piece>>>)> =
+        RefCell::new((String::new(), Some(Rc::default())));
 }
 
 /// Whether fd's glob `pattern` (`-g`) could match all of `text`: braces stand for each of their
@@ -340,6 +356,30 @@ fn braces(pattern: &str) -> Option<Vec<String>> {
 /// anything else (a word boundary, a Unicode class, verbose mode, a pattern too big), which a
 /// caller takes at its worst.
 pub(super) fn regex_finds(pattern: &str, text: &str, fold: bool) -> Option<bool> {
+    let compiled = LAST_COMPILED.with(|last| {
+        let mut last = last.borrow_mut();
+        let known = last.as_ref().filter(|(p, f, _)| p == pattern && *f == fold);
+        if let Some((_, _, known)) = known {
+            return known.clone();
+        }
+        let compiled = compiled(pattern, fold).map(Rc::new);
+        *last = Some((pattern.to_string(), fold, compiled.clone()));
+        compiled
+    })?;
+    let text: Vec<char> = text.chars().collect();
+    Some(run(&compiled.0, &text, compiled.1))
+}
+
+/// A regular expression's instructions, and whether they match with case aside; `None` for one the reader
+/// does not know.
+type Compiled = Option<Rc<(Vec<Inst>, bool)>>;
+
+thread_local! {
+    /// The expression [`regex_finds`] read last, as [`LAST_READ`] for a shell pattern.
+    static LAST_COMPILED: RefCell<Option<(String, bool, Compiled)>> = const { RefCell::new(None) };
+}
+
+fn compiled(pattern: &str, fold: bool) -> Option<(Vec<Inst>, bool)> {
     let mut parser = Parser {
         chars: pattern.chars().collect(),
         at: 0,
@@ -352,8 +392,7 @@ pub(super) fn regex_finds(pattern: &str, text: &str, fold: bool) -> Option<bool>
     let mut compiler = Compiler::default();
     compiler.emit(&node)?;
     compiler.prog.push(Inst::Match);
-    let text: Vec<char> = text.chars().collect();
-    Some(run(&compiler.prog, &text, parser.fold))
+    Some((compiler.prog, parser.fold))
 }
 
 /// A regular expression, parsed.

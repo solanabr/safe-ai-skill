@@ -87,7 +87,7 @@ pub(super) enum FileKind {
 /// One file fd may match: its name and its full paths (as spelled and as resolved), when known.
 pub(super) struct Seen<'a> {
     pub(super) name: Option<&'a str>,
-    pub(super) paths: &'a [String],
+    pub(super) paths: &'a dyn Fn() -> Vec<String>,
     pub(super) kind: FileKind,
 }
 
@@ -95,7 +95,7 @@ impl Select {
     /// Whether it selects `seen`, each value as `values` reads it in the guard's scope (`None`: the
     /// hook cannot know it).
     pub(super) fn selects(&self, seen: &Seen, values: &[Option<Vec<String>>]) -> Tri {
-        let read = |id: usize| values.get(id).cloned().flatten();
+        let read = |id: usize| values.get(id).and_then(Option::as_ref);
         let mut found = Tri::Yes;
         for (id, _) in &self.patterns {
             found = found.and(each(read(*id), |pattern| self.matches(pattern, seen)));
@@ -135,7 +135,8 @@ impl Select {
         match self.full_path {
             false => one(seen.name?),
             true => {
-                let found: Option<Vec<bool>> = seen.paths.iter().map(|path| one(path)).collect();
+                let found: Option<Vec<bool>> =
+                    (seen.paths)().iter().map(|path| one(path)).collect();
                 let found = found?;
                 match (found.iter().all(|f| *f), found.iter().any(|f| *f)) {
                     (true, _) if !found.is_empty() => Some(true),
@@ -310,7 +311,7 @@ impl Select {
 
 /// Whether one value of `values` matches by `test`: yes when each does, no when none does;
 /// either when they differ, when one cannot be read, or when the hook cannot know them.
-pub(super) fn each(values: Option<Vec<String>>, test: impl Fn(&str) -> Option<bool>) -> Tri {
+pub(super) fn each(values: Option<&Vec<String>>, test: impl Fn(&str) -> Option<bool>) -> Tri {
     let Some(values) = values.filter(|v| !v.is_empty()) else {
         return Tri::Maybe;
     };
@@ -691,7 +692,7 @@ mod tests {
         };
         let file = |name: &'static str| Seen {
             name: Some(name),
-            paths: &[],
+            paths: &Vec::new,
             kind: FileKind::File,
         };
         let check = |line: &str, name: &'static str| {

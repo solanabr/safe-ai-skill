@@ -939,6 +939,11 @@ struct LineListings {
     programs: std::collections::HashMap<(String, std::ffi::OsString), bool>,
     /// What [`text_once`] read, by path and limit.
     texts: std::collections::HashMap<(PathBuf, u64), Option<Rc<str>>>,
+    /// What [`below_once`] listed, by folder, with the most entries it was asked for.
+    trees: std::collections::HashMap<PathBuf, (usize, Rc<Vec<Below>>)>,
+    /// The links [`links_below`] found, by folder; `None` for one of too many entries for a first look
+    /// ([`few_links_below`]).
+    links: std::collections::HashMap<PathBuf, Option<Rc<Vec<LinkBelow>>>>,
     unread: std::collections::HashSet<PathBuf>,
 }
 
@@ -995,6 +1000,149 @@ pub(crate) fn text_once(path: &Path, most: u64) -> Option<Rc<str>> {
         }
     });
     text
+}
+
+/// An entry below a folder ([`below_once`]).
+#[derive(Debug)]
+pub(crate) struct Below {
+    /// Its path from the folder.
+    pub(crate) rel: PathBuf,
+    /// What the listing says it is.
+    pub(crate) file_type: Option<std::fs::FileType>,
+}
+
+/// The entries below `folder`, those nearest it first, at least `most` of them if there are that many:
+/// listed once a line, however many guards ask and from wherever a finder comes to it.
+pub(crate) fn below_once(folder: &Path, most: usize) -> Rc<Vec<Below>> {
+    let known = LISTINGS.with(|cache| {
+        let cache = cache.borrow();
+        let (asked, entries) = cache.as_ref()?.trees.get(folder)?;
+        (*asked >= most || entries.len() < *asked).then(|| entries.clone())
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let mut out: Vec<Below> = Vec::new();
+    let mut folders = std::collections::VecDeque::from([PathBuf::new()]);
+    while let Some(at) = folders.pop_front().filter(|_| out.len() < most) {
+        let Ok(list) = read_dir(folder.join(&at)) else {
+            continue;
+        };
+        for entry in list.flatten().take(most - out.len()) {
+            let rel = at.join(entry.file_name());
+            let file_type = entry.file_type().ok();
+            if file_type.is_some_and(|t| t.is_dir()) {
+                folders.push_back(rel.clone());
+            }
+            out.push(Below { rel, file_type });
+        }
+    }
+    let entries = Rc::new(out);
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            let tree = (most, entries.clone());
+            line.trees.insert(folder.to_path_buf(), tree);
+        }
+    });
+    entries
+}
+
+/// A link below a folder ([`links_below`]).
+#[derive(Debug)]
+pub(crate) struct LinkBelow {
+    /// Its path from the folder, through the links on the way.
+    pub(crate) trail: PathBuf,
+    /// Where it leads, resolved, and whether that is a folder.
+    pub(crate) real: PathBuf,
+    pub(crate) is_dir: bool,
+}
+
+/// The links below `folder` that lead somewhere, those in a folder that one leads to among them: walked
+/// once a line. `None` when the run's lookups run out first: a lookup for each folder listed and each
+/// entry seen.
+pub(crate) fn links_below(folder: &Path) -> Option<Rc<Vec<LinkBelow>>> {
+    if let Some(Some(known)) = links_known(folder) {
+        return Some(known);
+    }
+    let links = Rc::new(walk_links(folder, take_lookup)?);
+    know_links(folder, Some(links.clone()));
+    Some(links)
+}
+
+/// [`links_below`] for a folder of at most `most` entries, all below it counted; `None` for a larger one,
+/// which takes none of the run's lookups.
+pub(crate) fn few_links_below(folder: &Path, most: usize) -> Option<Rc<Vec<LinkBelow>>> {
+    if let Some(known) = links_known(folder) {
+        return known;
+    }
+    let most = most.min(run_budget().saturating_sub(run_lookups(0)));
+    let mut seen = 0;
+    let links = walk_links(folder, || {
+        seen += 1;
+        seen <= most
+    });
+    let links = links.map(Rc::new);
+    if links.is_some() {
+        run_lookups(seen);
+    }
+    know_links(folder, links.clone());
+    links
+}
+
+fn links_known(folder: &Path) -> Option<Option<Rc<Vec<LinkBelow>>>> {
+    LISTINGS.with(|cache| cache.borrow().as_ref()?.links.get(folder).cloned())
+}
+
+fn know_links(folder: &Path, links: Option<Rc<Vec<LinkBelow>>>) {
+    LISTINGS.with(|cache| {
+        if let Some(line) = cache.borrow_mut().as_mut() {
+            line.links.insert(folder.to_path_buf(), links);
+        }
+    });
+}
+
+/// The links below `folder` ([`links_below`]), `None` once `take` refuses the next folder or entry.
+fn walk_links(folder: &Path, mut take: impl FnMut() -> bool) -> Option<Vec<LinkBelow>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::from([folder.to_path_buf()]);
+    let mut folders = vec![(folder.to_path_buf(), PathBuf::new())];
+    while let Some((folder, trail)) = folders.pop() {
+        if !take() {
+            return None;
+        }
+        let Ok(list) = read_dir(&folder) else {
+            continue;
+        };
+        for entry in list.flatten() {
+            if !take() {
+                return None;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let trail = trail.join(entry.file_name());
+            if file_type.is_dir() {
+                folders.push((entry.path(), trail));
+                continue;
+            }
+            if !file_type.is_symlink() {
+                continue;
+            }
+            let Ok(real) = canonicalize(entry.path()) else {
+                continue;
+            };
+            let is_dir = is_dir(&real);
+            if is_dir && seen.insert(real.clone()) {
+                folders.push((real.clone(), trail.clone()));
+            }
+            out.push(LinkBelow {
+                trail,
+                real,
+                is_dir,
+            });
+        }
+    }
+    Some(out)
 }
 
 /// What `look` says of the program `name` that the search path `path` leads to, asked once a line: each
@@ -1879,6 +2027,53 @@ mod tests {
         }
         assert!(!ask("rm", "/bin", false));
         assert_eq!(looks.get(), 1);
+    }
+
+    /// A tree is listed once a line, those nearest its folder first; and the links below a folder are
+    /// walked once, a first look at a larger one taking none of the run's lookups.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_below_a_folder_is_listed_once_a_line() {
+        let dir = std::env::temp_dir().join(format!("localfs-below-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::create_dir_all(dir.join("else")).unwrap();
+        for file in ["a/1", "a/b/2", "a/b/3", "else/4"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        std::os::unix::fs::symlink("../../else", dir.join("a/b/link")).unwrap();
+        let tree = dir.join("a");
+        let _listings = Listings::enter();
+        let reads = |run: &dyn Fn()| {
+            let before = DIRS_READ.with(std::cell::Cell::get);
+            run();
+            DIRS_READ.with(std::cell::Cell::get) - before
+        };
+        let names = |most: usize| {
+            let below = below_once(&tree, most);
+            let names = below.iter().take(most).map(|entry| entry.rel.clone());
+            names.collect::<Vec<PathBuf>>()
+        };
+        assert_eq!(reads(&|| assert_eq!(names(2).len(), 2)), 1);
+        assert_eq!(reads(&|| assert_eq!(names(100).len(), 5)), 2);
+        assert_eq!(reads(&|| assert_eq!(names(3).len(), 3)), 0);
+        let nearest = [Path::new("1"), Path::new("b")];
+        assert!(names(2)
+            .iter()
+            .all(|name| nearest.contains(&name.as_path())));
+
+        spend_run_lookups(false);
+        let spent = || run_lookups(0);
+        assert!(few_links_below(&tree, 3).is_none());
+        assert_eq!((spent(), few_links_below(&tree, 100).is_none()), (0, true));
+        let links = links_below(&tree).unwrap();
+        assert_eq!(links[0].trail, Path::new("b/link"));
+        assert!(links[0].is_dir && links[0].real.ends_with("else"));
+        // Three folders, one through the link, and six entries.
+        assert_eq!((links.len(), spent()), (1, 9));
+        assert_eq!(reads(&|| assert!(few_links_below(&tree, 3).is_some())), 0);
+        assert_eq!(few_links_below(&dir.join("else"), 2).unwrap().len(), 0);
+        assert_eq!(spent(), 11);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the line's listing tells of an entry is what a lookup of it does, with and without one: a

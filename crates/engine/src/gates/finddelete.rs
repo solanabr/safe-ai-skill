@@ -47,7 +47,6 @@ mod expr;
 mod fd;
 mod pattern;
 
-use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use crate::context::shell::{self, SimpleCommand, Word};
@@ -70,7 +69,7 @@ pub(crate) fn fd_programs(args: &[Word]) -> Vec<Vec<Word>> {
     fd::parse_fd(args).programs
 }
 
-/// Most matches of a start's pattern. A protected folder is listed in full ([`entries`]).
+/// Most matches of a start's pattern. A protected folder is listed in full ([`listed_from`]).
 const MAX_ENTRIES: usize = 512;
 
 /// What a finder must not delete: the files of a folder, resolved on disk.
@@ -1289,9 +1288,9 @@ struct Original {
 
 /// What a finder from `place` could act on of `target`, each by its path from the place. The
 /// place itself and each folder down to the target, whose files a deleter that takes a folder
-/// whole takes with it; the target's files, there yet or not; with a `whole` target, the entries
-/// below it.
-fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
+/// whole takes with it; the target's files, there yet or not. The entries below a `whole` target come
+/// with [`listed_from`].
+fn candidates(place: &Place, target: &Target) -> Vec<Candidate> {
     let root = target.root.as_path();
     let start = place.real.as_path();
     let name_of = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -1328,9 +1327,6 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
                 twin_of: None,
             });
         }
-        if target.whole {
-            entries(root, start, most, &mut out);
-        }
     } else if let Ok(inside) = start.strip_prefix(root) {
         if target.whole {
             out.push(Candidate {
@@ -1341,7 +1337,6 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
                 listed: false,
                 twin_of: None,
             });
-            entries(start, start, most, &mut out);
         } else {
             for file in &target.files {
                 let Ok(rel) = Path::new(file).strip_prefix(inside) else {
@@ -1365,97 +1360,44 @@ fn candidates(place: &Place, target: &Target, most: usize) -> Vec<Candidate> {
     out
 }
 
-/// The entries below `folder`, each by its path from `start`: every one, so a name test that matches
-/// only one of thousands is seen (a data dir's session reports, Claude Code's transcripts). A folder
-/// too large to list in time meets the gates' deadline. A guard that asks for at most `most` of them
-/// gets those nearest `folder`: a browser's profile holds its keys there and its cache of many
-/// thousands below.
-fn entries(folder: &Path, start: &Path, most: usize, out: &mut Vec<Candidate>) {
-    let from = out.len();
-    let mut folders = std::collections::VecDeque::from([folder.to_path_buf()]);
-    while let Some(folder) = folders.pop_front() {
-        let Ok(list) = crate::localfs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in list.flatten() {
-            if out.len() - from >= most {
-                return;
-            }
-            let path = entry.path();
-            let kind = entry
-                .file_type()
-                .map(|t| kind_of(&t))
-                .unwrap_or(FileKind::Unknown);
-            if kind == FileKind::Dir {
-                folders.push_back(path.clone());
-            }
-            out.push(Candidate {
-                rel: path.strip_prefix(start).unwrap_or(&path).to_path_buf(),
-                name: Some(entry.file_name().to_string_lossy().into_owned()),
-                kind,
-                folder: false,
-                listed: true,
-                twin_of: None,
-            });
-        }
+/// The folder whose entries count for a finder from `place` where all of `target` does, and its path from
+/// the place: every entry, so a name test that matches only one of thousands is seen (a data dir's session
+/// reports, Claude Code's transcripts). A folder too large to list in time meets the gates' deadline. A
+/// guard that asks for at most `most` of them ([`Reading::most`]) gets those nearest the folder: a
+/// browser's profile holds its keys there and its cache of many thousands below.
+fn listed_from<'a>(place: &'a Place, target: &'a Target) -> Option<(&'a Path, &'a Path)> {
+    let (root, start) = (target.root.as_path(), place.real.as_path());
+    if !target.whole {
+        return None;
     }
+    let way = root.strip_prefix(start).ok().map(|way| (root, way));
+    way.or_else(|| start.starts_with(root).then_some((start, Path::new(""))))
 }
 
-/// The links inside `place` that a finder following links goes through, each a place of its own
-/// where it leads (find goes on inside a folder one leads to). `None` when the run's lookups run
-/// out first: a lookup for each folder listed and each entry seen.
-fn inner_links(place: &Place) -> Option<Vec<Place>> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::from([place.real.clone()]);
-    let mut folders = vec![(place.real.clone(), PathBuf::new())];
-    while let Some((folder, trail)) = folders.pop() {
-        if !crate::localfs::take_lookup() {
-            return None;
-        }
-        let Ok(list) = crate::localfs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in list.flatten() {
-            if !crate::localfs::take_lookup() {
-                return None;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let trail = trail.join(&name);
-            if file_type.is_dir() {
-                folders.push((entry.path(), trail));
-                continue;
-            }
-            if !file_type.is_symlink() {
-                continue;
-            }
-            let Ok(real) = crate::localfs::canonicalize(entry.path()) else {
-                continue;
-            };
-            let kind = match crate::localfs::is_dir(&real) {
+/// Most entries of a start that is looked through for links before the question what one could reach,
+/// which lists each store.
+const FEW_ENTRIES: usize = 1024;
+
+/// The `links` inside `place` that a finder following links goes through, each a place of its own
+/// where it leads (find goes on inside a folder one leads to).
+fn inner_places(place: &Place, links: &[crate::localfs::LinkBelow]) -> Vec<Place> {
+    let inner = |link: &crate::localfs::LinkBelow| {
+        let shown = place.shown.as_ref();
+        let name = link.trail.file_name();
+        Place {
+            shown: shown.map(|shown| format!("{shown}/{}", link.trail.display())),
+            spelled: place.spelled.as_ref().map(|path| path.join(&link.trail)),
+            real: link.real.clone(),
+            name: name.map(|name| name.to_string_lossy().into_owned()),
+            kind: match link.is_dir {
                 true => FileKind::Dir,
                 false => FileKind::File,
-            };
-            if kind == FileKind::Dir && seen.insert(real.clone()) {
-                folders.push((real.clone(), trail.clone()));
-            }
-            out.push(Place {
-                shown: place
-                    .shown
-                    .as_ref()
-                    .map(|shown| format!("{shown}/{}", trail.display())),
-                spelled: place.spelled.as_ref().map(|spelled| spelled.join(&trail)),
-                real,
-                name: Some(name),
-                kind,
-                trail: place.trail.join(&trail),
-                loose: place.loose,
-            });
+            },
+            trail: place.trail.join(&link.trail),
+            loose: place.loose,
         }
-    }
-    Some(out)
+    };
+    links.iter().map(inner).collect()
 }
 
 /// One guard's question of one finder.
@@ -1482,25 +1424,34 @@ impl Ask<'_> {
         if !f.follow_inner || place.kind != FileKind::Dir || f.max_depth == Some(0) {
             return None;
         }
-        // Only when what it does could reach a target wherever a link inside leads.
-        let mut worst = (0..self.targets.len()).filter(|&at| self.through_a_link(at));
-        let first = worst.next()?;
+        // Past a few entries, only when what it does could reach a target wherever a link inside leads.
+        let few = match place.loose {
+            true => None,
+            false => crate::localfs::few_links_below(&place.real, FEW_ENTRIES),
+        };
+        let first = match few {
+            Some(_) => None,
+            None => Some((0..self.targets.len()).find(|&at| self.through_a_link(at))?),
+        };
         if place.loose {
-            return Some(first);
+            return first;
         }
         let made = self.made.map(|made| place.made_links(made));
         let mut made = made.unwrap_or_default().into_iter();
         if let Some(target) = made.find_map(|link| self.reaches_from(&link)) {
             return Some(target);
         }
-        match inner_links(place) {
-            Some(links) => links.iter().find_map(|link| self.reaches_from(link)),
+        match few.or_else(|| crate::localfs::links_below(&place.real)) {
+            Some(links) => {
+                let links = inner_places(place, &links);
+                links.iter().find_map(|link| self.reaches_from(link))
+            }
             None => match self.reading.unfinished {
                 Some(unfinished) => {
                     unfinished.set(true);
                     None
                 }
-                None => Some(first),
+                None => first,
             },
         }
     }
@@ -1592,13 +1543,30 @@ impl Ask<'_> {
         let counts = |candidate: &Candidate| {
             !candidate.listed || (self.reading.counts)(at, &place.real.join(&candidate.rel))
         };
-        candidates(place, target, self.reading.most)
-            .iter()
-            .any(|candidate| {
-                self.acts_on(place, candidate)
-                    && counts(candidate)
-                    && twin.is_none_or(|twin| self.spells_name_of(place, candidate, twin))
+        let reached = |candidate: &Candidate| {
+            self.acts_on(place, candidate)
+                && counts(candidate)
+                && twin.is_none_or(|twin| self.spells_name_of(place, candidate, twin))
+        };
+        if candidates(place, target).iter().any(reached) {
+            return true;
+        }
+        let Some((folder, way)) = listed_from(place, target) else {
+            return false;
+        };
+        let most = self.reading.most;
+        let entries = crate::localfs::below_once(folder, most);
+        entries.iter().take(most).any(|entry| {
+            let name = entry.rel.file_name();
+            reached(&Candidate {
+                rel: way.join(&entry.rel),
+                name: name.map(|name| name.to_string_lossy().into_owned()),
+                kind: entry.file_type.map_or(FileKind::Unknown, |t| kind_of(&t)),
+                folder: false,
+                listed: true,
+                twin_of: None,
             })
+        })
     }
 
     /// Whether the finder, which acts on `candidate` below `place`, does not act on its twin: by the
@@ -1623,9 +1591,9 @@ impl Ask<'_> {
     /// Whether the finder could act on `candidate`, below `place`, as the question asks.
     fn acts_on(&self, place: &Place, candidate: &Candidate) -> bool {
         let f = self.finder;
-        let way = place.trail.join(&candidate.rel);
-        let depth = way.components().count();
         if !place.loose {
+            let way = place.trail.join(&candidate.rel);
+            let depth = way.components().count();
             let shallow = f.min_depth.is_some_and(|min| depth < min);
             if shallow || f.max_depth.is_some_and(|max| depth > max) {
                 return false;
@@ -1641,28 +1609,9 @@ impl Ask<'_> {
         }
         let entry = Entry {
             ask: self,
+            place,
             candidate,
-            real: match (&candidate.twin_of, candidate.rel.as_os_str().is_empty()) {
-                (Some(file), _) => file.real.clone(),
-                (None, true) => place.real.clone(),
-                (None, false) => place.real.join(&candidate.rel),
-            },
             disk: std::cell::OnceCell::new(),
-            printed: place
-                .shown
-                .as_ref()
-                .map(|shown| match candidate.rel.as_os_str() {
-                    rel if rel.is_empty() => shown.clone(),
-                    rel => format!("{shown}/{}", rel.to_string_lossy()),
-                }),
-            paths: [place.spelled.as_ref(), Some(&place.real)]
-                .into_iter()
-                .flatten()
-                .map(|path| match candidate.rel.as_os_str().is_empty() {
-                    true => path.to_string_lossy().into_owned(),
-                    false => path.join(&candidate.rel).to_string_lossy().into_owned(),
-                })
-                .collect(),
         };
         if f.worst {
             return f.expr.has(&|act| entry.wants(act));
@@ -1681,21 +1630,53 @@ impl Ask<'_> {
 /// What one candidate is to a finder's tests, and what its actions do there.
 struct Entry<'a> {
     ask: &'a Ask<'a>,
+    /// Where the finder comes from, below which it is.
+    place: &'a Place,
     candidate: &'a Candidate,
-    /// Where it is on disk.
-    real: PathBuf,
     /// What its size, mode, inode and link count tests read there, once looked up.
     disk: std::cell::OnceCell<Option<Disk>>,
-    /// Its path as the finder prints it, when known.
-    printed: Option<String>,
-    /// Its full paths, as spelled and as resolved.
-    paths: Vec<String>,
 }
 
+/// Its paths are made only for a test that asks for one: most tests take the name, of each of tens of
+/// thousands of entries.
 impl Entry<'_> {
+    /// Its path below `folder`, the place's own.
+    fn below(&self, folder: &Path) -> PathBuf {
+        match self.candidate.rel.as_os_str().is_empty() {
+            true => folder.to_path_buf(),
+            false => folder.join(&self.candidate.rel),
+        }
+    }
+
+    /// Where it is on disk.
+    fn real(&self) -> PathBuf {
+        match &self.candidate.twin_of {
+            Some(file) => file.real.clone(),
+            None => self.below(&self.place.real),
+        }
+    }
+
+    /// Its path as the finder prints it, when known.
+    fn printed(&self) -> Option<String> {
+        let shown = self.place.shown.as_ref()?;
+        Some(match self.candidate.rel.as_os_str() {
+            rel if rel.is_empty() => shown.clone(),
+            rel => format!("{shown}/{}", rel.to_string_lossy()),
+        })
+    }
+
+    /// Its full paths, as spelled and as resolved.
+    fn paths(&self) -> Vec<String> {
+        let folders = [self.place.spelled.as_ref(), Some(&self.place.real)];
+        let paths = folders.into_iter().flatten().map(|path| self.below(path));
+        paths
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
     /// For the twin of a file, whether one of `values`, regular expressions, spells a name the file has
     /// and its twin does not, but for its extension.
-    fn spelled_in(&self, values: Option<Vec<String>>) -> bool {
+    fn spelled_in(&self, values: Option<&Vec<String>>) -> bool {
         let Some(file) = &self.candidate.twin_of else {
             return false;
         };
@@ -1707,7 +1688,7 @@ impl Entry<'_> {
             name.split('.').next().unwrap_or_default().to_string()
         });
         let stems: Vec<String> = stems.filter(|stem| !stem.is_empty()).collect();
-        let values = values.unwrap_or_default().into_iter();
+        let values = values.into_iter().flatten();
         let values: Vec<String> = values.map(|v| v.replace('\\', "").to_lowercase()).collect();
         let spelled = |stem: &String| values.iter().any(|value| value.contains(stem));
         stems.iter().any(spelled)
@@ -1728,11 +1709,11 @@ impl Entry<'_> {
     /// finder never meets, so it is no match; where the system keeps no such numbers, either.
     fn on_disk(
         &self,
-        values: Option<Vec<String>>,
+        values: Option<&Vec<String>>,
         test: impl Fn(&str, &Disk) -> Option<bool>,
     ) -> Tri {
         let follow = self.ask.finder.follow_inner;
-        match self.disk.get_or_init(|| read_disk(&self.real, follow)) {
+        match self.disk.get_or_init(|| read_disk(&self.real(), follow)) {
             Some(disk) => fd::each(values, |v| test(v, disk)),
             None if cfg!(unix) => Tri::No,
             None => Tri::Maybe,
@@ -1742,13 +1723,13 @@ impl Entry<'_> {
     /// `-empty`: a file of no bytes, or a folder with nothing in it, on disk; a file that is not
     /// there the finder never meets.
     fn is_empty(&self) -> Tri {
-        let follow = self.ask.finder.follow_inner;
+        let (real, follow) = (self.real(), self.ask.finder.follow_inner);
         let meta = match follow {
-            true => crate::localfs::metadata(&self.real),
-            false => crate::localfs::symlink_metadata(&self.real),
+            true => crate::localfs::metadata(&real),
+            false => crate::localfs::symlink_metadata(&real),
         };
         match meta {
-            Ok(meta) if meta.is_dir() => match crate::localfs::read_dir(&self.real) {
+            Ok(meta) if meta.is_dir() => match crate::localfs::read_dir(&real) {
                 Ok(mut entries) => Tri::of(entries.next().is_none()),
                 Err(_) => Tri::Maybe,
             },
@@ -1814,7 +1795,7 @@ impl Oracle for Entry<'_> {
         let values = &self.ask.values;
         let value = || {
             let (id, _) = test.value.as_ref()?;
-            values.get(*id).cloned().flatten()
+            values.get(*id)?.as_ref()
         };
         let name = self.candidate.name.as_deref();
         let kind = match self.candidate.kind {
@@ -1824,9 +1805,10 @@ impl Oracle for Entry<'_> {
         };
         match &test.kind {
             Kind::Name { fold } => fd::each(value(), |v| pattern::fnmatch(v, name?, *fold)),
-            Kind::Path { fold } => fd::each(value(), |v| {
-                pattern::fnmatch(v, self.printed.as_deref()?, *fold)
-            }),
+            Kind::Path { fold } => {
+                let printed = self.printed();
+                fd::each(value(), |v| pattern::fnmatch(v, printed.as_deref()?, *fold))
+            }
             // Where a link points: a file or a folder that is no link is none, unless the hook
             // cannot know the value, which counts at its worst.
             Kind::Lname => match (value(), kind) {
@@ -1837,7 +1819,7 @@ impl Oracle for Entry<'_> {
             Kind::Fd(select) => {
                 let seen = Seen {
                     name,
-                    paths: &self.paths,
+                    paths: &|| self.paths(),
                     kind,
                 };
                 select.selects(&seen, values)
@@ -2084,6 +2066,30 @@ mod tests {
         ] {
             assert_eq!(h.deletes(line), None, "{line}");
         }
+    }
+
+    /// A finder that follows links reads a folder all of whose files count once a line, however often a
+    /// guard asks; from a start of few entries with no link in it, never.
+    #[test]
+    fn a_folder_that_counts_whole_is_listed_once_a_line() {
+        let h = Home::new("once");
+        let many = h.project.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for n in 0..=FEW_ENTRIES {
+            std::fs::write(many.join(n.to_string()), "").unwrap();
+        }
+        std::fs::create_dir_all(h.project.join("few")).unwrap();
+        let _listings = crate::localfs::Listings::enter();
+        let reads = |line: &str| {
+            let before = crate::localfs::DIRS_READ.with(std::cell::Cell::get);
+            assert_eq!(h.deletes(line), None, "{line}");
+            crate::localfs::DIRS_READ.with(std::cell::Cell::get) - before
+        };
+        // The start alone.
+        assert_eq!(reads("fd -L '\\.pyc$' few -x rm"), 1);
+        // The start and the data dir, asked about as where a link leads and as anywhere.
+        assert_eq!(reads("find -L many -name '*.pyc' -delete"), 2);
+        assert_eq!(reads("find -L many -name '*.log' -exec rm {} +"), 0);
     }
 
     /// The branch an action stands in counts, with GNU's comma; a `-delete` before a narrowing test

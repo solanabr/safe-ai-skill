@@ -159,6 +159,48 @@ fn a_line_of_many_variables_is_answered_in_time_that_grows_as_its_length() {
     }
 }
 
+/// A finder that follows links in a home with 40,000 of Claude Code's transcripts is answered within half
+/// a second in a release build, from a start of a few files with a link among them and from one of
+/// thousands: the guards list a folder all of whose files count once a line, not once a question.
+#[cfg(unix)]
+#[test]
+fn a_finder_through_links_in_a_home_of_many_files_is_answered_at_once() {
+    use std::os::unix::fs::symlink;
+    let transcripts = kept("transcripts-1", 40_000, |n| {
+        (format!("p{}/{n}.jsonl", n / 1000), String::new())
+    });
+    let w = BashWorld::new("finder-transcripts");
+    std::fs::create_dir_all(w.home.join(".claude")).unwrap();
+    symlink(transcripts.path(), w.home.join(".claude/projects")).unwrap();
+    std::fs::create_dir_all(w.home.join(".config/solana")).unwrap();
+    std::fs::write(w.home.join(".config/solana/id.json"), "[1,2,3]").unwrap();
+    std::fs::create_dir_all(w.proj.join("few")).unwrap();
+    std::fs::write(w.proj.join("few/x.pyc"), "x").unwrap();
+    symlink(w.home.join(".config/solana"), w.proj.join("few/inner")).unwrap();
+    crowded(&w.proj.join("many"), 3_000);
+    // macOS scans a new binary at its first start.
+    w.verdict(Tier::Relaxed, "ls");
+    for command in [
+        "fd -L '\\.pyc$' few -x rm",
+        "find -L few -name '*.pyc' -exec rm {} +",
+        "fd -L '\\.pyc$' many -x rm",
+        "find -L many -name '*.pyc' -exec rm {} +",
+    ] {
+        let time = |_| {
+            let start = Instant::now();
+            assert_eq!(w.verdict(Tier::Relaxed, command), "", "{command}");
+            start.elapsed()
+        };
+        let best = (0..3).map(time).min().unwrap();
+        println!("{best:?} {command}");
+        if common::perf_assertions_enabled() {
+            assert!(best < Duration::from_millis(500), "{command} took {best:?}");
+        }
+    }
+    let reached = "find -L few -name id.json -exec rm {} +";
+    assert_eq!(w.verdict(Tier::Relaxed, reached), "deny", "{reached}");
+}
+
 /// A credential store that a pattern matches keeps the credential-dump gate's deny, in a folder of
 /// a few files and in one of 70,000.
 #[test]
