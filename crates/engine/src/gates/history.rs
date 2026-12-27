@@ -145,7 +145,8 @@ const METADATA: &[&str] = &[
     "ls", "dir", "stat", "test", "[", "[[", "du", "file", "mkdir", "rmdir", "chmod", "chown",
     "chgrp", "touch", "readlink", "realpath", "basename", "dirname", "echo", "printf", "cd",
     "pushd", "popd", "which", "type", "tree", "pwd", "true", "false", "export", "unset", "set",
-    "declare", "typeset", "local", "readonly", "alias", "for", "select",
+    "declare", "typeset", "local", "readonly", "alias", "for", "select", "icacls", "attrib",
+    "takeown",
 ];
 
 /// Programs whose commands run in a container; `-v ~/.zsh_history:/h` gives it a file from here.

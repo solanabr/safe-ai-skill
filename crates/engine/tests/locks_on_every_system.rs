@@ -11,6 +11,7 @@ fn world(tag: &str) -> BashWorld {
     for (at, text) in [
         (w.home.join("Documents/a.txt"), "x\n"),
         (w.home.join(".claude/plugins/data/other/a.json"), "{}\n"),
+        (w.home.join(".ssh/id_ed25519"), "x\n"),
         (w.proj.join("dist/index.html"), "x\n"),
         (w.proj.join("x.sh"), "echo x\n"),
     ] {
@@ -86,4 +87,59 @@ fn everyday_changes_of_rights_have_no_opinion() {
             "find ~/Documents -name \"$1\" -exec chmod 644 {} +",
         ],
     );
+}
+
+/// The user's own account as the shell of each system names it.
+const ME: &str = if cfg!(windows) { "$USERNAME" } else { "$USER" };
+
+/// Windows' own programs for rights, as Git Bash starts them.
+#[test]
+fn icacls_and_attrib_are_judged_as_chmod_is() {
+    let w = world("locks-icacls");
+    let me = |lines: &[&str]| -> Vec<String> {
+        lines.iter().map(|line| line.replace("<me>", ME)).collect()
+    };
+    let locks = me(&[
+        "icacls ~/Documents /deny \"<me>:(OI)(CI)F\" /T",
+        "icacls ~/Documents //deny Everyone:F",
+        "cd ~ && icacls Documents /inheritance:r",
+        "icacls ~/Documents /remove \"<me>\" /T",
+        "icacls ~/Documents /inheritance:r; icacls dist /grant:r \"<me>:F\"",
+        "attrib +R ~/Documents/* /S /D",
+        "icacls ~/.ssh /inheritance:r",
+    ]);
+    let locks: Vec<&str> = locks.iter().map(String::as_str).collect();
+    expect(&w, "deny", &locks);
+    let own = [
+        "icacls ~/.claude //deny 'Everyone:(OI)(CI)F' //T",
+        "icacls ~/.claude/plugins/data /inheritance:r",
+        "icacls ~/.claude/plugins /grant Everyone:F /T",
+        "attrib +R ~/.claude/plugins/data /S",
+    ];
+    expect(&w, "deny", &own);
+    // The usual repair of a key's rights, in one call and in two, and what only lists.
+    let everyday = me(&[
+        "icacls ~/.ssh/id_ed25519 /inheritance:r /grant:r \"<me>:R\"",
+        "icacls ~/.ssh/id_ed25519 /inheritance:r /grant:r \"%USERNAME%:R\"",
+        "icacls ~/.ssh/id_ed25519 /inheritance:r; icacls ~/.ssh/id_ed25519 /grant:r \"<me>:R\"",
+        "icacls ~/.ssh /inheritance:r /grant:r \"<me>:(OI)(CI)F\"",
+        "icacls ~/.ssh /grant:r \"<me>:(OI)(CI)F\" && icacls ~/.ssh /inheritance:r",
+        "icacls ~/.ssh",
+        "icacls ~/.ssh/id_ed25519",
+        "icacls ~/Documents /grant \"<me>:F\" /T",
+        "icacls ~/Documents /deny \"$NOBODY_SETS_THIS:F\"",
+        "icacls dist /deny Everyone:F /T",
+        "icacls dist /grant 'Everyone:(OI)(CI)F' /T",
+        "attrib -R ~/Documents /S /D",
+        "attrib +R dist/* /S",
+        "attrib +R ~/Documents",
+        "takeown /F dist /R /D Y",
+        "git check-attr -a README.md",
+    ]);
+    let everyday: Vec<&str> = everyday.iter().map(String::as_str).collect();
+    expect(&w, "", &everyday);
+    if TEST_HOOKS {
+        w.expect(Tier::Off, "deny", &own);
+        w.expect(Tier::Off, "", &locks);
+    }
 }

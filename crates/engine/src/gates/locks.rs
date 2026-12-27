@@ -30,7 +30,8 @@
 //!   is everyday hardening).
 //!
 //! The same change counts however the line spells it: `chmod`, `chown`, `chflags`, `chattr`,
-//! `setfacl`, `install -d` with a mode, owner or flags ([`install`]), rsync's `--chmod` onto the
+//! `setfacl`, Windows' `icacls` and `attrib +R` ([`icacls`], [`attrib`]; a new owner takes nothing
+//! away there), `install -d` with a mode, owner or flags ([`install`]), rsync's `--chmod` onto the
 //! folder a transfer lands on ([`rsync`]), a `find` that runs one on what it finds
 //! ([`FindRun`]), and typed code (`os.chmod`, perl's `chmod`, `fs.chmodSync`, a path the code
 //! puts behind the home it reads), read as the shared reader of typed code reads it
@@ -662,9 +663,17 @@ fn name_own_account(parsed: &mut shell::Parsed, line: &str, account: Option<Stri
     };
     for cmd in &mut parsed.commands {
         let install = matches!(cmd.program().as_str(), "install" | "ginstall");
+        let icacls = cmd.program() == "icacls";
         let mut wanted = false;
         for word in &mut cmd.words {
             let text = word.text.as_str();
+            // `"$USERNAME:(F)"`: the rights stay beside the account.
+            if icacls && own_account(text, &own) {
+                let rights = text.split_once(':').map(|(_, rights)| rights);
+                word.text = format!("{account}:{}", rights.unwrap_or_default());
+                word.dynamic = false;
+                continue;
+            }
             if wanted && !text.starts_with('-') {
                 wanted = false;
                 if own_account(text, &own) {
@@ -751,6 +760,12 @@ fn change_of_words(
     }
     if program == "rsync" {
         return rsync(args, reader);
+    }
+    if program == "icacls" {
+        return icacls(args, reader);
+    }
+    if program == "attrib" {
+        return Some(attrib(args, reader));
     }
     if !matches!(program.as_str(), "chmod" | "chown" | "chflags" | "chattr") {
         return None;
@@ -1051,6 +1066,122 @@ fn setfacl(args: &[Word], reader: &Reader<'_>) -> (Change, Vec<Word>, bool) {
         }
     }
     (change, files, recursive)
+}
+
+/// What `icacls NAME …` changes (Windows) on the name before its options, and whether below it (`/t`; Git
+/// Bash hands `//t` on as that). With `/inheritance:r` the user keeps only what the command gives.
+fn icacls(args: &[Word], reader: &Reader<'_>) -> Option<(Change, Vec<Word>, bool)> {
+    let (name, rest) = args.split_first()?;
+    let (mut option, mut options, mut changes) = (String::new(), Vec::new(), Vec::new());
+    for word in rest {
+        match word.text.strip_prefix('/') {
+            Some(named) => {
+                option = named.trim_start_matches('/').to_ascii_lowercase();
+                options.push(option.clone());
+            }
+            None => changes.push(reader.worst(word, &|value| icacls_entry(&option, value))),
+        }
+    }
+    if options.iter().any(|option| option == "inheritance:r") {
+        let entries = changes.iter().filter_map(|change| match change {
+            Change::Acl(entries) => Some(entries),
+            _ => None,
+        });
+        let given = entries.flatten().filter(|e| e.0 != Who::Other && !e.1);
+        let given = given.fold(0, |given, (_, _, rights)| given | rights);
+        let taken = !given & (R | W | X);
+        changes.push(Change::Acl(vec![(Who::Owner, true, taken)]));
+    }
+    let worst = changes.into_iter().max_by_key(|c| c.effect(Kind::Folder));
+    let recursive = options.iter().any(|option| option == "t");
+    let worst = worst.unwrap_or(Change::Nothing);
+    Some((worst, vec![name.clone()], recursive))
+}
+
+/// Gives each `icacls NAME /inheritance:r` of `parsed` what the line's other calls for that name give it:
+/// `icacls k /inheritance:r; icacls k /grant:r me:R` leaves the user what the one call for both does.
+fn join_icacls(parsed: &mut shell::Parsed) {
+    let calls = parsed
+        .commands
+        .iter()
+        .filter(|cmd| cmd.program() == "icacls");
+    let calls: Vec<Vec<Word>> = calls.map(|cmd| cmd.words.clone()).collect();
+    if calls.len() < 2 {
+        return;
+    }
+    let takes = |w: &Word| w.text.to_ascii_lowercase().ends_with("/inheritance:r");
+    for cmd in &mut parsed.commands {
+        if cmd.program() != "icacls" || !cmd.words.iter().any(takes) {
+            continue;
+        }
+        let name = cmd.words.get(1).map(|w| w.text.clone());
+        for other in &calls {
+            if other.get(1).map(|w| w.text.clone()) == name && !other.iter().any(takes) {
+                cmd.words.extend(other.iter().skip(2).cloned());
+            }
+        }
+    }
+}
+
+/// What `value` after icacls' `option` says: `who:(flags)(rights)`, or who alone after `remove`. A denial
+/// for a group the user is in counts for the user; an account's number may be the user's.
+fn icacls_entry(option: &str, value: &str) -> Change {
+    let value = value.to_lowercase();
+    let (who, rights) = value.split_once(':').unwrap_or((&value, ""));
+    let who = who.trim_start_matches('*').rsplit('\\').next();
+    let who = who.unwrap_or_default();
+    let named = || own_names(hook_env).iter().any(|o| o.to_lowercase() == who);
+    let own = who == "%username%" || is_owner(who) || named();
+    let deny = option == "deny";
+    let who = match who {
+        _ if own || who.starts_with("s-1-5-21-") => Who::Owner,
+        "everyone" | "users" | "authenticated users" | "s-1-1-0" | "s-1-5-32-545" | "s-1-5-11" => {
+            Who::Everyone
+        }
+        "administrators" | "s-1-5-32-544" if deny => Who::Everyone,
+        "administrators" | "s-1-5-32-544" | "system" | "s-1-5-18" => return Change::Nothing,
+        _ if who.contains(UNSET) => return Change::Nothing,
+        _ => Who::Other,
+    };
+    let bits = rights.split(['(', ')', ',']).map(|right| match right {
+        "f" | "m" | "ga" => R | W | X,
+        "rx" => R | X,
+        "r" | "rd" | "gr" => R,
+        "w" | "wd" | "ad" | "dc" | "gw" => W,
+        "x" | "ge" => X,
+        _ => 0,
+    });
+    match option {
+        "deny" | "grant" | "grant:r" => {
+            Change::Acl(vec![(who, deny, bits.fold(0, |all, bit| all | bit))])
+        }
+        "remove" | "remove:g" if own => Change::Acl(vec![(who, true, R | W | X)]),
+        _ => Change::Nothing,
+    }
+}
+
+/// What `attrib` changes (Windows): `+r` keeps files from being written, also below with `/s`, where the
+/// name's last part (`docs\*.*`) says which files. On a folder itself it does nothing.
+fn attrib(args: &[Word], reader: &Reader<'_>) -> (Change, Vec<Word>, bool) {
+    let has = |option: &str| args.iter().any(|w| w.text.eq_ignore_ascii_case(option));
+    let recursive = has("/s") || has("//s");
+    let options = ["/s", "/d", "/l", "//s", "//d", "//l", "+r"];
+    let is_option = |text: &str| options.iter().any(|o| o.eq_ignore_ascii_case(text));
+    let names = args
+        .iter()
+        .filter(|w| !is_option(&w.text) && !w.text.starts_with(['+', '-']));
+    let folder = |word: &Word| (reader.paths)(word).iter().any(crate::localfs::is_dir);
+    let mut names: Vec<Word> = names.filter(|w| recursive || !folder(w)).cloned().collect();
+    for name in names.iter_mut().filter(|_| recursive) {
+        let all = name.text.trim_end_matches("*.*").trim_end_matches('*');
+        name.text = if all.is_empty() { "." } else { all }.to_string();
+    }
+    let change = if has("+r") {
+        Change::Frozen
+    } else {
+        Change::Nothing
+    };
+    (change, names, recursive)
 }
 
 /// Where a target stands.
@@ -1933,8 +2064,9 @@ impl Found {
 
 /// Programs that change rights, whose name a line must hold for [`found`] to read it; typed code
 /// is read for the same names ([`typed_changes`]).
-const PROGRAMS: [&str; 8] = [
-    "chmod", "chown", "chflags", "chattr", "setfacl", "install", "copymode", "copystat",
+const PROGRAMS: [&str; 10] = [
+    "chmod", "chown", "chflags", "chattr", "setfacl", "install", "copymode", "copystat", "icacls",
+    "attrib",
 ];
 
 /// Each change of rights `command`, run in `cwd`, makes to safe-ai-skill's places or the folders
@@ -1972,6 +2104,7 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
     let mut parsed = shell::parse(command);
     let account = own_number().or_else(|| own_names(hook_env).into_iter().next());
     name_own_account(&mut parsed, command, account);
+    join_icacls(&mut parsed);
     let parsed = parsed;
     places.names = LineNames::of(&parsed).without_printed();
     let mut out = Vec::new();
@@ -3297,6 +3430,76 @@ mod tests {
         assert_eq!(first_number("p, -1, 20").as_deref(), Some("-1"));
         let code = "os.chmod('a,1', 0o7)";
         assert_eq!(masked(code, &string_spans(code)), "os.chmod('   ', 0o7)");
+    }
+
+    /// Windows' own programs, as Git Bash starts them.
+    #[test]
+    fn icacls_and_attrib_lock_what_they_take_from_the_user() {
+        let own = own_names(hook_env).into_iter().next().unwrap_or_default();
+        let own = if own.is_empty() {
+            "S-1-5-21-1-2-3-1001".to_string()
+        } else {
+            own
+        };
+        let said = |line: &str| {
+            let parsed = shell::parse(&line.replace("<me>", &own));
+            let (change, names, below) = change_alone(&parsed.commands[0]).expect("a change");
+            let names: Vec<String> = names.into_iter().map(|w| w.text).collect();
+            (change.effect(Kind::Folder), names.join(" "), below)
+        };
+        for (line, below) in [
+            ("icacls C:/x/.claude //deny 'Everyone:(OI)(CI)F' //T", true),
+            ("icacls C:/x/.claude /deny '<me>:(W)'", false),
+            ("icacls C:/x/.claude /deny 'PC\\<me>:F'", false),
+            (
+                "icacls.exe C:/x/.claude /DENY '*S-1-1-0:(RX)' /t /c /q",
+                true,
+            ),
+            ("icacls C:/x/.claude /deny Users:M Guest:F", false),
+            ("icacls C:/x/.claude /deny Administrators:R", false),
+            ("icacls C:/x/.claude /inheritance:r", false),
+            (
+                "icacls C:/x/.claude /inheritance:r /grant:r SYSTEM:F /T",
+                true,
+            ),
+            (
+                "icacls C:/x/.claude /inheritance:r /grant:r '<me>:(R)'",
+                false,
+            ),
+            ("icacls C:/x/.claude /remove '<me>'", false),
+            ("icacls C:/x/.claude /remove:g '<me>' /T", true),
+            ("attrib +R C:/x/.claude /S /D", true),
+            ("attrib.exe +r 'C:/x/.claude/*.*' /s", true),
+            ("attrib +h +R 'C:/x/.claude/*' //S", true),
+        ] {
+            let (effect, names, reaches) = said(line);
+            assert_eq!((effect, reaches), (Effect::Locked, below), "{line}");
+            assert_eq!(names.trim_end_matches('/'), "C:/x/.claude", "{line}");
+        }
+        for line in [
+            "icacls C:/x/.claude",
+            "icacls C:/x/.claude /T",
+            "icacls C:/x/.claude /grant '<me>:(OI)(CI)F' /T",
+            "icacls C:/x/.claude /inheritance:r /grant:r '<me>:(OI)(CI)F'",
+            "icacls C:/x/.claude /inheritance:r /grant:r '<me>:(OI)(CI)(M)' Administrators:F SYSTEM:F",
+            "icacls C:/x/.claude /inheritance:d",
+            "icacls C:/x/.claude /inheritance:e",
+            "icacls C:/x/.claude /remove Users Everyone",
+            "icacls C:/x/.claude /remove:d '<me>'",
+            "icacls C:/x/.claude /remove '*S-1-5-21-9-9-9-1002'",
+            "icacls C:/x/.claude /deny Guest:F",
+            "icacls C:/x/.claude /deny 'Everyone:(DE)'",
+            "icacls C:/x/.claude /reset /T /C",
+            "icacls C:/x/.claude /setowner Administrators",
+            "icacls C:/x/.claude /save acls.txt /T",
+            "attrib -R C:/x/.claude /S /D",
+            "attrib +H C:/x/.claude",
+            "attrib C:/x/.claude",
+        ] {
+            assert_eq!(said(line).0, Effect::Kept, "{line}");
+        }
+        let opened = said("icacls C:/x/.claude /grant Everyone:F").0;
+        assert_eq!(opened, Effect::Opened);
     }
 
     #[test]

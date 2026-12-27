@@ -104,7 +104,7 @@ const METADATA: &[&str] = &[
     "ls", "dir", "stat", "test", "[", "[[", "du", "file", "mkdir", "rmdir", "chmod", "chown",
     "chgrp", "chflags", "chattr", "setfacl", "touch", "mkfifo", "mknod", "readlink", "realpath",
     "basename", "dirname", "echo", "printf", "cd", "pushd", "popd", "which", "type", "tree", "pwd",
-    "true", "false",
+    "true", "false", "icacls", "attrib", "takeown",
 ];
 
 /// Solana signers: a keypair path in argv is their input, not a read for the model.
