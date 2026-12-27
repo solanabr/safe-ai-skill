@@ -74,6 +74,18 @@ fn a_settings_file_with_no_rules_goes_silently() {
     w.assert_silent(&calls(TAKES));
 }
 
+/// The settings of this session count, not those of another project below, which no session reads here.
+#[test]
+fn the_settings_of_a_project_below_are_no_question() {
+    let w = world("finders-below", NO_RULES);
+    let below = w.proj.join("packages/app/.claude");
+    std::fs::create_dir_all(&below).unwrap();
+    let hook =
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"./check.sh"}]}]}}"#;
+    std::fs::write(below.join("settings.json"), hook).unwrap();
+    w.assert_silent(&calls(&["find . -name '*.json' -delete"]));
+}
+
 #[test]
 fn what_a_finder_leaves_out_or_only_reads_is_no_question() {
     let w = world("finders-stay", RULES);

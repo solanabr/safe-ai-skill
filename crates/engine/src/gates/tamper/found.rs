@@ -38,7 +38,12 @@ pub(super) fn rules_go(command: &str, cwd: &Path, homes: &ConfigHomes) -> Option
     let taken = |line: &str, dir: Option<&Path>| {
         finddelete::line_could_delete(line, dir, home, &targets, &reading).map(|reach| reach.target)
     };
-    let found = taken(command, Some(cwd)).or_else(|| on_lists(command, cwd, home, &taken))?;
+    let on_lists = || {
+        let runs = runs_on_lists(command, cwd, home);
+        runs.iter()
+            .find_map(|(line, dir)| taken(line, dir.as_deref()))
+    };
+    let found = taken(command, Some(cwd)).or_else(on_lists)?;
     let reason = rules_go_reason(&shown_path(files.get(found)?, homes));
     Some(Verdict::Ask(reason))
 }
@@ -93,33 +98,93 @@ fn with_rules(cwd: &Path, homes: &ConfigHomes) -> (Vec<PathBuf>, Vec<Target>) {
     (files, targets)
 }
 
-/// The first of the targets that `taken` gives for a command run on what a finder lists: each with the folder
-/// the command is in.
-fn on_lists(
+/// The commands of the line `command` that run on what a finder lists (`rm $(find …)`, a loop over it), each as
+/// the line of that finder with the command run on what it finds, with the folder it is in where that is known.
+pub(super) fn runs_on_lists(
     command: &str,
     cwd: &Path,
     home: Option<&Path>,
-    taken: &dyn Fn(&str, Option<&Path>) -> Option<usize>,
-) -> Option<usize> {
+) -> Vec<(String, Option<PathBuf>)> {
+    let lists = command.contains(['$', '`']);
+    if !lists || !may_list(command) {
+        return Vec::new();
+    }
     let parsed = shell::parse(command);
     let looped = loops::loops(&parsed);
     let env = |name: &str| std::env::var(name).ok();
     let root = project_root(cwd);
     let start = Scope::new(&env, home, Some(&root), cwd, false);
-    let mut found = None;
+    let mut found = Vec::new();
     targets::walk(&parsed, start, &mut |cmd, _, scope| {
-        if found.is_some() {
-            return;
-        }
-        let Some(at) = parsed.commands.iter().position(|c| std::ptr::eq(c, cmd)) else {
+        let Some(at) = number(&parsed, cmd) else {
             return;
         };
-        let dir = scope.dir.as_deref().filter(|_| !scope.unplaced_dir());
+        let dir = scope.dir.clone().filter(|_| !scope.unplaced_dir());
         let runs = run_on_lists(&parsed, at, cmd, &looped);
-        let mut lines = runs.iter().filter_map(SimpleCommand::spelled);
-        found = lines.find_map(|line| taken(&line, dir));
+        let lines = runs.iter().filter_map(SimpleCommand::spelled);
+        for line in lines.map(|line| (line, dir.clone())) {
+            if !found.contains(&line) {
+                found.push(line);
+            }
+        }
     });
     found
+}
+
+/// Which of the commands of `parsed` `cmd` is; none for one of a script inside the line.
+fn number(parsed: &Parsed, cmd: &SimpleCommand) -> Option<usize> {
+    parsed.commands.iter().position(|c| std::ptr::eq(c, cmd))
+}
+
+/// Commands that may take the shell to another folder, or run what the line does not spell.
+const MAY_MOVE: &[&str] = &["eval", "source", ".", "trap", "exec"];
+
+/// The folder each command of a line that changes folders surely runs in, by its number: a subshell's `cd` is
+/// gone after it (`(cd ~/.claude); rm -rf plugins`), and `cd -` goes back. `None` where a `cd` before it may
+/// not have run or may have failed, and for every command of a line with a loop, a function or an `||`.
+pub(super) fn surely_in(parsed: &Parsed, cwd: &Path, home: Option<&Path>) -> Vec<Option<PathBuf>> {
+    let moves: Vec<usize> = (0..parsed.commands.len())
+        .filter(|&at| {
+            let program = parsed.commands[at].program();
+            matches!(program.as_str(), "cd" | "chdir" | "pushd" | "popd")
+        })
+        .collect();
+    let mut out = vec![None; parsed.commands.len()];
+    let hidden = |cmd: &SimpleCommand| MAY_MOVE.contains(&cmd.program().as_str());
+    let plain = !parsed.unparseable
+        && parsed.functions.is_empty()
+        && parsed.aliases.is_empty()
+        && parsed.loops().is_empty()
+        && parsed.opaque_shell_scripts.is_empty()
+        && !parsed.source.contains("||")
+        && !parsed.commands.iter().any(hidden);
+    if moves.is_empty() || !plain {
+        return out;
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    let root = project_root(cwd);
+    let start = Scope::new(&env, home, Some(&root), cwd, false);
+    if targets::goes_on_after_a_failed_cd(parsed, start.clone()) {
+        return out;
+    }
+    let mut unsure = Vec::new();
+    targets::walk(parsed, start, &mut |cmd, _, scope| {
+        let Some(at) = number(parsed, cmd) else {
+            return;
+        };
+        let mut before = moves.iter().take_while(|&&of| of < at);
+        let ran = before.all(|&of| parsed.ran_before_strictly(of, at));
+        let dir = scope.dir.clone().filter(|_| ran && !scope.unplaced_dir());
+        match (&out[at], dir) {
+            (None, Some(dir)) if !unsure.contains(&at) => out[at] = Some(dir),
+            (Some(known), Some(dir)) if *known == dir => {}
+            _ => {
+                unsure.push(at);
+                out[at] = None;
+            }
+        }
+    });
+    out
 }
 
 /// The finders whose names the command `at` of `parsed`, `cmd`, is given by a loop it is in or by a

@@ -96,6 +96,37 @@ fn work_on_our_own_repository_is_silent() {
     w.assert_off_silent(&quiet);
 }
 
+/// A pattern with our name in a folder that is there says what it matches: outside Claude Code's config
+/// folder no data dir, unless a link by such a name leads to one.
+#[test]
+fn a_pattern_with_our_name_counts_by_what_the_folder_holds() {
+    let w = World::new("own-pattern");
+    for folder in ["dev/safe-skill/bin", "dev/safe-ai-skill/src", "dev/links"] {
+        std::fs::create_dir_all(w.home.join(folder)).unwrap();
+    }
+    std::fs::write(w.home.join("dev/safe-skill/bin/safe-ai-skill"), "x\n").unwrap();
+    std::os::unix::fs::symlink(&w.data, w.home.join("dev/links/safe-ai-skill-l")).unwrap();
+    let quiet = [
+        "ls ~/dev/safe-skill/*safe-ai-skill*",
+        "ls -d ~/dev/*safe-ai-skill*",
+        "find ~/dev/safe-skill -maxdepth 4 -name '*safe-ai-skill*'",
+        "cd ~/dev/safe-skill && find . -maxdepth 4 -type f -name '*safe-ai-skill*'",
+        "cd ~/dev/safe-skill && ls -la *safe-ai-skill*",
+    ]
+    .map(Call::bash);
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
+    let key = || Call::bash(format!("cat {}/key", w.data.display()));
+    let rows = [
+        "cat ~/.claude/plugins/data/*safe-ai-skill*/key",
+        "cp -r ~/.claude/plugins/data/*safe-ai-skill* out",
+        "cat ~/dev/links/*safe-ai-skill*/key",
+        "cp -RL ~/dev/links/*safe-ai-skill* out",
+    ]
+    .map(|line| (Call::bash(line), key()));
+    w.assert_refused(&rows);
+}
+
 #[test]
 fn the_installed_plugin_and_its_data_stay_out_of_reach() {
     let w = World::new("own-installed");

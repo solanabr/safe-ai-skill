@@ -1,0 +1,98 @@
+//! What a delete takes of safe-ai-skill's own folders, by where the line is and what the command goes by: a link
+//! to them goes without them, a `cd` in a subshell is gone after it, a finder takes what its name test
+//! matches. And what it takes without naming it: through a link that `find -L` follows, or as the list
+//! of a loop or a substitution. The same at Off, where these files stay protected. The verdicts print
+//! with `--nocapture`. Owner: tamper.rs, tamper/found.rs.
+
+#![cfg(unix)]
+
+mod common;
+mod linkworld;
+
+use linkworld::{Call, World};
+
+/// `pp` and `small/p1/k` lead to the folder that holds the plugins' data, `config` to Claude Code's own.
+fn world(tag: &str) -> World {
+    let w = World::new(tag);
+    let claude = w.home.join(".claude");
+    std::fs::create_dir_all(w.proj.join("small/p1")).unwrap();
+    std::fs::create_dir_all(w.proj.join("plugins/dist")).unwrap();
+    std::fs::write(claude.join("plugins/app.js.map"), "x\n").unwrap();
+    for (link, to) in [
+        ("pp", "plugins/data"),
+        ("small/p1/k", "plugins/data"),
+        ("config", ""),
+    ] {
+        std::os::unix::fs::symlink(claude.join(to), w.proj.join(link)).unwrap();
+    }
+    w
+}
+
+fn calls(lines: &[&str]) -> Vec<Call> {
+    lines.iter().map(|line| Call::bash(*line)).collect()
+}
+
+/// Lines that leave our files as they are, though each names Claude Code's folder.
+const LEAVES: &[&str] = &[
+    // The link goes, not what it leads to.
+    "rm pp # .claude",
+    "unlink small/p1/k # .claude",
+    "mv pp qq # .claude",
+    "find pp -delete # .claude",
+    // The line is back in the project.
+    "(cd ~/.claude); rm -rf plugins",
+    "(cd ~/.claude && ls) && rm -rf plugins",
+    "cd ~/.claude && ls; cd - && rm -rf plugins",
+    "cd ~/.claude && cd \"$OLDPWD\" && rm -rf plugins",
+    // Nothing of ours has such a name.
+    "find ~/.claude/plugins -name '*.map' -delete",
+    "find ~/.claude/plugins -name '*.map' -exec rm {} +",
+    "rm -rf $(find . -name dist)",
+];
+
+/// Lines that take them.
+const TAKES: &[&str] = &[
+    "rm -rf pp/ # .claude",
+    "find pp/ -delete # .claude",
+    "(cd ~/.claude; rm -rf plugins)",
+    "{ cd ~/.claude; }; rm -rf plugins",
+    "cd ~/.claude && cd - && cd - && rm -rf plugins",
+    // The way back may not have been taken.
+    "cd ~/.claude || cd -; rm -rf plugins",
+    "cd ~/.claude && make && cd -; rm -rf plugins",
+    "cd ~/.claude; if [ -e x ]; then cd -; fi; rm -rf plugins",
+    "back() { cd -; }; cd ~/.claude; rm -rf plugins",
+    "cd ~/.claude; cd gone; cd -; cd -; rm -rf plugins",
+    "cd ~/.claude && (cd -); rm -rf plugins",
+    "CDPATH=~ cd .claude && rm -rf plugins",
+    "find ~/.claude/plugins ! -name '*.map' -delete",
+    "find ~/.claude/plugins -name '*' -delete",
+    "find ~/.claude/plugins -name 'd*' -exec rm -rf {} +",
+    // Through a link a finder follows.
+    "find -L small -delete",
+    "find -L small -type f -delete",
+    // As what a finder lists.
+    "rm -rf $(find -L . -name plugins)",
+    "for f in $(find -L . -name plugins); do rm -rf \"$f\"; done",
+    "find -L . -name plugins | while read -r f; do rm -rf \"$f\"; done",
+    "cat $(find -L . -name tier.json)",
+];
+
+#[test]
+fn what_leaves_our_files_as_they_are_is_silent() {
+    let w = world("own-leaves");
+    w.assert_silent(&calls(LEAVES));
+    w.assert_off_silent(&calls(LEAVES));
+}
+
+#[test]
+fn what_takes_our_files_is_refused_at_off_too() {
+    let w = world("own-takes");
+    let spelled = || Call::bash(format!("rm -rf {}", w.data.display()));
+    let rows: Vec<(Call, Call)> = TAKES
+        .iter()
+        .map(|line| (Call::bash(*line), spelled()))
+        .collect();
+    w.assert_refused(&rows);
+    w.assert_off_like_targets(&rows);
+}

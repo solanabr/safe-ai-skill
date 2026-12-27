@@ -2269,9 +2269,38 @@ fn find_deletes_own(
         unfinished: Some(unfinished),
         ..finddelete::Reading::worst()
     };
-    let deletes = finddelete::line_could_delete(command, cwd, home, &targets, &reading);
+    // The line, and each command of it that runs on what a finder lists, as that finder running it.
+    let mut lines = vec![(command.to_string(), cwd.map(Path::to_path_buf))];
+    lines.extend(
+        cwd.into_iter()
+            .flat_map(|cwd| found::runs_on_lists(command, cwd, home)),
+    );
+    // With no test that picks files, a finder takes ours along from the folders above them too: one inside
+    // Claude Code's config folder that it gets to through a link (`find -L small -delete`).
+    let above = roots.iter().enumerate().flat_map(|(at, (root, _))| {
+        let folders = root.ancestors().skip(1);
+        let folders = folders.take_while(|folder| near_own(folder, protected));
+        folders.map(move |folder| (at, root, folder.to_path_buf()))
+    });
+    let (mut kinds, mut all): (Vec<usize>, Vec<_>) = targets.iter().cloned().enumerate().unzip();
+    for (at, root, folder) in above {
+        let Ok(way) = root.strip_prefix(&folder) else {
+            continue;
+        };
+        let files = targets[at].files.iter();
+        let files = files.map(|file| way.join(file).to_string_lossy().into_owned());
+        kinds.push(at);
+        all.push(finddelete::Target {
+            root: folder.clone(),
+            whole: false,
+            files: files.collect(),
+        });
+    }
+    let deletes = lines.iter().find_map(|(line, dir)| {
+        finddelete::line_could_delete(line, dir.as_deref(), home, &all, &reading)
+    });
     if let Some(reach) = deletes {
-        let kind = roots.get(reach.target)?.1;
+        let kind = roots.get(*kinds.get(reach.target)?)?.1;
         return Some(find_reason(&reach.start, kind, "deletes"));
     }
     // One that reads them, at tier Off too: `find ~ -name key -exec cat {} \;`, `| xargs cat`.
@@ -2283,7 +2312,9 @@ fn find_deletes_own(
             above: named.then_some(&ours),
             ..reading
         };
-        let reach = finddelete::line_could_read(command, cwd, home, &targets, &reading)?;
+        let reach = lines.iter().find_map(|(line, dir)| {
+            finddelete::line_could_read(line, dir.as_deref(), home, &targets, &reading)
+        })?;
         let kind = roots.get(*at.get(reach.target)?)?.1;
         Some(find_reason(&reach.start, kind, "runs a program on"))
     };
@@ -5500,7 +5531,8 @@ fn protected_kind(word: &str, protected: &Protected, names: Names) -> Option<Kin
     let named = names != Names::Off
         && outside_root
             .iter()
-            .any(|c| is_data_dir_name(c, protected, names == Names::All));
+            .any(|c| is_data_dir_name(c, protected, names == Names::All))
+        && !matches_none_there(&comps, protected, names);
     let data_dir = DATA_DIR_VARS.iter().any(|var| word.contains(var))
         || named
         || after_pair(&comps, "plugins", "data")
@@ -5526,6 +5558,39 @@ fn protected_kind(word: &str, protected: &Protected, names: Names) -> Option<Kin
     });
     project_state.then_some(Kind::ProjectState)
 }
+
+/// Whether the path `comps` ends in a pattern that may spell a data dir's name, in a folder that is there,
+/// outside Claude Code's config folder, and holds none: `~/dev/safe-skill/*safe-ai-skill*`. A link by such
+/// a name may lead to one.
+fn matches_none_there(comps: &[&str], protected: &Protected, names: Names) -> bool {
+    let Some((last, folders)) = comps.split_last() else {
+        return false;
+    };
+    let data_dir = |name: &str| is_data_dir_name(name, protected, true);
+    let own = |c: &str| is_data_dir_name(c, protected, names == Names::All);
+    let spelled = !folders.iter().any(|c| c.contains(GLOB) || own(c));
+    let folder = PathBuf::from(folders.join("/"));
+    if !last.contains(GLOB) || !spelled || !folder.is_absolute() || near_own(&folder, protected) {
+        return false;
+    }
+    let Ok(entries) = crate::localfs::read_dir(&folder) else {
+        return false;
+    };
+    let mut entries = entries.take(MAX_BESIDE + 1);
+    let mut seen = 0;
+    let none = entries.all(|entry| {
+        seen += 1;
+        entry.is_ok_and(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            !could_be(last, &name) || !(link || data_dir(&name))
+        })
+    });
+    none && seen <= MAX_BESIDE
+}
+
+/// Most entries of a folder that a pattern is compared with ([`matches_none_there`]).
+const MAX_BESIDE: usize = 2048;
 
 /// Path component `c` as the shell matches it: a run of `*` in a longer component is one `*`
 /// (`**docs` is `*docs`, in bash and in zsh); a component of `*` alone stays as it is.
@@ -6910,7 +6975,18 @@ fn surface_targets(
             }
             continue;
         }
-        out.extend(surface_of(path, cwd, homes));
+        let own = match touch.taken(path) {
+            Some(link) => {
+                let given = surface(&key, cwd, homes);
+                given.or_else(|| surface(&normalize_path(&link.to_string_lossy()), cwd, homes))
+            }
+            None => surface_of(path, cwd, homes),
+        };
+        // A finder takes its start by the start's own name too: `find ~/.claude/plugins -name '*.map'
+        // -delete` leaves that folder.
+        let base = key.trim_end_matches('/').rsplit('/').next();
+        let stays = matches!(touch.op, Op::Find(_)) && !named(base.unwrap_or_default());
+        out.extend(own.filter(|s| *s != Surface::PluginFolders || !stays));
         if delete {
             let prefix = format!("{}/", key.trim_end_matches('/'));
             for k in known {
@@ -8816,6 +8892,25 @@ impl Places {
         self.may_link || crate::localfs::lookups_spent()
     }
 
+    /// [`Places::resolve`] and [`Places::where_now`] of `raw` for a command that runs in `folder`.
+    fn resolve_in(
+        &mut self,
+        folder: &Path,
+        raw: &str,
+        homes: &ConfigHomes,
+    ) -> (Vec<PathBuf>, Option<PathBuf>) {
+        let mut known = vec![lexical_path(folder)];
+        known.extend(crate::localfs::canonicalize(folder).ok());
+        known.dedup();
+        let known = std::mem::replace(&mut self.known, known);
+        let here = self.here.replace(lexical_path(folder));
+        let unknown = std::mem::replace(&mut self.unknown, false);
+        let anywhere = std::mem::replace(&mut self.anywhere, false);
+        let found = (self.resolve(raw, homes), self.where_now(raw, homes));
+        (self.known, self.here, self.unknown, self.anywhere) = (known, here, unknown, anywhere);
+        found
+    }
+
     /// Whether `raw` names a variable the line gives several values.
     fn is_listed(&self, raw: &str) -> bool {
         raw.contains('$')
@@ -9049,12 +9144,24 @@ struct Touch {
     paths: Vec<PathBuf>,
     /// The one of `paths` it is when every `cd` before it worked.
     here: Option<PathBuf>,
+    /// A link at the end of the path is what goes, not what it leads to ([`unentered_words`]).
+    itself: bool,
     /// Found quoted in interpreter code, not shown to be written.
     inferred: bool,
     /// The written text may come from outside the line ([`writes_unseen_text`]).
     unseen: bool,
     /// The write keeps what the file holds: a `>>` alone in its command, or `tee -a`.
     appends: bool,
+}
+
+impl Touch {
+    /// `path`, one of this touch's, as what the command takes: where the link it is stands, by its own name,
+    /// when that goes and not what it leads to.
+    fn taken(&self, path: &Path) -> Option<PathBuf> {
+        let link = crate::localfs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        let folder = path.parent().filter(|_| self.itself && link)?;
+        Some(resolve_existing(folder)?.join(path.file_name()?))
+    }
 }
 
 /// `raw` with `$NAME` / `${NAME}` replaced from `vars` (the last entry for a name wins); `None`
@@ -9956,6 +10063,7 @@ fn decide_line_writes(
     let holds = |to: &Path| claude().chain(&surfaces).any(|path| path.starts_with(to));
     let mut budget = MAX_LINE_EXPANSIONS;
     let looped = found::may_list(command).then(|| loops::loops(parsed));
+    let surely_in = found::surely_in(parsed, cwd, homes.home.as_deref());
     // Git takes another repository, work tree or index only through these names, on the line or in
     // the hook's own environment; `GIT_AUTHOR_NAME=x git stash` moves nothing.
     let on_line = |name: &str| {
@@ -10003,6 +10111,7 @@ fn decide_line_writes(
             let mut paths = places.resolve(&raw, homes);
             paths.retain(guards);
             touches.push(Touch {
+                itself: false,
                 glob: false,
                 paths,
                 here: places.where_now(&raw, homes),
@@ -10015,6 +10124,7 @@ fn decide_line_writes(
         }
         let stdin = texts.stdin.get(at).and_then(Stdin::text);
         let feeds = finddelete::feeds_deleter(parsed, at);
+        let itself = unentered_words(&cmd);
         let mut found = command_touches(&cmd, stdin, feeds);
         // What stands only for names that finders list is theirs to answer for.
         if let Some(looped) = &looped {
@@ -10027,11 +10137,22 @@ fn decide_line_writes(
             );
         }
         for (word, op) in found {
-            let paths = places.resolve(&word.text, homes);
+            // A delete by a relative path counts only where the line surely is.
+            let relative = !word.text.starts_with(['/', '~', '$', '`']);
+            let goes = matches!(op, Op::Delete | Op::Find(_));
+            let folder = surely_in.get(at).and_then(Option::as_deref);
+            let (paths, here) = match folder.filter(|_| goes && relative) {
+                Some(folder) => places.resolve_in(folder, &word.text, homes),
+                None => (
+                    places.resolve(&word.text, homes),
+                    places.where_now(&word.text, homes),
+                ),
+            };
             let listed = |p: &PathBuf| p.to_string_lossy().contains(['*', '?', '[']);
             let appends = matches!(op, Op::Write(Content::Appended(_)));
             touches.push(Touch {
-                here: places.where_now(&word.text, homes),
+                here,
+                itself: goes && itself.contains(&word.text),
                 glob: (word.splits && word.text.contains(['*', '?', '[']))
                     || (word.text.contains('$') && paths.iter().any(listed)),
                 paths,
@@ -10047,6 +10168,7 @@ fn decide_line_writes(
         // zsh writes every file a brace group names.
         for file in expand_braces(&file) {
             touches.push(Touch {
+                itself: false,
                 paths: places.resolve(&file, homes),
                 here: places.where_now(&file, homes),
                 glob: file.contains(['*', '?', '[']),
@@ -10088,6 +10210,7 @@ fn decide_line_writes(
                 continue;
             }
             touches.push(Touch {
+                itself: false,
                 paths: places.resolve(raw, homes),
                 here: places.where_now(raw, homes),
                 glob: false,
@@ -10160,6 +10283,7 @@ fn decide_line_writes(
         for path in claude().chain(&surfaces) {
             if let Some(file) = copy.brings(path, &there) {
                 touches.push(Touch {
+                    itself: false,
                     glob: false,
                     raw: shown_path(path, homes),
                     paths: vec![path.clone()],
@@ -11170,6 +11294,7 @@ fn stash_touches(
             Stashed::Goes | Stashed::Unknown => Op::Delete,
         };
         out.push(Touch {
+            itself: false,
             glob: false,
             here: Some(file.clone()),
             raw: file.to_string_lossy().into_owned(),
@@ -11400,6 +11525,7 @@ fn restore_touches(
             Restored::Unknown => Op::Write(Content::Unknown),
         };
         out.push(Touch {
+            itself: false,
             glob: false,
             here: Some(file.clone()),
             raw: file.to_string_lossy().into_owned(),
@@ -11599,7 +11725,12 @@ fn touch_targets(
             }
             continue;
         }
-        if let Some(kind) = classify_path(path, homes).filter(|_| named(&base(&key))) {
+        let kind = match touch.taken(path) {
+            Some(link) => classify(&key, homes)
+                .or_else(|| classify(&normalize_path(&link.to_string_lossy()), homes)),
+            None => classify_path(path, homes),
+        };
+        if let Some(kind) = kind.filter(|_| named(&base(&key))) {
             out.push((path.clone(), kind));
         }
         if delete {
