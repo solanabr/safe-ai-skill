@@ -280,12 +280,13 @@ fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
     walk(&parsed, cwd, &mut |cmd, streams, scope| {
         follow_copies(cmd, streams, scope, dots, &mut copies);
         let words: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+        let dir = scope.dir.as_deref().unwrap_or(cwd);
         let found = match cmd.program().as_str() {
             "scp" => scp(&words),
             "rsync" => rsync(&words, scope.dir.as_deref().unwrap_or(cwd)),
             "lftp" => lftp(&words),
-            program if stores::sent(program, &words).is_some() => {
-                stores::sent(program, &words).into_iter().collect()
+            program if stores::sent(program, &words, dir).is_some() => {
+                stores::sent(program, &words, dir).into_iter().collect()
             }
             _ => {
                 let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
@@ -505,7 +506,7 @@ fn rsync(words: &[&str], cwd: &Path) -> Vec<Sent> {
 }
 
 /// The patterns of an exclude file: one a line, without blanks and comments.
-fn read_patterns(cwd: &Path, file: &str) -> Option<Vec<String>> {
+pub(super) fn read_patterns(cwd: &Path, file: &str) -> Option<Vec<String>> {
     const MOST: u64 = 64 * 1024;
     let path = cwd.join(secrets::expand_tilde(file));
     let meta = crate::localfs::metadata(&path).ok()?;

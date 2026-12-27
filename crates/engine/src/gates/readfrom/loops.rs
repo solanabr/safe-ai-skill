@@ -418,15 +418,6 @@ pub(crate) fn shown(word: &Word, renames: &dyn Fn(&str) -> bool) -> Option<Vec<I
     Some(items.into_iter().map(with_rest).collect())
 }
 
-/// [`shown`] where that is only names.
-pub(crate) fn names_shown(word: &Word, renames: &dyn Fn(&str) -> bool) -> Option<Vec<Word>> {
-    let name = |item| match item {
-        Item::Name(name) => Some(name),
-        _ => None,
-    };
-    shown(word, renames)?.into_iter().map(name).collect()
-}
-
 /// All that `first` prints past the commands `picks`: `None` where the line does not show it.
 fn all_printed(first: &SimpleCommand, picks: &[&SimpleCommand]) -> Option<Vec<Item>> {
     let args = first.words.get(1..).unwrap_or_default();

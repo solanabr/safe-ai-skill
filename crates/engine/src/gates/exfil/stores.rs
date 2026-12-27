@@ -2,7 +2,8 @@
 //! cp|mv|rsync` and `rclone copy|sync|move`, each with what its own filters take and leave out. What is
 //! in it is looked at as for `scp -r` ([`super::folders`]).
 
-use super::{folders::Sent, parse_url, positionals};
+use super::folders::{read_patterns, Sent};
+use super::{parse_url, positionals};
 use crate::gates::{copyargs, envread};
 use std::path::Path;
 
@@ -142,9 +143,9 @@ fn gcloud(words: &[&str]) -> Option<Sent> {
     }
 }
 
-/// `rclone copy|sync|move SRC remote:path`: the first filter that fits decides, and with `--include`
-/// nothing else goes along.
-fn rclone(words: &[&str]) -> Option<Sent> {
+/// `rclone copy|sync|move SRC remote:path`, run in `dir`: the first filter that fits decides, and with
+/// `--include` or a list of files nothing else goes along. The files with its filters are read.
+fn rclone(words: &[&str], dir: &Path) -> Option<Sent> {
     let mut filters = Vec::new();
     let mut only = false;
     let values = &[
@@ -180,11 +181,17 @@ fn rclone(words: &[&str]) -> Option<Sent> {
                 only = true;
                 filters.push(Filter::of(true, value, false));
             }
-            "-f" | "--filter" => match value.split_once(' ') {
-                Some(("-", pattern)) => filters.push(Filter::of(false, pattern, false)),
-                Some(("+", pattern)) => filters.push(Filter::of(true, pattern, false)),
-                _ => {}
-            },
+            "-f" | "--filter" => filters.extend(rule(value)),
+            "--exclude-from" | "--include-from" | "--filter-from" | "--files-from" => {
+                let lines = read_patterns(dir, value).unwrap_or_default();
+                only |= !lines.is_empty() && matches!(flag, "--include-from" | "--files-from");
+                filters.extend(lines.iter().filter_map(|line| match flag {
+                    "--exclude-from" => Some(Filter::of(false, line, false)),
+                    "--include-from" => Some(Filter::of(true, line, false)),
+                    "--files-from" => Some(Filter::of(true, line, true)),
+                    _ => rule(line),
+                }));
+            }
             _ => {}
         }
     });
@@ -196,6 +203,15 @@ fn rclone(words: &[&str]) -> Option<Sent> {
         ["copy" | "sync" | "move" | "copyto" | "moveto" | "bisync", from, to] => {
             to_store(&[from], to, filters)
         }
+        _ => None,
+    }
+}
+
+/// A filter rule of rclone's: `- .env`, `+ *.html`.
+fn rule(text: &str) -> Option<Filter> {
+    match text.split_once(' ') {
+        Some(("-", pattern)) => Some(Filter::of(false, pattern.trim(), false)),
+        Some(("+", pattern)) => Some(Filter::of(true, pattern.trim(), false)),
         _ => None,
     }
 }
@@ -237,13 +253,13 @@ fn left_out_by(text: &str) -> Vec<Filter> {
         .collect()
 }
 
-/// What `program` with `words` sends to a cloud store.
-pub(super) fn sent(program: &str, words: &[&str]) -> Option<Sent> {
+/// What `program` with `words`, run in `dir`, sends to a cloud store.
+pub(super) fn sent(program: &str, words: &[&str], dir: &Path) -> Option<Sent> {
     match program {
         "aws" => aws(words),
         "gsutil" => gsutil(words),
         "gcloud" => gcloud(words),
-        "rclone" => rclone(words),
+        "rclone" => rclone(words, dir),
         _ => None,
     }
 }
@@ -260,7 +276,7 @@ mod tests {
             .iter()
             .map(|w| w.text.as_str())
             .collect();
-        let sent = sent(words[0], &words[1..])?;
+        let sent = sent(words[0], &words[1..], Path::new("/nonexistent-folders"))?;
         let take = |below: &str| take(&sent.filters, Path::new(below));
         Some((take(".env"), take("app/.env")))
     }

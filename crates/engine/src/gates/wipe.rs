@@ -68,7 +68,7 @@ use crate::gates::readfrom::loops::{self, Item, Turn};
 use crate::gates::secretpath;
 use crate::gates::secretpath::Made;
 use crate::gates::targets::{self, Scope, Text};
-use crate::gates::unknowns::LineNames;
+use crate::gates::unknowns::{LineNames, UNSET};
 use crate::headless::{self, Unattended};
 use crate::io::Decision;
 use crate::lists::{self, CredClass};
@@ -562,7 +562,12 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, Optio
     }
     places.made = targets::may_make_links(&parsed).then(|| Made::of(&parsed, &session.cwd));
     let makes = |cmd: &SimpleCommand| cmd.program() == "mkdir";
-    if parsed.commands.iter().any(makes) {
+    // An argument (`$1`, `${2}`) may be what the line gives a function of its own.
+    let digit = |at: Option<&u8>| at.is_some_and(u8::is_ascii_digit);
+    let mut texts = command.as_bytes().windows(3);
+    let argument =
+        texts.any(|t| t[0] == b'$' && (digit(t.get(1)) || (t[1] == b'{' && digit(t.get(2)))));
+    if argument || parsed.commands.iter().any(makes) {
         places.names = LineNames::of(&parsed);
     }
     let looped = loops::loops(&parsed);
@@ -1123,7 +1128,7 @@ impl Places {
         // there, dot names included: `~/$(cat n.txt)` may be `~/.ssh`.
         let any_name = texts.is_empty();
         if any_name {
-            texts = any_name_texts(word, scope);
+            texts = self.any_names(word, scope);
         }
         if follows {
             for text in texts.iter_mut().filter(|t| !t.text.ends_with('/')) {
@@ -1137,6 +1142,29 @@ impl Places {
             Some(Hit { any_name, ..hit })
         });
         hits.min_by_key(Hit::rank)
+    }
+
+    /// [`any_name_texts`], but for a path that starts at `/` only because nothing sets its first variable:
+    /// there a later one is empty too, as in [`readings_of`]. `"$OUT/b$1"` is not `/bin`.
+    fn any_names(&self, word: &Word, scope: &Scope) -> Vec<Text> {
+        let mut texts = any_name_texts(word, scope);
+        if !texts.iter().any(|text| text.rooted_by_nothing) {
+            return texts;
+        }
+        let known = |spelled: &str| secretpath::known_in(scope, spelled);
+        let Some(read) = self.names.unset_parts(&word.text, &known) else {
+            return texts;
+        };
+        texts.retain(|text| !text.rooted_by_nothing || !starts_a_name(&text.text));
+        texts.extend(read.iter().map(|read| {
+            let text = read.replace(UNSET, "");
+            Text {
+                pattern: word.splits && targets::is_pattern(&text),
+                text,
+                ..Text::default()
+            }
+        }));
+        texts
     }
 
     /// The folder that `word` names in one the line spells out by a name that a command prints: where
@@ -1872,6 +1900,13 @@ fn starred(part: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a part of the path `text` is a pattern with the start of a name in it (`/b*`), not one for any
+/// name (`/*`, `/.[!.]*`).
+pub(crate) fn starts_a_name(text: &str) -> bool {
+    let mut parts = text.split('/');
+    parts.any(|part| targets::is_pattern(part) && part.contains(char::is_alphanumeric))
 }
 
 /// The texts `word` stands for when a part of it after the first holds an expansion the hook cannot
@@ -3527,7 +3562,7 @@ fn rsync(args: &[Word], scope: &Scope, places: &Places) -> Option<Hit> {
     // A destination the hook cannot work out reads as each name its parts may give.
     let mut texts = readings_of(&whole, scope);
     if texts.is_empty() {
-        texts = any_name_texts(&whole, scope);
+        texts = places.any_names(&whole, scope);
     }
     let texts = texts.into_iter().map(|text| Text {
         text: format!("{}/", text.text.trim_end_matches('/')),

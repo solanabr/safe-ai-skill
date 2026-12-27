@@ -57,7 +57,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::finddelete::{self, Finder, Pick};
-use crate::gates::readfrom::loops;
+use crate::gates::readfrom::loops::{self, Item};
 use crate::gates::unknowns::{LineNames, UNSET};
 use crate::gates::{codeuse, secretpath, targets, wipe};
 use crate::localfs::Landing;
@@ -1088,6 +1088,10 @@ struct Places {
     session: Option<wipe::Session>,
     /// What the line sets, for the parts of a word that name nothing by themselves.
     names: LineNames,
+    /// The links the line has made by the command that is judged.
+    made: std::cell::RefCell<secretpath::Made>,
+    /// The links that are there or in an archive and that the line takes along, each where it leads.
+    taken: targets::LineLinks,
 }
 
 /// `path` where its links lead, or as given where it is not there. In one form: on Windows a resolved path
@@ -1325,9 +1329,26 @@ impl Places {
             read.is_some_and(|read| read.iter().all(|text| text.starts_with(UNSET)))
         };
         if !(quiet && unseen()) {
-            let texts = wipe::readings_of(word, scope);
-            for dir in scope.dirs() {
-                for path in texts.iter().flat_map(|text| text.paths(dir)) {
+            let mut texts = wipe::readings_of(word, scope);
+            texts.retain(|t| !(t.rooted_by_nothing && t.pattern && wipe::starts_a_name(&t.text)));
+            let made = self.made.borrow();
+            for (dir, text) in scope
+                .dirs()
+                .into_iter()
+                .flat_map(|dir| texts.iter().map(move |t| (dir, t)))
+            {
+                for path in text.paths(dir) {
+                    add(path, false);
+                }
+                // Through a link of the line's own, where that leads: `ln -s ~ nh && chmod 000 nh/Documents`.
+                for led in made.led(text, dir).into_iter().flatten() {
+                    for path in led.paths(None) {
+                        add(path, false);
+                    }
+                }
+                let spelled = dir.map(|dir| dir.join(&text.text));
+                let taken = spelled.and_then(|path| self.taken.led(&path));
+                for path in taken.into_iter().flatten() {
                     add(path, false);
                 }
             }
@@ -1397,8 +1418,19 @@ impl Places {
                 }
             }
         }
+        // Below a folder that nothing names, a pattern with a name's start in it names nothing of ours
+        // (`"$OUT"/c*`); one for all of it does, and a name that is spelled out.
+        let nothing = self.names.unset_parts(&word.text, &known).is_some();
+        let stems = |rest: &&String| {
+            let last = rest
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(rest);
+            targets::is_pattern(last) && last.contains(|c: char| c.is_alphanumeric())
+        };
         if !off {
-            for rest in &any.rests {
+            for rest in any.rests.iter().filter(|rest| !(nothing && stems(rest))) {
                 for place in self.named_by(Path::new(rest)) {
                     if !out.contains(&place) {
                         out.push(place);
@@ -1949,10 +1981,26 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
     // A `cd -P` makes `$PWD` the folder itself, not the link that led there.
     let mut physical = false;
     let mut pass = 0;
-    let mut judge = |cmd: &SimpleCommand, _: Option<&shell::Streams>, scope: &targets::Scope| {
+    let mut links = targets::may_make_links(&parsed).then(|| {
+        let taken = crate::gates::secrets::copied_links(&parsed, cwd).links;
+        let taken = taken.into_iter().map(|(at, from)| (at, real(from)));
+        places.taken = targets::LineLinks::of_archives(taken.collect());
+        let links = targets::LinksByThen::new(&parsed, &start, false);
+        (links, secretpath::Made::of(&parsed, cwd))
+    });
+    let mut judge = |cmd: &SimpleCommand,
+                     streams: Option<&shell::Streams>,
+                     scope: &targets::Scope| {
         // Each pass over the line starts where the line does.
         if scope.pass() != pass {
             (pass, through, physical) = (scope.pass(), false, false);
+            if let Some((links, _)) = &mut links {
+                links.restart();
+            }
+        }
+        if let Some((links, all)) = &mut links {
+            links.reach(streams);
+            places.made.replace(all.by_then(links));
         }
         if matches!(cmd.program().as_str(), "cd" | "pushd") {
             let to = cmd.words.iter().skip(1).find(|w| !w.text.starts_with('-'));
@@ -1993,12 +2041,35 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
         };
         let itself = link_itself(cmd);
         let renames = |program: &str| scope.renames(program);
-        let names = |word: &Word| match loops::names_shown(word, &renames) {
-            Some(names) => names,
-            None => vec![word.clone()],
-        };
-        let words: Vec<Word> = words.iter().flat_map(names).collect();
+        // What a finder lists, it could change itself: `chmod -R 000 $(find -L . -name dist)`.
+        let mut named: Vec<Word> = Vec::new();
         for word in &words {
+            let Some(items) = loops::shown(word, &renames) else {
+                named.push(word.clone());
+                continue;
+            };
+            for item in items {
+                match item {
+                    Item::Name(name) => named.push(name),
+                    Item::Listing(_) => named.push(word.clone()),
+                    Item::Finder(finder, _) => {
+                        let others = cmd.words.iter().filter(|other| *other != word);
+                        let run: Vec<Word> = others.cloned().chain([Word::spelled("{}")]).collect();
+                        let finder = finddelete::acting(&finder, &run);
+                        let Some(run) = find_run(&finder, scope, &reader) else {
+                            continue;
+                        };
+                        for (target, recursive, unplaced) in places.find_targets(&run, scope, off) {
+                            let shown = unplaced.then(|| word.text.clone());
+                            let kinds = Some(run.kinds.as_slice());
+                            let change = &run.change;
+                            out.extend(judged(&places, change, target, recursive, kinds, shown));
+                        }
+                    }
+                }
+            }
+        }
+        for word in &named {
             // `-h` changes a link itself, which locks nothing behind it, where the word names the
             // link ([`names_link`]). Read from what the word stands for, so a variable that ends in
             // `/` counts too.

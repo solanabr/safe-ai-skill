@@ -190,7 +190,16 @@ fn what_the_command_leaves_out_or_does_not_send_has_no_opinion() {
 /// A folder that goes to a cloud store is a folder that is sent, by each program's own filters.
 #[test]
 fn a_folder_for_a_cloud_store_asks_when_an_env_file_goes_along() {
-    let w = project("fu-stores", &[("app/.env", "API_KEY=sk-test-fake\n")]);
+    let w = project(
+        "fu-stores",
+        &[
+            ("app/.env", "API_KEY=sk-test-fake\n"),
+            ("out.txt", "# mine\n.env\n"),
+            ("rules.txt", "- .env\n+ **\n"),
+            ("list.txt", "README.md\n"),
+            ("other.txt", "*.log\n"),
+        ],
+    );
     let asks = [
         "aws s3 sync app s3://bucket/x",
         "aws s3 cp app s3://bucket/x --recursive",
@@ -200,6 +209,7 @@ fn a_folder_for_a_cloud_store_asks_when_an_env_file_goes_along() {
         "gcloud storage cp -r app gs://bucket/x",
         "rclone copy app remote:x",
         "rclone sync app remote:x --exclude '*.txt'",
+        "rclone sync app remote:x --exclude-from other.txt",
         "D=app; aws s3 sync \"$D\" s3://bucket/x",
     ];
     for tier in tiers() {
@@ -215,6 +225,9 @@ fn a_folder_for_a_cloud_store_asks_when_an_env_file_goes_along() {
         "gcloud storage rsync -r src gs://bucket/x",
         "rclone copy app remote:x --exclude .env",
         "rclone copy . remote:x --include '*.html'",
+        "rclone copy app remote:x --exclude-from out.txt",
+        "rclone copy app remote:x --filter-from rules.txt",
+        "rclone copy . remote:x --files-from list.txt",
         "rclone copy app /mnt/backup",
     ];
     w.expect(Tier::Relaxed, "", &quiet);
