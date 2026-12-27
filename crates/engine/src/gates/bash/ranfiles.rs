@@ -1283,7 +1283,7 @@ fn made_key_let_out(code: &str, tongue: Tongue, cli: &CliLines) -> Option<String
 /// the Bash gate with the default wallet's guard, a nested session, decoded payloads and the shell
 /// code the line hands a shell; every tier gate, Grok's files, a blocked pack and the secret
 /// reads. The default wallet's own reason comes first among equals.
-fn both_hooks(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
+pub(crate) fn both_hooks(line: &str, dir: &Path, policy: &Policy) -> Option<Verdict> {
     use crate::gates::{bash, grokfiles, shellcmd, tamper, wallet};
     let decided = |decision: Decision| match decision {
         Decision::Deny { reason } => Some(Verdict::Deny(reason)),

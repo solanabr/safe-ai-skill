@@ -931,7 +931,9 @@ fn parallel_runs(words: &[Word]) -> Vec<Vec<Word>> {
     let (given, fill) = parallel_command(words);
     let mut command = given.to_vec();
     let line = match given {
-        [] => return Vec::new(),
+        // Each line it reads is a command, or each text after `:::`, which [`launch`] has read.
+        [] if words.iter().any(|w| w.text.starts_with(":::")) => return Vec::new(),
+        [] => return vec![vec![Word::spelled("sh")]],
         [one] => one.text.contains(char::is_whitespace),
         _ => false,
     };

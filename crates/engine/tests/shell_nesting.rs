@@ -456,6 +456,33 @@ fn huge_or_deeply_nested_input_is_read_in_bounded_time() {
     }
 }
 
+/// The bodies of a line's functions are read again for each call (`context::shell::calls`), up to 64 calls and
+/// four deep: both hooks answer such a line in time, and one with more of them. The time is bounded where the
+/// other bounds here are.
+#[test]
+fn many_calls_of_a_lines_functions_are_judged_in_bounded_time() {
+    let mut deep = "a() { rm -rf \"$1/dist\"; }; b() { a \"$1/x\"; a \"$1/y\"; }; ".to_string();
+    deep += "c() { b \"$1/x\"; b \"$1/y\"; }; d() { c \"$1/x\"; c \"$1/y\"; }; ";
+    for line in [
+        deep + &"d packages; ".repeat(8),
+        format!("f() {{ rm -rf \"$1\"; }}; {}", "f dist; ".repeat(64)),
+        format!("f() {{ rm -rf \"$1\"; }}; {}", "f dist; ".repeat(500)),
+        format!("f() {{ echo \"$@\"; }}; f {}", "a ".repeat(5_000)),
+        "f() { g \"$@\"; \"$@\"; }; g() { f \"$@\"; \"$@\"; }; f g f g f g npm test".to_string(),
+    ] {
+        let start = Instant::now();
+        verdict(&line);
+        let took = start.elapsed();
+        if perf_assertions_enabled() {
+            let head: String = line.chars().take(40).collect();
+            assert!(
+                took < Duration::from_millis(1500),
+                "{head:?}… took {took:?}"
+            );
+        }
+    }
+}
+
 /// The processor time that the finished children of this process have used.
 #[cfg(unix)]
 fn children_time() -> Duration {

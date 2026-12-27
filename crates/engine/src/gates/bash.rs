@@ -56,7 +56,7 @@ use crate::spend::{self, SolMove, SpendLedger};
 
 mod cost;
 mod memo;
-mod ranfiles;
+pub(crate) mod ranfiles;
 mod runs;
 mod session_key;
 mod writes;

@@ -18,6 +18,7 @@
 //! I/O.
 
 mod addresses;
+pub mod calls;
 mod carriers;
 mod command;
 mod elsewhere;

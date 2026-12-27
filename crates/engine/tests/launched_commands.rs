@@ -59,6 +59,7 @@ fn what_parallel_runs_is_refused_as_typed() {
             "parallel rm -rf ~/{} ::: Documents Desktop",
             "parallel mv {} /tmp/x ::: ~/Documents",
             "echo ~/Documents | parallel rm -rf",
+            "printf '%s\\n' 'rm -rf ~/Documents' | parallel",
             "ls -d ~/D* | parallel rm -rf {}",
             "find ~ -maxdepth 1 -name 'D*' | parallel rm -rf",
         ],

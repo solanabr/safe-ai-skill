@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::context::shell::{self, base_name, Word};
+use crate::context::shell::{self, base_name, calls, Word};
 use crate::context::Context;
 use crate::datadir::DataDir;
 use crate::gate::Verdict;
@@ -401,6 +401,7 @@ fn verdicts(
             add(encoded_verdict(command, cwd, policy, dir));
             add(recovered_verdict(command, cwd, policy, dir));
             add(line_values_verdict(command, cwd, policy, dir));
+            add(called_verdict(command, cwd, policy));
         }
         Level::Flat => add(encoded_at_tier(command, tier)),
         Level::Inner => {}
@@ -493,6 +494,29 @@ fn line_values_verdict(
             flat_verdict(reading, cwd, policy, dir, Origin::Line),
         ]
     }))
+}
+
+thread_local! {
+    /// The line being judged is one that [`called_verdict`] made.
+    static CALLS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What both Bash hooks give `command` with the body of each function it defines in place of the calls
+/// ([`calls::read`]): `del() { rm -rf "$1"; }; del ~/Documents` as `rm -rf ~/Documents`. Beside the
+/// verdict on the line itself. The reason names the line as it is typed.
+fn called_verdict(command: &str, cwd: &Path, policy: &Policy) -> Option<Verdict> {
+    if CALLS_READ.get() {
+        return None;
+    }
+    let read = calls::read(command)?;
+    CALLS_READ.set(true);
+    let verdict = bash::ranfiles::both_hooks(&read.text, cwd, policy);
+    CALLS_READ.set(false);
+    match verdict? {
+        Verdict::Ask(reason) => Some(Verdict::Ask(read.as_written(&reason, command))),
+        Verdict::Deny(reason) => Some(Verdict::Deny(read.as_written(&reason, command))),
+        other => Some(other),
+    }
 }
 
 fn decision_verdict(d: Decision) -> Option<Verdict> {
