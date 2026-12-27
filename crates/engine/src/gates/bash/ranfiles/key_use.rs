@@ -1020,6 +1020,8 @@ fn tells(code: &str, texts: &[Range<usize>], call: &calls::Bracket) -> bool {
     }
     match name {
         "open" if matches!(object, "" | "io") => opens_to_write(call.text),
+        // `os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL)`
+        "open" if object == "os" && call.text.contains("O_WRONLY") => true,
         "createWriteStream" => true,
         // It passes the path on ([`path_goes`]).
         name if calls::passes_a_path(name) => false,

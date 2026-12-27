@@ -287,7 +287,7 @@ const SILENT: &[(&str, &str)] = &[
     ),
     (
         "py",
-        "p = 'target/deploy/app-keypair.json'\nopen('out/a.txt', 'w').write(p)\nopen(p, 'x')\n",
+        "p = 'target/deploy/app-keypair.json'\nopen('out/a.txt', 'w').write(p)\nopen(p, 'x')\nos.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL)\n",
     ),
     (
         "sh",

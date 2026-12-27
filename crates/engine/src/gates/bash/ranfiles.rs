@@ -817,8 +817,10 @@ fn keys_sent(
     let python = kind == Kind::Python;
     let (lines, word) = ran.map_or((&[][..], ""), |ran| (ran.lines.as_slice(), ran.script));
     let parsed = shell::parse(inline);
+    // A keypair by its name or by what the file holds, whose use decides; any other path is guarded as it is.
+    let key = |path: &str| is_keypair(path) || holds_a_key(path, dir);
     // Which of its paths are only text is read where one of them all is guarded.
-    let guarded = |path: &String| is_keypair(path) || creddump::code_path_deny(path, dir).is_some();
+    let guarded = |path: &String| key(path) || creddump::code_path_deny(path, dir).is_some();
     let named = match creddump::all_code_paths(&parsed, dir) {
         Ok(paths) if !paths.iter().any(guarded) => Ok(paths),
         _ => creddump::script_paths(text, python, &parsed, lines, word, dir),
@@ -833,13 +835,15 @@ fn keys_sent(
     for module in modules {
         let named = creddump::code_paths(&shell::parse(&kind.inline(&module.file.text)), dir);
         for path in named.unwrap_or_default() {
-            if is_keypair(&path) && !paths.contains(&path) {
+            if key(&path) && !paths.contains(&path) {
                 paths.push(path);
             }
         }
     }
     // The modules' code before the script's, each read where it is ([`calls::Modules::files`]),
-    // and the paths as the scan reads them: `os.homedir() + "/x"` is `"~/x"` there.
+    // and the paths as the scan reads them: `os.homedir() + "/x"` is `"~/x"` there, and a keypair's path
+    // that the code makes of parts is spelled out ([`programs::paths_spelled`]).
+    let made = RefCell::new(Vec::new());
     let (mut all, mut read, mut files) = (String::new(), String::new(), Vec::new());
     let parts = modules
         .iter()
@@ -849,10 +853,24 @@ fn keys_sent(
         let start = read.len();
         all.push_str(part);
         all.push('\n');
-        read.push_str(&read_code(part));
+        read.push_str(&programs::paths_spelled(
+            &read_code(part),
+            kind,
+            |spelled| {
+                let spelled =
+                    programs::with_script(spelled, Some(path)).filter(|path| key(path))?;
+                made.borrow_mut().push(spelled.clone());
+                Some(spelled)
+            },
+        ));
         read.push('\n');
         files.push(start..read.len());
         placed.push((start..read.len(), path.to_path_buf()));
+    }
+    for path in made.into_inner() {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
     }
     let sends = may_send(&all);
     let named: Vec<&str> = modules.iter().map(|m| m.named.as_str()).collect();
@@ -862,9 +880,11 @@ fn keys_sent(
     }
     // The Solana CLIs the code starts with a key, each judged by the line it runs, typed.
     let cli = CliLines::new(dir, policy).reading(placed);
+    // What a file holds is read only while this lives.
+    let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
     let named = paths
         .iter()
-        .filter(|path| !is_keypair(path) || keypair_sent(&all, &read, path, kind, &calls, &cli))
+        .filter(|path| !key(path) || keypair_sent(&all, &read, path, kind, &calls, &cli))
         .filter(|path| !made_homes::only_in_a_made_home(&read, path, kind))
         .find_map(|path| creddump::code_path_deny(path, dir))
         .map(Verdict::Deny);

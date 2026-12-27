@@ -538,7 +538,8 @@ pub(super) fn paths_spelled(
             })
             .collect();
         let plain = !path.contains(['"', '\\', '\n']) && path.contains('/');
-        if let Some(path) = keypair(&path).filter(|_| known && plain) {
+        let path = (known && plain).then(|| keypair(&path)).flatten();
+        if let Some(path) = path {
             out.push_str(&code[at..range.start]);
             out.push_str(&format!("\"{path}\""));
             at = range.end;
