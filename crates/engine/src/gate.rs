@@ -204,7 +204,7 @@ impl From<Verdict> for crate::io::Decision {
     }
 }
 
-/// Test-only: in a `test-hooks` build, the milliseconds the hooks' wall-clock budgets (the
+/// Test-only: in a `test-hooks` build, the milliseconds the hooks' time budgets (the
 /// gate deadline and the work budget's time) take in place of their own, so an end-to-end
 /// test's verdict does not depend on how busy the machine is. Never read in a release build.
 pub const TEST_BUDGET_ENV: &str = "SAFE_AI_SKILL_TEST_BUDGET_MS";

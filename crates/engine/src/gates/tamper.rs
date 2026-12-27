@@ -172,7 +172,8 @@ use crate::verify::rules::deps::{source_redirects, Redirect};
 /// [`PATH_CHECK`] plus its length.
 const WORK_UNITS: u64 = 24_000_000;
 
-/// Wall-clock backstop for the same work, well inside the 10 s hook timeout.
+/// Most processor time the same work may take. A line is as complex on a busy machine or a slow disk as on
+/// any other; the gate's own deadline is there for those.
 const WORK_TIME: Duration = Duration::from_secs(2);
 
 /// Units for checking one word or directory against the path rules, on top of its length.
@@ -191,7 +192,10 @@ const TOO_COMPLEX: &str = "safe-ai-skill: command too complex to inspect; review
 #[derive(Debug)]
 pub struct Budget {
     left: u64,
-    deadline: Instant,
+    /// The processor time of this thread ([`crate::gate::thread_time`]) at which its share is used up.
+    until: Duration,
+    /// Until when that cannot be.
+    looked: Instant,
     /// A finder that follows links starts in a folder too large to look through for them, so where they
     /// lead is not known: the caller asks from Medium up.
     pub(crate) links_unread: bool,
@@ -208,14 +212,26 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// `units` of work, all to be spent within `time`.
+    /// `units` of work, all to be spent within `time` of the thread's processor time.
     pub fn new(units: u64, time: Duration) -> Self {
-        let now = Instant::now();
         Budget {
             left: units,
-            deadline: now.checked_add(time).unwrap_or(now),
+            until: crate::gate::thread_time().saturating_add(time),
+            looked: Instant::now(),
             links_unread: false,
         }
+    }
+
+    /// Whether some of the time is left. The thread's clock is asked again only once as much time has passed
+    /// as was left.
+    fn in_time(&mut self) -> bool {
+        let now = Instant::now();
+        if now < self.looked {
+            return true;
+        }
+        let left = self.until.saturating_sub(crate::gate::thread_time());
+        self.looked = now.checked_add(left).unwrap_or(now);
+        !left.is_zero()
     }
 
     /// Whether the units or the time have run out, so later work cannot be paid for.
@@ -227,13 +243,14 @@ impl Budget {
     pub fn spend(&mut self, units: usize) -> Result<(), TooComplex> {
         let units = u64::try_from(units).unwrap_or(u64::MAX);
         match self.left.checked_sub(units) {
-            Some(left) if Instant::now() <= self.deadline => {
+            Some(left) if self.in_time() => {
                 self.left = left;
                 Ok(())
             }
             _ => {
                 self.left = 0;
-                self.deadline = Instant::now();
+                self.until = Duration::ZERO;
+                self.looked = Instant::now();
                 Err(TooComplex)
             }
         }
@@ -16468,6 +16485,24 @@ mod tests {
         assert!(cpu.as_secs() < 2, "{cpu:?} of CPU time");
         let words = tokenize(&"{a,".repeat(1000)).len();
         assert_eq!(words, 1000);
+    }
+
+    /// The time a machine is busy with something else takes nothing from a line's share; the thread's own
+    /// work does.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_machine_takes_nothing_from_the_time_a_line_may_take() {
+        let mut budget = Budget::new(u64::MAX, Duration::from_millis(50));
+        assert!(budget.spend(1).is_ok());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(budget.spend(1).is_ok());
+        let used = crate::gate::thread_time().saturating_add(Duration::from_millis(60));
+        while crate::gate::thread_time() < used {
+            std::hint::spin_loop();
+        }
+        assert_eq!(budget.spend(1), Err(TooComplex));
+        assert!(budget.is_spent());
+        assert_eq!(budget.spend(0), Err(TooComplex));
     }
 
     #[test]
