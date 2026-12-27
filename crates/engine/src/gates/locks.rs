@@ -53,6 +53,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
+use crate::gates::finddelete::{self, Finder, Pick};
 use crate::gates::unknowns::{LineNames, UNSET};
 use crate::gates::{codeuse, secretpath, targets, wipe};
 use crate::localfs::Landing;
@@ -1249,7 +1250,7 @@ impl Places {
                         let matched = all.filter(|place| {
                             let below = place.starts_with(&path) && **place != path;
                             let reached = (below && run.below) || (**place == path && run.at_start);
-                            reached && names_match(names, place)
+                            reached && run.takes_name(names, place)
                         });
                         for place in matched {
                             out.push((place.clone(), run.recursive, unplaced));
@@ -1258,7 +1259,7 @@ impl Places {
                         let roots = self.roots.iter().filter(|root| root.starts_with(&path));
                         for root in roots.filter(|_| run.below) {
                             for entry in entries_below(root) {
-                                if names_match(names, &entry) {
+                                if run.takes_name(names, &entry) {
                                     out.push((entry, run.recursive, unplaced));
                                 }
                             }
@@ -1271,11 +1272,11 @@ impl Places {
                         let listed = home.and_then(|home| crate::localfs::read_dir(home).ok());
                         let listed = listed.into_iter().flatten().flatten();
                         for entry in listed.take(MAX_FIND_ENTRIES).map(|entry| entry.path()) {
-                            if names_match(names, &entry) {
+                            if run.takes_name(names, &entry) {
                                 out.push((entry, run.recursive, unplaced));
                             }
                         }
-                        if run.at_start && names_match(names, &path) {
+                        if run.at_start && run.takes_name(names, &path) {
                             out.push((path.clone(), run.recursive, unplaced));
                         }
                     }
@@ -1288,16 +1289,29 @@ impl Places {
     }
 }
 
+impl FindRun {
+    /// Whether it takes `place` by one of `names` ([`names_match`]).
+    fn takes_name(&self, names: &[(String, bool)], place: &Path) -> bool {
+        let name = place.file_name().unwrap_or_default().to_string_lossy();
+        (self.hidden || !name.starts_with('.')) && names_match(names, place)
+    }
+}
+
 /// Whether a `-name` or `-iname` test of `names` (each with whether it is `-iname`) can match the
 /// last part of `place`: `-name` with case kept, as find and a shell's patterns match whatever the
-/// volume does, `-iname` with case ignored.
+/// volume does, `-iname` with case ignored. Unlike a shell's, its `*` takes a name that starts with
+/// a dot too.
 fn names_match(names: &[(String, bool)], place: &Path) -> bool {
     let Some(name) = place.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         return false;
     };
+    let options = glob::MatchOptions {
+        require_literal_leading_dot: false,
+        ..PATH_PART
+    };
     names.iter().any(|(test, nocase)| match nocase {
-        true => could_be(&test.to_lowercase(), &name.to_lowercase()),
-        false => could_be(test, &name),
+        true => matches_part(&test.to_lowercase(), &name.to_lowercase(), options),
+        false => matches_part(test, &name, options),
     })
 }
 
@@ -1345,18 +1359,25 @@ struct FindRun {
     /// `None` when another test (a path, a regex, a negation) or a value the hook cannot know
     /// could match anything.
     names: Option<Vec<(String, bool)>>,
+    /// It takes names that start with a dot, by a `*` too: find; fd with `-H`.
+    hidden: bool,
 }
 
-/// [`FindRun`] of `cmd`; `None` for any other command, or a `find` that changes no rights.
-fn find_run(cmd: &SimpleCommand) -> Option<FindRun> {
-    find_run_with(cmd, None)
+/// [`FindRun`] of `cmd`, which sees `scope`; `None` for any other command, or a finder that changes
+/// no rights.
+fn find_run(cmd: &SimpleCommand, scope: &targets::Scope) -> Option<FindRun> {
+    find_run_with(cmd, None).or_else(|| fd_run(cmd, scope, None))
 }
 
 /// The `find` that hands what it prints, through a pipe, to the `xargs` that runs `cmd`, read as
 /// that `find` making `cmd`'s change with `-exec`
 /// (`find ~ -name 'D*' -print0 | xargs -0 chmod 000`); `None` when `cmd` changes no rights or takes
 /// no names from a `find`.
-fn piped_find_run(parsed: &shell::Parsed, cmd: &SimpleCommand) -> Option<FindRun> {
+fn piped_find_run(
+    parsed: &shell::Parsed,
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+) -> Option<FindRun> {
     let xargs = |w: &Word| w.dynamic && w.text == "$XARGS";
     if !cmd.words.iter().any(xargs) {
         return None;
@@ -1369,13 +1390,86 @@ fn piped_find_run(parsed: &shell::Parsed, cmd: &SimpleCommand) -> Option<FindRun
         return None;
     }
     let (change, _, recursive) = change_of(cmd)?;
-    find_run_with(from, Some((change, recursive)))
+    let piped = Some((change, recursive));
+    find_run_with(from, piped.clone()).or_else(|| fd_run(from, scope, piped))
 }
 
-/// [`find_run`], with `piped` the change an `xargs` it pipes its names to makes, when it makes
-/// none itself.
+/// The change of rights that a finder's program `run` makes, past a wrapper or an assignment (`sudo
+/// chmod …`), and whether it recurses.
+fn change_run(run: &[Word]) -> Option<(Change, bool)> {
+    let mut words = run.iter().skip_while(|w| {
+        let wrapper = matches!(
+            shell::base_name(&w.text).as_str(),
+            "sudo" | "doas" | "command" | "env" | "nice" | "nohup"
+        );
+        wrapper || (w.text.contains('=') && !w.text.starts_with('-'))
+    });
+    let program = words.next()?;
+    let rest: Vec<Word> = words.cloned().collect();
+    let (change, _, recursive) = change_of_words(&shell::base_name(&program.text), &rest)?;
+    Some((change, recursive))
+}
+
+/// [`FindRun`] of `cmd`, an `fd` that sees `scope` and runs a change of rights on what it finds (`-x`,
+/// `-X`), or hands its names to the `piped` one. It never takes the folder it starts in, and leaves out
+/// hidden names without `-H`.
+fn fd_run(
+    cmd: &SimpleCommand,
+    scope: &targets::Scope,
+    piped: Option<(Change, bool)>,
+) -> Option<FindRun> {
+    if !finddelete::FDS.contains(&cmd.program().as_str()) {
+        return None;
+    }
+    let finder = Finder::read(cmd).filter(|finder| !finder.takes_nothing())?;
+    let programs = finddelete::fd_programs(cmd.words.get(1..)?);
+    let ran = programs.iter().find_map(|run| change_run(run));
+    let (change, recursive) = ran.or(piped)?;
+    // Where `-C` puts a relative start.
+    let starts = finder.start_words().into_iter().map(|start| {
+        let base = finder.base().filter(|_| is_relative(&start.text));
+        base.map_or(start.clone(), |base| Word {
+            text: format!("{}/{}", base.text, start.text),
+            dynamic: base.dynamic || start.dynamic,
+            ..base.clone()
+        })
+    });
+    // The names it can take at most, or else those its pattern looks for; any where neither says.
+    let mut names = finder.only_names(programs.is_empty());
+    if names.is_empty() && finder.named() {
+        let handed = finddelete::handed(cmd, scope).into_iter();
+        let picks = handed.flat_map(|handed| handed.picks);
+        names = picks
+            .filter_map(|pick| match pick {
+                Pick::Name(name) => Some(name),
+                Pick::Path(_) => None,
+            })
+            .collect();
+    }
+    let (folders, files) = finder.fd_kinds();
+    let kinds = Kind::ALL.into_iter();
+    let kinds = kinds.filter(|kind| match kind {
+        Kind::Folder => folders,
+        _ => files,
+    });
+    Some(FindRun {
+        change,
+        starts: starts.collect(),
+        below: true,
+        at_start: false,
+        recursive,
+        kinds: kinds.collect(),
+        names: (!names.is_empty()).then(|| names.into_iter().map(|name| (name, true)).collect()),
+        hidden: !finder.skips_hidden(),
+    })
+}
+
+/// [`FindRun`] of `cmd`, a `find` or another program that takes its arguments, with `piped` the change
+/// an `xargs` it pipes its names to makes, when it makes none itself.
 fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<FindRun> {
-    if !matches!(cmd.program().as_str(), "find" | "gfind") {
+    if !finddelete::FINDS.contains(&cmd.program().as_str())
+        || Finder::read(cmd).is_some_and(|finder| finder.takes_nothing())
+    {
         return None;
     }
     let args = cmd.words.get(1..).unwrap_or_default();
@@ -1436,23 +1530,7 @@ fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<F
                     .position(|w| matches!(w.text.as_str(), ";" | "+"));
                 let run = &rest[..end.unwrap_or(rest.len())];
                 at += end.map_or(rest.len(), |end| end + 1);
-                // Past a wrapper or an assignment (`sudo chmod …`).
-                let mut words = run.iter().skip_while(|w| {
-                    let wrapper = matches!(
-                        shell::base_name(&w.text).as_str(),
-                        "sudo" | "doas" | "command" | "env" | "nice" | "nohup"
-                    );
-                    wrapper || (w.text.contains('=') && !w.text.starts_with('-'))
-                });
-                let Some(program) = words.next() else {
-                    continue;
-                };
-                let rest: Vec<Word> = words.cloned().collect();
-                if let Some((change, _, recursive)) =
-                    change_of_words(&shell::base_name(&program.text), &rest)
-                {
-                    ran.get_or_insert((change, recursive));
-                }
+                ran = ran.or_else(|| change_run(run));
                 continue;
             }
             _ => continue,
@@ -1476,6 +1554,7 @@ fn find_run_with(cmd: &SimpleCommand, piped: Option<(Change, bool)>) -> Option<F
         recursive,
         kinds,
         names,
+        hidden: true,
     })
 }
 
@@ -1513,14 +1592,20 @@ fn ends_in(place: &Path, names: &[String]) -> bool {
 
 /// Whether the path part `part` is `name`, or a pattern the shell matches it with.
 fn could_be(part: &str, name: &str) -> bool {
+    matches_part(part, name, PATH_PART)
+}
+
+/// How a shell matches a part of a path.
+const PATH_PART: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: true,
+};
+
+fn matches_part(part: &str, name: &str, options: glob::MatchOptions) -> bool {
     if !part.contains(['*', '?', '[']) {
         return part == name;
     }
-    let options = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: true,
-    };
     glob::Pattern::new(part).map_or(true, |p| p.matches_with(name, options))
 }
 
@@ -1652,8 +1737,8 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
         }
         // A `find` that changes rights on what it finds, with `-exec` or through an `xargs` that
         // runs the change on the names it prints.
-        let piped = piped_find_run(&parsed, cmd);
-        if let Some(run) = find_run(cmd).or(piped) {
+        let piped = piped_find_run(&parsed, cmd, scope);
+        if let Some(run) = find_run(cmd, scope).or(piped) {
             for (target, recursive, unplaced) in places.find_targets(&run, scope, off) {
                 let word = unplaced.then(|| cmd.words.first().map(|w| w.text.clone()));
                 let kinds = Some(run.kinds.as_slice());
@@ -2823,7 +2908,7 @@ mod tests {
         let run = |line: &str| {
             let parsed = shell::parse(line);
             let find = parsed.commands.iter().find(|c| c.program() == "find");
-            find_run(find.unwrap())
+            find_run_with(find.unwrap(), None)
         };
         let r = run("find ~/.claude -maxdepth 0 -exec chmod 000 {} +").unwrap();
         assert!(!r.below && r.at_start && r.names.is_none());

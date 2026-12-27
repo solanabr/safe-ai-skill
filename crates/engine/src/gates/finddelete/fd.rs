@@ -282,6 +282,23 @@ impl Select {
                 }))
     }
 
+    /// Whether `-t` leaves it folders, and plain files: both where no kind is named, or the hook
+    /// cannot tell. `x` takes files alone, `e` (empty) either.
+    pub(super) fn folders_and_files(&self) -> (bool, bool) {
+        let is = |word: &Word, names: &[&str]| names.contains(&word.text.as_str());
+        let narrows = |word: &Word| is(word, &["x", "executable", "e", "empty"]);
+        let types: Vec<&Word> = self.types.iter().map(|(_, word)| word).collect();
+        let kinds: Vec<&&Word> = types.iter().filter(|word| !narrows(word)).collect();
+        if types.iter().any(|word| word.dynamic) || kinds.is_empty() {
+            let runs = types.iter().any(|word| is(word, &["x", "executable"]));
+            return (!runs, true);
+        }
+        (
+            kinds.iter().any(|w| is(w, &["d", "dir", "directory"])),
+            kinds.iter().any(|w| is(w, &["f", "file"])),
+        )
+    }
+
     /// Each value it holds, numbered.
     pub(super) fn values(&self) -> impl Iterator<Item = &(usize, Word)> {
         self.patterns

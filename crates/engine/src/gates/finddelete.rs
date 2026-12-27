@@ -981,6 +981,26 @@ impl Finder {
         self.base.as_ref()
     }
 
+    /// Whether it takes nothing at all: no file is both that deep and no deeper (`-mindepth 3
+    /// -maxdepth 2`).
+    pub(crate) fn takes_nothing(&self) -> bool {
+        self.min_depth
+            .zip(self.max_depth)
+            .is_some_and(|(min, max)| min > max)
+    }
+
+    /// Whether fd's `-t` leaves it folders, and plain files; both without one, and for find, whose
+    /// `-type` a guard reads itself.
+    pub(crate) fn fd_kinds(&self) -> (bool, bool) {
+        let mut tests = Vec::new();
+        self.expr.tests(&mut tests);
+        let select = tests.iter().find_map(|test| match &test.kind {
+            Kind::Fd(select) => Some(select.folders_and_files()),
+            _ => None,
+        });
+        select.unwrap_or((true, true))
+    }
+
     /// Whether it prints what it finds with no action that says so: find, when its expression
     /// holds none but `-prune`.
     fn prints(&self) -> bool {
