@@ -5388,7 +5388,7 @@ fn plain_awk(program: &str) -> bool {
 
 /// An awk program without the text of its patterns and strings.
 fn awk_code(program: &str) -> String {
-    let program = crate::gates::creddump::blank_patterns(program);
+    let program = crate::gates::creddump::blank_patterns(program, "awk", false);
     let mut code = String::new();
     let mut quoted = false;
     let mut chars = program.chars();

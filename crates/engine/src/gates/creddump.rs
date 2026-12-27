@@ -71,6 +71,7 @@ mod finds;
 mod held;
 pub(super) mod listed;
 mod output;
+mod patterns;
 mod project;
 pub(crate) mod records;
 mod told;
@@ -94,6 +95,7 @@ use crate::policy::tier::{Tier, TierContext};
 use crate::policy::Policy;
 use crate::redact;
 use beside::Beside;
+pub(crate) use patterns::blank_patterns;
 use tools::Tool;
 
 /// Commands that read metadata only (see the module docs).
@@ -4252,6 +4254,9 @@ fn env_check(
             if loads.contains(&i) || unpicked.contains(&i) || patterns.contains(&i) {
                 continue;
             }
+            if is_own_code(cmd, i) {
+                continue;
+            }
             for operand in operands.get(i).into_iter().flatten() {
                 if spared_delete(&program, &operand.text, &cwds) {
                     continue;
@@ -4409,9 +4414,9 @@ const AWKS: &[&str] = &["awk", "gawk", "mawk", "nawk"];
 /// (`'.e' 'nv'`, `".e"+"nv"`), then splits the text at every character a path cannot hold, so
 /// `.env`, `apps/web/.env.local` and `~/.aws/credentials` are found whatever surrounds them,
 /// `q{.env}` and `%q(.env)` included. A quoted span holding whitespace and a `/` is also kept
-/// whole (`'apps/my app/.env'`). In awk and Perl code a match pattern (`~ ".env"`, `/\.env/`)
-/// is not a path, nor is one in a sentence (`"see .env.production"`), unless the code can start
-/// a program with it ([`STARTS_PROGRAMS`], [`types_commands`]).
+/// whole (`'apps/my app/.env'`). In awk, Perl, Ruby and Node code a match pattern (`~ ".env"`,
+/// `/\.env/`, [`blank_patterns`]) is not a path, nor is one in a sentence (`"see .env.production"`),
+/// unless the code can start a program with it ([`STARTS_PROGRAMS`], [`types_commands`]).
 ///
 /// Cheap by construction: tokens are deduplicated, and a relative token without a `/` is kept
 /// only when it exists in the hook's cwd or is a dotfile name mentioning `env`/`vars`
@@ -4797,10 +4802,12 @@ fn paths_in_code(
         return Ok(Vec::new());
     }
     let mut programs = Vec::new();
+    // Every interpreter that is given its code on the standard input has only options.
+    let mut reads_code = true;
     // The effective cwds, as the word checks track them (`cd apps && python3 -c …`).
     let mut dirs = Cwds::new(cwd);
     let mut listed: Vec<CwdNames> = vec![CwdNames::read(cwd)];
-    for cmd in &parsed.commands {
+    for (c, cmd) in parsed.commands.iter().enumerate() {
         let first = cmd.program();
         dirs.track(cmd, &[]);
         for dir in dirs.iter().skip(listed.len()) {
@@ -4815,13 +4822,17 @@ fn paths_in_code(
         } else {
             continue;
         };
-        let patterns = program == "perl" || AWKS.contains(&program.as_str());
+        let options = |word: &Word| word.text.starts_with('-');
+        reads_code &= cmd.words.iter().skip(start).all(options);
         // Code words only: flags, the script path and plain arguments are the word checks'
         // (which know the loaders' `--env-file`).
         let mut after_flag = false;
-        for word in cmd.words.iter().skip(start) {
+        for (i, word) in cmd.words.iter().enumerate().skip(start) {
             let text = word.text.as_str();
             let code_like = looks_like_code(text);
+            // Of the words that look like code, an argument of a script has no patterns.
+            let own = AWKS.contains(&program.as_str())
+                || ((after_flag || text.starts_with('-')) && only_options(cmd, start - 1, i));
             let known = if after_flag {
                 reads(&program, text, Some(word))
             } else {
@@ -4834,7 +4845,10 @@ fn paths_in_code(
                 let shown = shown_text(&known, &program, text);
                 let text = shown.as_deref().unwrap_or(text);
                 let members = member_code(&program);
-                scan_code(text, patterns, typed, members, cwd, &mut seen)?;
+                let put_in = !typed && only_shown(&parsed.commands, c);
+                let language = if own { program.as_str() } else { "" };
+                let text = blank_patterns(text, language, put_in);
+                scan_code(&text, typed, members, cwd, &mut seen)?;
             }
             after_flag = gives_code(text);
         }
@@ -4845,10 +4859,9 @@ fn paths_in_code(
         let mut takers = programs
             .iter()
             .filter(|program| !AWKS.contains(&program.as_str()));
-        let known = match takers.next() {
-            Some(program) if takers.all(|other| other == program) => reads(program, text, None),
-            _ => Code::Any,
-        };
+        let first = takers.next();
+        let taker = first.filter(|program| takers.all(|other| other == *program));
+        let known = taker.map_or(Code::Any, |program| reads(program, text, None));
         if let Code::Opens(read) = known {
             keep_opened(&read, &listed, &mut seen)?;
             continue;
@@ -4863,9 +4876,33 @@ fn paths_in_code(
             .iter()
             .all(|p| member_code(p) || AWKS.contains(&p.as_str()))
             && programs.iter().any(|p| member_code(p));
-        scan_code(text, false, typed, members, &listed, &mut seen)?;
+        // Data for code given in another place has no patterns.
+        let language = taker.filter(|_| reads_code).map_or("", String::as_str);
+        let text = blank_patterns(text, language, false);
+        scan_code(&text, typed, members, &listed, &mut seen)?;
     }
     Ok(seen.into_iter().collect())
+}
+
+/// Whether what command `at` of `commands` prints is only shown: no other of them takes it for names or for code.
+/// Of code that edits its files in place (`perl -pi`), an interpreter beside it takes nothing.
+fn only_shown(commands: &[SimpleCommand], at: usize) -> bool {
+    let edits = commands.get(at).is_some_and(|cmd| {
+        let words: Vec<&str> = cmd.words.iter().map(|word| word.text.as_str()).collect();
+        edits_in_place(&cmd.program(), &words)
+    });
+    let takes = |cmd: &SimpleCommand| {
+        let names = names_read(std::slice::from_ref(cmd));
+        (names && !(edits && shell::is_interpreter(&cmd.program())))
+            || cmd.words.iter().any(substitutes)
+    };
+    let mut others = commands.iter().enumerate().filter(|(i, _)| *i != at);
+    !others.any(|(_, cmd)| takes(cmd))
+}
+
+/// Whether a word has the output of a command in it.
+fn substitutes(word: &Word) -> bool {
+    word.dynamic && (word.text.contains("$(") || word.text.contains(['`', '<', '>']))
 }
 
 /// Keep the files that code opens, and the paths in the lines of the programs it starts.
@@ -4879,7 +4916,7 @@ fn keep_opened(
         .try_for_each(|file| keep_path(file, cwd, seen))?;
     read.runs
         .iter()
-        .try_for_each(|run| scan_code(run, false, true, false, cwd, seen))
+        .try_for_each(|run| scan_code(run, true, false, cwd, seen))
 }
 
 /// The code `text` of a `program` that the line only shows ([`Code::Shown`]), without the prose of its strings
@@ -4896,6 +4933,47 @@ fn shown_text(known: &Code, program: &str, text: &str) -> Option<String> {
 /// `;`.
 fn looks_like_code(text: &str) -> bool {
     text.contains(|c: char| c.is_whitespace() || matches!(c, '(' | '\'' | '"' | ';' | '{' | '`'))
+}
+
+/// Whether word `at` of a command is code of an awk or another interpreter it runs, and no file: it starts with a
+/// variable of its own (`$0 ~ /x/`), which the shell leaves as it is, or a language with match patterns takes it
+/// for its code (`perl -pi -e 's#x#y#'`). [`paths_in_code`] reads the paths in it.
+fn is_own_code(cmd: &SimpleCommand, at: usize) -> bool {
+    let (Some(word), Some(before)) = (cmd.words.get(at), cmd.words.get(..at)) else {
+        return false;
+    };
+    if word.dynamic {
+        return false;
+    }
+    let own = word.text.starts_with('$') && looks_like_code(&word.text);
+    let given = before.last().is_some_and(|flag| takes_code(&flag.text));
+    let named = |of: fn(&str) -> bool| {
+        let is = |word: &Word| of(&shell::base_name(&word.text));
+        before.iter().rposition(is)
+    };
+    (given && named(patterns::has_patterns).is_some_and(|start| only_options(cmd, start, at)))
+        || (own
+            && named(|name| patterns::has_patterns(name) || shell::is_interpreter(name)).is_some())
+}
+
+/// Whether the last letter of a cluster of switches takes the next word for code: `-e`, `-lane`, not `-Mlocale` or
+/// `-pie`, where a switch before it takes the rest of the cluster.
+fn takes_code(flag: &str) -> bool {
+    let letters = flag.strip_prefix('-').unwrap_or_default();
+    let takes = letters.find(|c| "-eEiMmIxCdDFVrS".contains(c));
+    letters.ends_with(['e', 'E']) && takes == Some(letters.len() - 1)
+}
+
+/// Whether the words of `cmd` between its interpreter at `start` and `at` are options of it, with their values: no
+/// script is named yet, whose own arguments the rest would be (`node x.js -e f`).
+fn only_options(cmd: &SimpleCommand, start: usize, at: usize) -> bool {
+    const VALUED: &[&str] = &["-C", "-F", "-I", "-r", "--import", "--loader", "--require"];
+    let words = cmd.words.get(start + 1..at).unwrap_or_default();
+    words.iter().enumerate().all(|(i, word)| {
+        let before = i.checked_sub(1).and_then(|i| words.get(i));
+        let value = |flag: &Word| VALUED.contains(&flag.text.as_str()) || gives_code(&flag.text);
+        word.text.starts_with('-') || before.is_some_and(value)
+    })
 }
 
 /// Whether a word an interpreter is given says the next one is code: `-c`, `-e`, `--eval`, `-pe`.
@@ -5012,7 +5090,7 @@ fn without_checked_keypairs(
     let mut held = std::collections::BTreeSet::new();
     for (python, text) in pieces {
         let mut named = std::collections::BTreeSet::new();
-        if scan_code(text, false, false, true, &listed, &mut named).is_err() {
+        if scan_code(text, false, true, &listed, &mut named).is_err() {
             return paths;
         }
         for path in named {
@@ -5039,19 +5117,13 @@ fn types_commands(program: &str, code: &str) -> bool {
 /// members with a `.` ([`member_code`]), so outside its strings `name.env` is one.
 fn scan_code(
     text: &str,
-    patterns: bool,
     typed: bool,
     members: bool,
     cwd: &[CwdNames],
     seen: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), TooComplex> {
     let members = members && !typed;
-    let text = if patterns {
-        blank_patterns(text)
-    } else {
-        text.to_string()
-    };
-    let code = code_as_read(&text);
+    let code = code_as_read(text);
     let lower = code.to_ascii_lowercase();
     let has_text = !typed && !starts_programs(&lower);
     let exists = |dir: &str| cwd.iter().any(|c| crate::localfs::is_dir(c.dir.join(dir)));
@@ -5752,86 +5824,6 @@ fn skip_blanks(chars: &[char], from: usize) -> usize {
     j
 }
 
-/// Words after which a Perl or awk `/` opens a regex, not a division.
-const REGEX_KEYWORDS: &[&str] = &[
-    "if", "unless", "and", "or", "not", "split", "grep", "return", "while", "until", "when",
-];
-
-/// Whether a `/` at `at` opens a regex literal: it starts the code or follows an operator that
-/// takes an operand (`(`, `,`, `!`, `&`, `|`, `{`, `;`, `=`, `~`) or a keyword such as `if`,
-/// ignoring blanks. After a value (`1/2`, `$x /`, `"a" /`) it divides.
-fn opens_regex(chars: &[char], at: usize) -> bool {
-    let back = |mut k: usize, take: fn(&char) -> bool| {
-        while let Some(p) = k.checked_sub(1) {
-            if !chars.get(p).is_some_and(take) {
-                break;
-            }
-            k = p;
-        }
-        k
-    };
-    let k = back(at, |c| *c == ' ' || *c == '\t');
-    let Some(prev) = k.checked_sub(1).and_then(|p| chars.get(p)) else {
-        return true;
-    };
-    if matches!(
-        prev,
-        '(' | ',' | '!' | '&' | '|' | '{' | ';' | '=' | '~' | '\n'
-    ) {
-        return true;
-    }
-    let start = back(k, char::is_ascii_alphabetic);
-    let word: String = chars.get(start..k).unwrap_or_default().iter().collect();
-    REGEX_KEYWORDS.contains(&word.as_str())
-}
-
-/// awk and Perl code with its match patterns blanked: the operand of `~`/`=~`/`!~` (a quoted
-/// string or `/…/`) and a `/…/` regex literal ([`opens_regex`]). A `/` that divides, and `~/`
-/// (a home path), are left alone, so a string between two divisions stays visible.
-pub(crate) fn blank_patterns(text: &str) -> String {
-    let mut chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while let Some(&c) = chars.get(i) {
-        let next = i.saturating_add(1);
-        let operand = if c == '~' && chars.get(next) != Some(&'/') {
-            let j = skip_blanks(&chars, next);
-            chars
-                .get(j)
-                .filter(|d| matches!(d, '"' | '\'' | '/'))
-                .map(|_| j)
-        } else if c == '/' && opens_regex(&chars, i) {
-            Some(i)
-        } else {
-            None
-        };
-        let Some(open) = operand else {
-            i = next;
-            continue;
-        };
-        let delim = chars.get(open).copied().unwrap_or('/');
-        let mut k = open.saturating_add(1);
-        while let Some(&d) = chars.get(k) {
-            if d == '\\' {
-                k = k.saturating_add(2);
-                continue;
-            }
-            if d == delim || d == '\n' {
-                break;
-            }
-            k = k.saturating_add(1);
-        }
-        if chars.get(k) == Some(&delim) {
-            for ch in chars.iter_mut().take(k.saturating_add(1)).skip(open) {
-                *ch = ' ';
-            }
-            i = k.saturating_add(1);
-        } else {
-            i = next;
-        }
-    }
-    chars.into_iter().collect()
-}
-
 /// Punctuation next to a quote, as JSON has it and a path does not.
 const JSON_MARKS: &[&str] = &["{\"", "[\"", "\":", "\",", "\"}", "\"]"];
 
@@ -6255,8 +6247,6 @@ fn path_check(
     let mut budget = MAX_WORDS;
     let dots = crate::gates::tamper::folders::dotglob(commands);
     // What a command prints stays shown only where nothing takes it for names or code.
-    let substitutes =
-        |w: &Word| w.dynamic && (w.text.contains("$(") || w.text.contains(['`', '<', '>']));
     let shown = !names_read(commands) && !commands.iter().flat_map(|c| &c.words).any(substitutes);
     let _at = Judged::enter();
     for (c, cmd) in commands.iter().enumerate() {
@@ -6352,7 +6342,7 @@ fn path_check(
         let judged = finds::judged_starts(cmd);
         for (i, files) in operands(cmd).iter().enumerate().skip(skip) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
-            if judged.contains(&i) {
+            if judged.contains(&i) || is_own_code(cmd, i) {
                 continue;
             }
             // A mount with a part the hook cannot know is the container guard's.
