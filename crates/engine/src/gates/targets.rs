@@ -498,6 +498,11 @@ pub(crate) struct Scope<'a> {
     /// A command before this one could make a folder (a link among them, or `mkdir`). Only with
     /// [`Scope::in_order`]; else it stays on.
     folders_may: bool,
+    /// On this pass a `cd` to a folder that is not there, and that nothing before it on the line makes,
+    /// fails ([`walk_failed_cds`]).
+    cds_fail: bool,
+    /// One has, before this command in the same shell.
+    cd_failed: bool,
     /// The line runs in the order it spells its commands, but is read line-wide (not
     /// [`Scope::in_order`]), and its container runs ([`runs_a_container`]) count as link makers
     /// only from where they run on: [`walk`] leaves them out of [`Scope::links_may`] until it
@@ -602,6 +607,8 @@ impl<'a> Scope<'a> {
             by_links: true,
             in_order: false,
             folders_may: true,
+            cds_fail: false,
+            cd_failed: false,
             containers_later: false,
             temp: TempPass::OWN,
             temp_read: Rc::default(),
@@ -612,6 +619,11 @@ impl<'a> Scope<'a> {
             defined: Vec::new(),
             wrappers_defined: false,
         }
+    }
+
+    /// Whether a `cd` before this command failed, on the pass [`walk_failed_cds`] makes.
+    pub(crate) fn after_failed_cd(&self) -> bool {
+        self.cd_failed
     }
 
     /// The number of the pass [`walk`] is on: a visitor that keeps what commands before one did
@@ -2047,27 +2059,29 @@ impl<'a> Scope<'a> {
     /// nothing before it on the line could make. A word the hook cannot work out, a pattern, and a
     /// place the system has elsewhere than it can tell are not judged.
     fn fails_to_enter(&self, word: &Word) -> bool {
-        if !self.in_order || self.folders_may || word.text == "-" {
-            return false;
-        }
+        self.in_order && !self.folders_may && self.missing_folder(word).is_some()
+    }
+
+    /// The folder that `cd word` names, when the hook can work it out and it is not there.
+    fn missing_folder(&self, word: &Word) -> Option<PathBuf> {
         // A folder `CDPATH` lists holds it, or may.
-        if self.searched(word).is_some() {
-            return false;
+        if word.text == "-" || self.searched(word).is_some() {
+            return None;
         }
         let texts = self.texts(word);
         let [text] = &texts[..] else {
-            return false;
+            return None;
         };
         if text.text.is_empty() || text.pattern || !text.empty.is_empty() {
-            return false;
+            return None;
         }
         let base = match &self.physical {
             Physical::At(real) => Some(real.as_path()),
             Physical::Same => self.dir.as_deref(),
             Physical::Unknown => None,
         };
-        rooted(&text.text, base).is_some_and(|path| {
-            crate::localfs::metadata(&path)
+        rooted(&text.text, base).filter(|path| {
+            crate::localfs::metadata(path)
                 .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
         })
     }
@@ -3937,6 +3951,126 @@ pub(crate) fn walk<'a>(
     end.unwrap_or(start)
 }
 
+/// [`walk`] over the line `parsed` as it runs where a `cd` goes to a folder that is not there and that
+/// nothing before it on the line makes: the `cd` fails, the shell stays where it was, and what the line
+/// runs regardless runs there (`cd app; rm -rf *`). `visit` gets only the commands after such a one,
+/// each round of a loop by itself: `for d in app site; do cd $d; rm -rf *; cd ..; done` climbs by one
+/// folder a round. For the guards of deletes, moves and locks, which take what they find here beside
+/// what [`walk`] shows them.
+pub(crate) fn walk_failed_cds<'a>(
+    parsed: &Parsed,
+    start: Scope<'a>,
+    visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
+) {
+    let goes = |cmd: &SimpleCommand| matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd");
+    let count = parsed.commands.len();
+    // One that all after it needs to have worked changes nothing (`cd app && make && ls`).
+    let matters = |(at, cmd): (usize, &SimpleCommand)| {
+        let runs_anyway = |later: usize| !parsed.succeeded_before(at, later);
+        goes(cmd) && (count > MAX_SHORT || (at + 1..count).any(runs_anyway))
+    };
+    // A script inside the line may hold one too.
+    if !parsed.commands.iter().enumerate().any(matters) && !parsed.nested {
+        return;
+    }
+    let mut start = start;
+    start.links_may = may_make_links(parsed);
+    start.by_links = goes_by_links(parsed);
+    start.cds_fail = true;
+    start.round = Rc::new(Round {
+        pass: usize::MAX,
+        ..Round::default()
+    });
+    let mut scripts = MAX_SCRIPTS;
+    let mut after = |cmd: &SimpleCommand, streams: Option<&Streams>, scope: &Scope<'a>| {
+        if scope.cd_failed {
+            visit(cmd, streams, scope);
+        }
+    };
+    walk_at(parsed, None, true, start, 0, &mut scripts, &mut after);
+}
+
+/// Whether the line `parsed` runs something where a `cd` that fails leaves it ([`walk_failed_cds`]).
+pub(crate) fn goes_on_after_a_failed_cd(parsed: &Parsed, start: Scope) -> bool {
+    let mut any = false;
+    walk_failed_cds(parsed, start, &mut |_, _, _| any = true);
+    any
+}
+
+/// Commands that make no folder, beside those that never make a link ([`NEVER_LINKS`]).
+const NEVER_FOLDERS: &[&str] = &[
+    "for", "foreach", "select", "case", "[[", "find", "sed", "gsed", "jq", "sort", "sleep", "read",
+    "exit", "return", "continue", "break", "local", "shift", "wait", "unlink", "shred", "trash",
+];
+
+/// Commands that make a folder only where one of their operands names it.
+const FOLDER_MAKERS: &[&str] = &[
+    "mkdir", "cp", "gcp", "mv", "gmv", "ln", "gln", "install", "rsync", "ditto",
+];
+
+/// Commands that end what a failed `cd` before them would go on with (`cd app || exit 1`), and names that
+/// scripts give a function which does.
+const LEAVES: &[&str] = &[
+    "exit", "return", "continue", "break", "exec", "kill", "die", "fail", "abort",
+];
+
+/// The rounds a loop runs.
+#[derive(Debug, Clone)]
+enum Rounds {
+    /// One for each of these words, which its variable holds in turn; empty where only their number is
+    /// known.
+    Known(usize, Vec<Text>),
+    Unknown,
+}
+
+/// How many words `text`, one of a loop's, stands for: a range in braces (`{1..5}`), or `$(seq 3)`.
+fn counted(text: &str) -> Option<usize> {
+    let number = |text: &str| text.trim().parse::<i64>().ok();
+    let count = |from: i64, to: i64| usize::try_from(from.abs_diff(to)).ok()?.checked_add(1);
+    if let Some(range) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+        let (from, to) = range.split_once("..")?;
+        return count(number(from)?, number(to)?);
+    }
+    let code = text.strip_prefix("$(").and_then(|t| t.strip_suffix(')'));
+    let code = code.or_else(|| text.strip_prefix('`')?.strip_suffix('`'))?;
+    let words: Vec<&str> = code.split_whitespace().collect();
+    match words.as_slice() {
+        ["seq", to] => count(1, number(to)?.max(1)),
+        ["seq", from, to] => count(number(from)?, number(to)?),
+        _ => None,
+    }
+}
+
+/// How many rounds the head `text` of a loop counts: `((i=0; i<3; i++))`.
+fn counted_head(text: &str) -> Option<usize> {
+    let head = text.strip_prefix("((")?.strip_suffix("))")?;
+    let parts: Vec<String> = head
+        .split(';')
+        .map(|part| part.split_whitespace().collect())
+        .collect();
+    let [first, test, step] = parts.as_slice() else {
+        return None;
+    };
+    let (name, from) = first.split_once('=')?;
+    let steps = [
+        format!("{name}++"),
+        format!("++{name}"),
+        format!("{name}+=1"),
+    ];
+    let test = test
+        .strip_prefix(name)
+        .filter(|_| !name.is_empty() && steps.contains(step))?;
+    let from: usize = from.parse().ok()?;
+    match test.strip_prefix("<=") {
+        Some(to) => (to.parse::<usize>().ok()? + 1).checked_sub(from),
+        None => test
+            .strip_prefix('<')?
+            .parse::<usize>()
+            .ok()?
+            .checked_sub(from),
+    }
+}
+
 /// One pass of [`walk`] over a line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Round {
@@ -3948,6 +4082,17 @@ struct Round {
 
 /// The most passes [`walk`] makes over a line for its loops ([`rounds`]).
 const MAX_ROUNDS: usize = 16;
+
+/// The most rounds of its loops that one walk over a line's steps takes ([`Walk::steps`]).
+const MAX_LOOPED: usize = 32;
+
+/// The most commands like `mkdir` that [`Walk::stays_missing`] compares a folder with; on a line with more,
+/// one of them makes it.
+const MAX_MAKERS: usize = 64;
+
+/// The longest line, in commands, that [`walk_failed_cds`] looks at for a `cd` that matters before it walks
+/// over it.
+const MAX_SHORT: usize = 64;
 
 /// The words of a loop's head, which tell it from the line's others.
 fn loop_key(args: &[Word]) -> String {
@@ -4309,7 +4454,7 @@ fn walk_at<'a>(
     let mut walk = Walk::over(parsed, depth);
     // The first step enters the line itself, and the last one leaves it.
     let steps = 1..parsed.steps.len();
-    let mut scope = walk.steps(steps, scope, true, scripts, visit);
+    let mut scope = walk.steps(steps, scope, None, scripts, visit);
     // The line's end comes after all it runs.
     if scope.in_order {
         scope.links_may = walk.made_links;
@@ -4330,6 +4475,10 @@ fn walk_at<'a>(
 /// A loop of a line that goes to another folder, as numbers of the line's steps.
 #[derive(Debug)]
 struct Loop {
+    /// The number of its `for`, where it is one.
+    head: Option<usize>,
+    /// Its commands, by their numbers.
+    commands: std::ops::Range<usize>,
     /// Its first step, after the `for` and its words where it is one.
     from: usize,
     /// The first step after it.
@@ -4384,7 +4533,13 @@ fn loops_that_move(parsed: &Parsed) -> Vec<Loop> {
             };
             // Past the subshells that its last command ends.
             let after = levels.get(last + 1..)?.iter().position(|at| *at == level);
+            let head = head.and_then(|at| match &parsed.steps[at] {
+                Step::Run(command) => Some(*command),
+                _ => None,
+            });
             Some(Loop {
+                head,
+                commands: first..end,
                 from,
                 to: after.map_or(parsed.steps.len(), |at| last + 1 + at),
             })
@@ -4407,6 +4562,21 @@ struct Walk<'p> {
     running: Option<usize>,
     /// An `eval` whose text the parse read has just ended.
     read_eval: bool,
+    /// With [`Scope::cds_fail`], the `cd`s of this round that failed, and the tests of a folder that is
+    /// not there, as numbers of the line's commands.
+    failed: Vec<usize>,
+    /// How many more rounds of its loops are walked.
+    rounds_left: usize,
+    makers: std::cell::OnceCell<Makers>,
+}
+
+/// The commands of a line that could make a folder, by their numbers.
+#[derive(Debug, Default)]
+struct Makers {
+    /// The first that could make any.
+    any: Option<usize>,
+    /// Those that make one only where an operand names it ([`FOLDER_MAKERS`]).
+    named: Vec<usize>,
 }
 
 /// The scopes around the one a walk is in, each with whether what changed in it stays
@@ -4425,17 +4595,241 @@ impl<'p> Walk<'p> {
             made_folders: false,
             running: None,
             read_eval: false,
+            failed: Vec::new(),
+            rounds_left: MAX_LOOPED,
+            makers: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The rounds of the loop `number`, whose `for` and words have just run in `scope`.
+    fn rounds(&self, number: usize, scope: &Scope) -> Rounds {
+        let head = self.loops[number].head;
+        let Some(head) = head.and_then(|at| self.parsed.commands.get(at)) else {
+            return Rounds::Unknown;
+        };
+        let args = head.words.get(1..).unwrap_or_default();
+        if let Some(count) = args.first().and_then(|word| counted_head(&word.text)) {
+            return Rounds::Known(count, Vec::new());
+        }
+        let listed = args.get(1).is_some_and(|word| word.text == "in");
+        let mut count = 0usize;
+        for word in args.iter().skip(2).filter(|_| listed) {
+            let texts = scope.texts(word);
+            let plain = |text: &Text| !text.pattern && text.empty.is_empty();
+            count += match counted(&word.text) {
+                Some(count) => count,
+                None if !texts.is_empty() && texts.iter().all(plain) => texts.len(),
+                None => return Rounds::Unknown,
+            };
+        }
+        let texts = scope.loop_texts(args);
+        match count {
+            0 => Rounds::Unknown,
+            _ if texts.len() == count => Rounds::Known(count, texts),
+            _ => Rounds::Known(count, Vec::new()),
+        }
+    }
+
+    /// The variable of the loop `number` holds the word of its round `at`, where the words are known.
+    fn takes_word(&self, number: usize, words: &[Text], at: usize, scope: &mut Scope) {
+        let head = self.loops[number].head;
+        let name = head.and_then(|at| self.parsed.commands.get(at)?.words.get(1));
+        if let Some((name, word)) = name.zip(words.get(at)) {
+            scope.set(&name.text, Value::Set(vec![word.clone()]), false);
+        }
+    }
+
+    /// Another round of the loop `number` begins: what failed in the one before may work in it. Not past
+    /// the bound on rounds.
+    fn begins_round(&mut self, number: usize) -> bool {
+        let Some(left) = self.rounds_left.checked_sub(1) else {
+            return false;
+        };
+        self.rounds_left = left;
+        let commands = &self.loops[number].commands;
+        self.failed.retain(|at| !commands.contains(at));
+        true
+    }
+
+    /// Whether the `cd` `cmd`, the line's command `index`, fails as [`walk_failed_cds`] has it.
+    fn cd_fails(&self, index: usize, cmd: &SimpleCommand, scope: &Scope) -> bool {
+        if !matches!(cmd.program().as_str(), "cd" | "chdir" | "pushd") {
+            return false;
+        }
+        let commands = &self.parsed.commands;
+        let apart = |s: &Streams| s.pipes_out || s.apart || s.carried;
+        let mut operands = cmd
+            .words
+            .iter()
+            .skip(1)
+            .filter(|word| !word.text.starts_with('-'));
+        let (Some(word), None) = (operands.next(), operands.next()) else {
+            return false;
+        };
+        if self.parsed.streams_of(index).is_some_and(apart) || is_stack_word(&word.text) {
+            return false;
+        }
+        if !self.stays_missing(index, word, scope) {
+            return false;
+        }
+        // Nor does it run where an `exit` follows as it fails, or as a test of its folder does.
+        let tested = commands[..index].iter().enumerate().any(|(at, test)| {
+            let mut names = test.words.iter().skip(1);
+            let named = is_test(test) && names.any(|name| name.text == word.text);
+            let negated = test.words.iter().any(|word| word.text == "!");
+            named && self.leaves_after(at, !negated)
+        });
+        !tested && !self.ends_on_failure(index) && !self.leaves_after(index, true)
+    }
+
+    /// Whether `set -e`, or a shell started with it (`bash -ec '…'`), ends the line where the command
+    /// `index` fails: not one that an `&&` or an `||` follows.
+    fn ends_on_failure(&self, index: usize) -> bool {
+        let sets = |cmd: &SimpleCommand| {
+            let mut words = cmd.words.iter().skip(1).map(|word| word.text.as_str());
+            cmd.program() == "set"
+                && words.any(|text| is_option_with(text, 'e') || text == "errexit")
+        };
+        // The parser keeps the script, not the shell that runs it.
+        let starts = |source: &str| {
+            let mut words = source.split_whitespace();
+            while let Some(word) = words.next() {
+                let mut options = words.clone().take_while(|word| word.starts_with('-'));
+                if shell::is_shell(&shell::base_name(word))
+                    && options.any(|option| is_option_with(option, 'e'))
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        let followed =
+            self.parsed.functions.is_empty() && self.parsed.stands_within(index + 1, index);
+        !followed
+            && (self.parsed.commands.iter().take(index).any(sets) || starts(&self.parsed.source))
+    }
+
+    /// Whether the line, or the round of a loop, ends where the command `index` `fails`, or else where it
+    /// succeeds: an `exit` or a `continue` comes before what runs in any case (`cd app || exit 1`), or a
+    /// function of the line's, which may hold one.
+    fn leaves_after(&self, index: usize, fails: bool) -> bool {
+        let commands = self.parsed.commands.iter().enumerate().skip(index + 1);
+        let mut after = commands
+            .take_while(|(at, _)| !self.parsed.stand_together(index, *at))
+            .filter(|(at, _)| self.parsed.succeeded_before(index, *at) != fails);
+        after.any(|(_, cmd)| {
+            let program = cmd.program();
+            let functions = &self.parsed.functions;
+            LEAVES.contains(&program.as_str()) || functions.iter().any(|f| f.name() == program)
+        })
+    }
+
+    /// Whether the test `cmd`, the line's command `index`, fails as the file or folder it asks for is not
+    /// there (`[ -d app ]`).
+    fn test_fails(&self, index: usize, cmd: &SimpleCommand, scope: &Scope) -> bool {
+        const THERE: &[&str] = &["-d", "-e", "-f", "-r", "-w", "-x", "-s"];
+        let either = |word: &Word| matches!(word.text.as_str(), "!" | "-o" | "||");
+        is_test(cmd)
+            && !cmd.words.iter().any(either)
+            && cmd.words.windows(2).any(|pair| {
+                THERE.contains(&pair[0].text.as_str()) && self.stays_missing(index, &pair[1], scope)
+            })
+    }
+
+    /// Whether what `word` of the line's command `index` names is not there, and nothing that runs before
+    /// it on the line makes it.
+    fn stays_missing(&self, index: usize, word: &Word, scope: &Scope) -> bool {
+        let commands = &self.parsed.commands;
+        let Some(folder) = scope.missing_folder(word) else {
+            return false;
+        };
+        // What runs before it: also what a loop around both runs in the round before.
+        let mut loops = self.parsed.loops().iter();
+        let looped = loops.rfind(|[from, to]| (*from..*to).contains(&index));
+        let before =
+            |at: usize| at < index || looped.is_some_and(|[from, to]| (*from..*to).contains(&at));
+        let makers = self.makers.get_or_init(|| self.makers());
+        if makers.any.is_some_and(before) || makers.named.len() > MAX_MAKERS {
+            return false;
+        }
+        let mut named = makers
+            .named
+            .iter()
+            .filter(|at| **at != index && before(**at));
+        !named.any(|at| self.makes_folder(&commands[*at], word, &folder, scope))
+    }
+
+    /// The commands of the line that could make a folder.
+    fn makers(&self) -> Makers {
+        let mut found = Makers::default();
+        for (at, cmd) in self.parsed.commands.iter().enumerate() {
+            let program = cmd.program();
+            if FOLDER_MAKERS.contains(&program.as_str()) {
+                found.named.push(at);
+                continue;
+            }
+            let mut words = cmd.words.iter().skip(1);
+            let makes = match NEVER_FOLDERS.contains(&program.as_str()) {
+                // `find … -exec mkdir`
+                true => words.any(|word| matches!(word.text.as_str(), "mkdir" | "cp" | "mv")),
+                false => !is_test(cmd) && may_make_link(self.parsed, cmd, &self.rebinds),
+            };
+            if makes && found.any.is_none() {
+                found.any = Some(at);
+            }
+        }
+        found
+    }
+
+    /// Whether `cmd` copies or moves to or from a path with a `..`, and no other command of the line, which
+    /// runs as it is spelled, could make a link. Typed code that names no way to make one makes ordinary
+    /// folders, but a name spelled out after the `..` counts (`new/../authorized_keys`).
+    fn copies_alone(&self, cmd: &SimpleCommand) -> bool {
+        const COPIERS: &[&str] = &["cp", "gcp", "mv", "gmv", "rsync", "ditto", "install"];
+        // `new/..`, `../x`
+        let names_no_more = |word: &Word| {
+            let text = word.text.trim_end_matches('/');
+            !names_parent(text) || text.ends_with("/..") || only_steps_back(text)
+        };
+        COPIERS.contains(&cmd.program().as_str())
+            && cmd.words.iter().any(|word| names_parent(&word.text))
+            && runs_as_spelled(self.parsed)
+            && !may_make_links_but(self.parsed, |other| {
+                let args = other.words.get(1..).unwrap_or_default();
+                let program = other.program();
+                std::ptr::eq(other, cmd)
+                    || (is_interpreter(&program)
+                        && runs_typed_code(&program, args)
+                        && cmd.words.iter().all(names_no_more)
+                        && !names_a_link(&self.parsed.source))
+            })
+    }
+
+    /// Whether `cmd`, one of [`FOLDER_MAKERS`], could make the `folder` that a `cd` names as `word`.
+    fn makes_folder(&self, cmd: &SimpleCommand, word: &Word, folder: &Path, scope: &Scope) -> bool {
+        let operands = cmd.words.iter().skip(1);
+        let mut operands = operands
+            .filter(|word| !word.text.starts_with('-'))
+            .peekable();
+        operands.peek().is_none()
+            || operands.any(|operand| {
+                let paths = scope.paths(operand);
+                let near = |path: &PathBuf| path.starts_with(folder) || folder.starts_with(path);
+                operand.text == word.text || paths.is_empty() || paths.iter().any(near)
+            })
     }
 
     /// The steps `range`, from a scope as `start`. A loop that ends in another folder than it began in
     /// runs its commands there from its second round on: with `again`, its steps are walked once more
-    /// from where they ended, and the line goes on from the first round's end.
+    /// for each round it has left, from where the one before ended, and the line goes on from the last
+    /// one's end. Where the number of rounds is not known they are walked once more, and the line goes
+    /// on from the first round's end. `of`: the loop that they are a round of, whose own loops run
+    /// again in it.
     fn steps<'a>(
         &mut self,
         range: std::ops::Range<usize>,
         start: Scope<'a>,
-        again: bool,
+        of: Option<usize>,
         scripts: &mut usize,
         visit: &mut dyn FnMut(&SimpleCommand, Option<&Streams>, &Scope<'a>),
     ) -> Scope<'a> {
@@ -4449,15 +4843,44 @@ impl<'p> Walk<'p> {
         };
         let mut outer: Outer<'a> = Vec::new();
         let mut scope = start;
-        let mut begun = vec![None; self.loops.len()];
+        let mut begun: Vec<Option<(_, Rounds)>> = vec![None; self.loops.len()];
         for at in range.start..=range.end {
-            for (number, begun) in begun.iter_mut().enumerate().filter(|_| again) {
-                let Loop { from, to } = self.loops[number];
-                if at == to && begun.take().is_some_and(|begun| begun != place(&scope)) {
-                    self.steps(from..to, scope.clone(), false, scripts, visit);
+            for (number, begun) in begun.iter_mut().enumerate() {
+                // Those inside it come before it ([`Parsed::loops`]).
+                if of.is_some_and(|of| number >= of) {
+                    break;
+                }
+                let (from, to) = (self.loops[number].from, self.loops[number].to);
+                if let Some((before, rounds)) = begun.take_if(|_| at == to) {
+                    let moved = before != place(&scope);
+                    match rounds {
+                        Rounds::Known(count, words) if moved || scope.cds_fail => {
+                            for round in 1..count.min(MAX_ROUNDS) {
+                                let was = place(&scope);
+                                if !self.begins_round(number) {
+                                    break;
+                                }
+                                if scope.cds_fail {
+                                    self.takes_word(number, &words, round, &mut scope);
+                                }
+                                scope = self.steps(from..to, scope, Some(number), scripts, visit);
+                                if place(&scope) == was && !scope.cds_fail {
+                                    break;
+                                }
+                            }
+                        }
+                        Rounds::Unknown if moved && self.begins_round(number) => {
+                            self.steps(from..to, scope.clone(), Some(number), scripts, visit);
+                        }
+                        _ => {}
+                    }
                 }
                 if at == from {
-                    *begun = Some(place(&scope));
+                    let rounds = self.rounds(number, &scope);
+                    if let (Rounds::Known(_, words), true) = (&rounds, scope.cds_fail) {
+                        self.takes_word(number, words, 0, &mut scope);
+                    }
+                    *begun = Some((place(&scope), rounds));
                 }
             }
             let step = match at < range.end {
@@ -4510,7 +4933,7 @@ impl<'p> Walk<'p> {
                 let mut walk = Walk::over(self.parsed, self.depth + 1);
                 walk.running = Some(k);
                 let mut scripts = *scripts;
-                walk.steps(body, scope.clone(), true, &mut scripts, visit);
+                walk.steps(body, scope.clone(), None, &mut scripts, visit);
             }
             return;
         }
@@ -4569,14 +4992,37 @@ impl<'p> Walk<'p> {
                 let Some(cmd) = parsed.commands.get(*index) else {
                     return;
                 };
+                if scope.cds_fail {
+                    let needs = |failed: &usize| parsed.succeeded_before(*failed, *index);
+                    let left_out = self.failed.iter().any(needs);
+                    // One that a test of its folder keeps from running leaves the shell there as well.
+                    if self.cd_fails(*index, cmd, scope) {
+                        scope.cd_failed = true;
+                        self.failed.push(*index);
+                        return;
+                    }
+                    if left_out {
+                        return;
+                    }
+                    if self.test_fails(*index, cmd, scope) {
+                        self.failed.push(*index);
+                    }
+                }
                 let makes = scope.in_order && may_make_link(parsed, cmd, &self.rebinds);
                 if scope.in_order {
                     scope.links_may = self.made_links || makes;
                     scope.folders_may = self.made_folders;
                 }
+                // A copy opens its destination before it makes anything there: nothing but another command of
+                // the line can make `new` a link for its `new/..`.
+                let links_may = scope.links_may;
+                if links_may && self.copies_alone(cmd) {
+                    scope.links_may = false;
+                }
                 let last = self.takes_last.then(|| parsed.streams_of(*index));
                 let last = last.and_then(|streams| scope.last_word(cmd, streams));
                 self.run(at, *index, cmd, scope, scripts, visit);
+                scope.links_may = links_may;
                 if let Some(last) = last {
                     scope.set("_", last, false);
                 }
@@ -4764,7 +5210,7 @@ fn call<'a>(
     let body = function.steps();
     let mut walk = Walk::over(parsed, depth + 1);
     walk.running = Some(k);
-    let mut after = walk.steps(body, inside, true, scripts, visit);
+    let mut after = walk.steps(body, inside, None, scripts, visit);
     for (name, variable) in kept {
         match variable {
             Some(variable) => after.variables.insert(name, variable),
@@ -5442,11 +5888,14 @@ impl Retooled {
 }
 
 /// Whether `folder`, an entry a line gives PATH, may be one the line itself fills: where it runs, one
-/// below it by a relative name, a temporary folder, or one a substitution names.
+/// below it by a relative name or `$PWD` (not npm's `$PWD/node_modules/.bin`), a temporary folder, or one a
+/// substitution names.
 fn is_own_folder(folder: &str) -> bool {
     let folder = folder.trim_matches(['"', '\'']);
     let relative = !folder.starts_with(['/', '~', '$']);
+    let here = folder.starts_with("$PWD") || folder.starts_with("${PWD}");
     relative
+        || (here && !folder.ends_with("/node_modules/.bin"))
         || folder.starts_with("$(")
         || folder.contains("TMPDIR")
         || ["/tmp", "/private/tmp", "/var/tmp"]
@@ -5896,6 +6345,11 @@ fn tied(name: &str) -> Option<(&'static str, bool)> {
         "CDPATH" => Some(("cdpath", false)),
         _ => None,
     }
+}
+
+/// Whether `cmd` is a test of the shell's (`[ -d x ]`).
+fn is_test(cmd: &SimpleCommand) -> bool {
+    matches!(cmd.program().as_str(), "[" | "[[" | "test")
 }
 
 /// Whether `text` names an entry of the directory stack: `+N` or `-N`.

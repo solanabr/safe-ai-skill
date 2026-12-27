@@ -1721,7 +1721,7 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
     // A `cd -P` makes `$PWD` the folder itself, not the link that led there.
     let mut physical = false;
     let mut pass = 0;
-    targets::walk(&parsed, start, &mut |cmd, _, scope| {
+    let mut judge = |cmd: &SimpleCommand, _: Option<&shell::Streams>, scope: &targets::Scope| {
         // Each pass over the line starts where the line does.
         if scope.pass() != pass {
             (pass, through, physical) = (scope.pass(), false, false);
@@ -1786,7 +1786,10 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
                 out.extend(judged(&places, &change, target, recursive, None, shown));
             }
         }
-    });
+    };
+    targets::walk(&parsed, start.clone(), &mut judge);
+    // Where a `cd` to a folder that is not there leaves the shell.
+    targets::walk_failed_cds(&parsed, start, &mut judge);
     for code in typed_code(&parsed).into_iter().filter(|_| typed) {
         for (change, target, recursive) in typed_changes(code, &places, home.as_deref(), cwd) {
             out.extend(judged(&places, &change, target, recursive, None, None));

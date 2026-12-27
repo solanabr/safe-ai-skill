@@ -4462,10 +4462,25 @@ fn check_text(
                 let starts = [Some(i + 1), subst_ends[i].map(|j| j + 1)];
                 let judged = (reading == Reading::Written).then_some(starts);
                 for start in judged.into_iter().flatten().flatten() {
-                    if let Some(sub) = toks.get(start..).and_then(mutating_invocation) {
-                        if !runs.inert(protected, budget)? {
-                            return Ok(Some(subcommand_reason(&sub)));
-                        }
+                    let Some(sub) = toks.get(start..).and_then(mutating_invocation) else {
+                        continue;
+                    };
+                    if runs.inert(protected, budget)? {
+                        continue;
+                    }
+                    // Beside a word the line does not show it may be a file (`cp <engine> "$T"`).
+                    let mut as_file = sub.contains(COMPUTED);
+                    if as_file {
+                        budget.spend(text.len().saturating_mul(2))?;
+                        let named = |tok: &&Tok| match tok {
+                            Tok::Word(raw) => normalize_word(raw, protected) == word,
+                            _ => false,
+                        };
+                        let times = toks.iter().filter(named).count();
+                        as_file = names_as_file(runs.command, &word, times, protected);
+                    }
+                    if !as_file {
+                        return Ok(Some(subcommand_reason(&sub)));
                     }
                 }
                 run_by_name = args(&toks[i + 1..])
@@ -5186,6 +5201,9 @@ fn subst_ends(toks: &[Tok]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// What [`mutating_subcommand`] calls one that the line does not show.
+const COMPUTED: &str = "computed at runtime";
+
 /// The mutating subcommand (for the message) when the binary is run with one.
 fn mutating_invocation(rest: &[Tok]) -> Option<String> {
     // A brace group splits into words (`{mode,autopilot}` → `mode autopilot`).
@@ -5209,7 +5227,7 @@ fn mutating_args(args: &[Word]) -> Option<String> {
 fn mutating_subcommand(mut args: impl Iterator<Item = (String, bool)>) -> Option<String> {
     let (sub, computed) = args.next()?;
     if computed {
-        return Some("<subcommand computed at runtime>".to_string());
+        return Some(format!("<subcommand {COMPUTED}>"));
     }
     if MUTATING_SUBCOMMANDS.contains(&sub.as_str())
         || HOOK_SUBCOMMANDS.contains(&sub.as_str())
@@ -5225,7 +5243,7 @@ fn mutating_subcommand(mut args: impl Iterator<Item = (String, bool)>) -> Option
         // `verify check <dir>` only scans and writes nothing.
         "verify" => match args.next() {
             None => Some("verify".to_string()),
-            Some((_, true)) => Some("verify <action computed at runtime>".to_string()),
+            Some((_, true)) => Some(format!("verify <action {COMPUTED}>")),
             Some((a, false)) if matches!(a.as_str(), "session" | "approve" | "trust") => {
                 Some(format!("verify {a}"))
             }
@@ -5255,6 +5273,160 @@ fn is_binary(word: &str) -> bool {
         || base
             .strip_prefix("safe-ai-skill-")
             .is_some_and(is_build_suffix)
+}
+
+/// Programs that take the engine's path as a file they show, copy, move or change, beside
+/// [`INERT_PROGRAMS`].
+const FILE_PROGRAMS: &[&str] = &[
+    "sha1sum",
+    "sha512sum",
+    "md5",
+    "md5sum",
+    "cksum",
+    "du",
+    "rm",
+    "chmod",
+    "codesign",
+    "otool",
+    "nm",
+    "strip",
+    "strings",
+    "size",
+    "lipo",
+    "xattr",
+    "cmp",
+    "ln",
+    "realpath",
+    "readlink",
+    "basename",
+    "dirname",
+    "rsync",
+    "install",
+    "tar",
+    "zip",
+    "gzip",
+    "xz",
+];
+
+/// The options with which one of [`FILE_PROGRAMS`] runs another program: letters in a group, and long
+/// ones.
+const FILE_STARTERS: &[(&str, &str, &[&str])] = &[
+    ("rsync", "e", &["--rsh", "--rsync-path"]),
+    (
+        "tar",
+        "IF",
+        &[
+            "--use-compress-program",
+            "--to-command",
+            "--checkpoint-action",
+            "--info-script",
+            "--new-volume-script",
+            "--rsh-command",
+            "--rmt-command",
+        ],
+    ),
+    ("zip", "T", &["--unzip-command"]),
+    ("install", "", &["--strip-program"]),
+];
+
+/// Whether `cmd` takes its operands as files and runs none of them, nor prints them as text (`echo`).
+fn handles_files(cmd: &SimpleCommand) -> bool {
+    let Some((first, args)) = cmd.words.split_first() else {
+        return false;
+    };
+    let program = first.text.as_str();
+    if matches!(program, "echo" | "printf") {
+        return false;
+    }
+    let starter = FILE_STARTERS.iter().find(|(name, ..)| *name == program);
+    let starts = starter.is_some_and(|(_, letters, longs)| {
+        args.iter().enumerate().any(|(at, arg)| {
+            let (name, value) = match arg.text.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg.text.as_str(), None),
+            };
+            // `tar cIf x`: its first word may be a group without a dash.
+            let group = match name.strip_prefix('-') {
+                Some(group) => (!group.starts_with('-')).then_some(group),
+                None => (program == "tar" && at == 0).then_some(name),
+            };
+            // A long option may be cut short.
+            let long = name.len() > 3 && longs.iter().any(|long| long.starts_with(name));
+            let next = || {
+                args.get(at + 1)
+                    .filter(|w| !w.dynamic)
+                    .map(|w| w.text.as_str())
+            };
+            let value = value.filter(|_| !arg.dynamic).or_else(next);
+            let ssh = |text: &str| text.split_whitespace().next() == Some("ssh");
+            let named = long || group.is_some_and(|group| group.contains(|c| letters.contains(c)));
+            named && !(program == "rsync" && value.is_some_and(ssh))
+        })
+    });
+    !starts && (FILE_PROGRAMS.contains(&program) || inert_command(cmd))
+}
+
+/// Whether the line `command`, whose text spells the engine's path `word` as often as `times` says, only
+/// handles it as a file: each is an operand of a program that takes files (`cp <engine> "$T"/x`, `ls -la
+/// <engine> $X`). Not where the line may also run it, or the copy: a program by its path, by a name it
+/// computes or by one those files are given, with one of the engine's own commands or one the line does
+/// not show; code or a script that the line does not show, or that starts programs; and a program that runs
+/// what a pipe hands it.
+fn names_as_file(command: &str, word: &str, times: usize, protected: &Protected) -> bool {
+    let parsed = shell::parse(command);
+    let unread = parsed.unparseable
+        || parsed.too_deep
+        || parsed.unread_code
+        || parsed.substituted_code
+        || !parsed.opaque_shell_scripts.is_empty()
+        || !parsed.decoded.is_empty()
+        || !parsed.arg_files.is_empty();
+    let runs_code = || {
+        let code = interpreter_code(&parsed);
+        code.iter()
+            .any(|(program, code)| shell::starts_program_in(program, code))
+    };
+    let runs_written = || {
+        let mut files = parsed.output_files.iter();
+        files.any(|file| mentions::may_run(&parsed, file))
+    };
+    if times == 0 || unread || runs_code() || runs_written() {
+        return false;
+    }
+    let is_it = |arg: &&Word| normalize_word(&arg.text, protected) == word;
+    let retooled = targets::Retooled::of(&parsed);
+    let handles = |cmd: &SimpleCommand| handles_files(cmd) && !retooled.renames(&cmd.program());
+    let operands = |cmd: &SimpleCommand| match handles(cmd) {
+        true => cmd.words.iter().skip(1).filter(is_it).count(),
+        false => 0,
+    };
+    // What a copy or a link of it may be called.
+    let handled = parsed.commands.iter().filter(|cmd| operands(cmd) > 0);
+    let last = |arg: &Word| {
+        arg.text
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .map(str::to_string)
+    };
+    let files: HashSet<String> = handled
+        .flat_map(|cmd| cmd.words.iter().skip(1).filter_map(last))
+        .collect();
+    let may_run_it = |(at, cmd): (usize, &SimpleCommand)| {
+        let Some((first, args)) = cmd.words.split_first() else {
+            return false;
+        };
+        let piped = parsed.streams_of(at).is_some_and(|s| s.pipes_in);
+        let named = first.dynamic || first.text.contains('/') || files.contains(&first.text);
+        // `$CMD`: all of the command may be in it.
+        let unnamed = first.dynamic && !first.text.contains('/');
+        super::bash::dynamic_script(cmd).is_some()
+            || (piped && !handles(cmd) && !mentions::passes_on(cmd))
+            || unnamed
+            || (named && mutating_args(args).is_some())
+    };
+    !parsed.commands.iter().enumerate().any(may_run_it)
+        && parsed.commands.iter().map(operands).sum::<usize>() >= times
 }
 
 /// `darwin-arm64`, `linux-x64`, `windows-x64`: the suffix of a release binary name.
@@ -9968,11 +10140,24 @@ fn decide_line_writes(
         .iter()
         .any(|cmd| NETWORK_SOURCES.contains(&cmd.program().as_str()));
     let from_outside = |touch: &Touch| outside || matches!(touch.op, Op::Write(Content::Remote));
+    // Whether a `cd` that fails may leave the line where it was.
+    let stays = OnceCell::new();
+    let stays = || {
+        *stays.get_or_init(|| {
+            let env = |name: &str| std::env::var(name).ok();
+            let project = crate::gates::envread::session_root(cwd);
+            let home = homes.home.as_deref();
+            let start = targets::Scope::new(&env, home, project.as_deref(), cwd, false);
+            targets::goes_on_after_a_failed_cd(parsed, start)
+        })
+    };
     for touch in &touches {
-        // The sandbox block is only judged where the line really is: the same path below another
-        // directory it passed through may be one it has nothing to do with.
-        let elsewhere =
-            |path: &Path| !touch.glob && touch.here.as_ref().is_some_and(|h| !path.starts_with(h));
+        // The sandbox block and the rules in a settings file are only judged where the line really is:
+        // the same path below another directory it passed through may be one it has nothing to do with.
+        let elsewhere = |path: &Path| {
+            let away = |here: &PathBuf| !path.starts_with(here);
+            !touch.glob && touch.here.as_ref().is_some_and(away) && !stays()
+        };
         let sandbox = |path: &Path, shown: &str, before: &str, after: &str| {
             if elsewhere(path) {
                 return None;
@@ -9986,6 +10171,7 @@ fn decide_line_writes(
             command,
             places: &places,
             written: &written,
+            elsewhere: &elsewhere,
         };
         for (path, kind) in touch_targets(touch, &guarded, homes, dots) {
             if switching && turns_switch_on(kind, &path, touch, &line) {
@@ -11416,6 +11602,8 @@ struct Line<'a> {
     /// What it writes to each path: its one text, or `None` when that is not shown or the path is
     /// written more than once.
     written: &'a HashMap<String, Option<Rc<str>>>,
+    /// Whether a path the touch may name is one below a directory the line has left by then.
+    elsewhere: &'a dyn Fn(&Path) -> bool,
 }
 
 /// The deny for deleting a `.claude` directory whose local settings hold a sandbox block, wherever
@@ -11450,6 +11638,7 @@ fn judge_bash(
         command,
         places,
         written,
+        elsewhere,
     } = line;
     let shown: String = touch.raw.chars().take(160).collect();
     let unknown_write = || {
@@ -11604,7 +11793,10 @@ fn judge_bash(
     unshown |= texts.is_empty();
     // With the file go the rules it holds. An edit the line does not show asks at every setting, and so
     // does this.
-    let goes = matches!(op, Op::Delete) && kind == Guarded::Settings && holds_rules(before);
+    let goes = matches!(op, Op::Delete)
+        && kind == Guarded::Settings
+        && !elsewhere(path)
+        && holds_rules(before);
     let mut verdict = None;
     for after in &texts {
         if let Some(v) = judge_text(kind, path, &shown, before, after, exact, sandbox) {

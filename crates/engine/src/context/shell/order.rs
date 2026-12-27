@@ -1,6 +1,6 @@
 //! Which commands of a line have surely run by the time a later one does.
 
-use super::{assignment_name, Parsed, Word};
+use super::{assignment_name, is_reserved, Parsed, Word};
 
 /// What the commands of a line stand under. A condition is what has to hold for a part of the line to
 /// run: a branch is taken, a loop's or a function's body runs, the command before `&&` succeeds. They
@@ -28,7 +28,8 @@ pub struct Order {
     /// The conditions taken to hold: `&&` after a command that surely succeeds ([`succeeds`]).
     assumed: Vec<usize>,
     /// The conditions that hold only when one command has succeeded, each with that command: `&&` after
-    /// it alone, not after a pipe, a compound command, `!` or an `||`.
+    /// it alone, not after a pipe, a compound command, `!` or an `||`, and the branch of an `if` that asks
+    /// it (`if a; then b; fi`).
     succeeded: Vec<(usize, usize)>,
     /// The branches of each `if` that has an `else`, as the conditions they stand under: one of them runs
     /// whenever the `if` does.
@@ -55,6 +56,23 @@ impl Parsed {
         let at = self.order.commands.get(later).copied();
         let needed = |condition: usize| self.order.succeeded.contains(&(earlier, condition));
         earlier < later && std::iter::successors(at, around).any(needed)
+    }
+
+    /// Whether the two commands stand under the same condition: one runs whenever the other does.
+    pub fn stand_together(&self, one: usize, other: usize) -> bool {
+        let under = |at: usize| self.order.commands.get(at);
+        under(one).is_some() && under(one) == under(other)
+    }
+
+    /// Whether `commands[inner]` stands under a further condition within that of `commands[outer]`: after
+    /// an `&&` or an `||` that follows it, or in a branch.
+    pub fn stands_within(&self, inner: usize, outer: usize) -> bool {
+        let around = |&at: &usize| self.order.around.get(at.checked_sub(1)?).copied();
+        let under = |at: usize| self.order.commands.get(at).copied();
+        let (Some(inner), Some(outer)) = (under(inner), under(outer)) else {
+            return false;
+        };
+        std::iter::successors(around(&inner), around).any(|at| at == outer)
     }
 
     /// For each of the line's commands, the number of the first command that starts only once it has
@@ -264,6 +282,10 @@ pub(super) struct Place {
     ifs: Vec<Option<(Vec<usize>, bool)>>,
     /// For each of them, when it is a loop: how many commands were read before it.
     loops: Vec<Option<usize>>,
+    /// The pipeline being read begins with `!`.
+    negated: bool,
+    /// In what an `if` asks, the commands that have succeeded when the last list has.
+    asked: Vec<usize>,
 }
 
 impl Place {
@@ -274,7 +296,42 @@ impl Place {
             body: false,
             ifs: Vec::new(),
             loops: Vec::new(),
+            negated: false,
+            asked: Vec::new(),
         }
+    }
+
+    /// The command that the pipeline which ends here is, by itself: what stands after its `&&` runs only
+    /// when it has succeeded. Not with a pipe, a compound command, `!` or an `||` before it. `words`: the
+    /// last ones read.
+    fn alone(&self, order: &Order, words: &[Word]) -> Option<usize> {
+        let (from, pipes, compounds) = self.block.pipeline;
+        // Those of a substitution in it have ended by now.
+        let mut open = order.pipes.iter().skip(pipes).map(|pipe| pipe[2]);
+        let mut around = order.compounds.iter().skip(compounds).map(|c| c[1]);
+        let alone = open.all(|to| to != usize::MAX) && around.all(|to| to != usize::MAX);
+        let plain = !self.negated && words.iter().any(|w| !is_reserved(w));
+        let last = order.commands.len().checked_sub(1)?;
+        (plain && alone && !self.block.otherwise && last >= from).then_some(last)
+    }
+
+    /// The commands that have succeeded when the list which ends here has, whose last one is `alone`
+    /// ([`Place::alone`]).
+    fn needed(&self, order: &Order, alone: Option<usize>) -> Vec<usize> {
+        let mut found: Vec<usize> = alone.into_iter().collect();
+        let mut at = order.here;
+        for &(command, condition) in order.succeeded.iter().rev() {
+            while at > condition {
+                at = order.around[at - 1];
+            }
+            if at <= self.block.condition {
+                break;
+            }
+            if at == condition {
+                found.push(command);
+            }
+        }
+        found
     }
 
     /// `|`
@@ -286,13 +343,8 @@ impl Place {
     /// `&&`: what follows runs when the command of `words` before it succeeds, or what stands there.
     pub(super) fn and(&mut self, order: &mut Order, words: &[Word]) {
         let sure = succeeds(words);
-        let plain = words.first().is_some_and(|w| w.quoted || w.text != "!");
-        let (from, pipes, compounds) = self.block.pipeline;
-        // Those of a substitution in it have ended by now.
-        let mut open = order.pipes.iter().skip(pipes).map(|pipe| pipe[2]);
-        let mut around = order.compounds.iter().skip(compounds).map(|c| c[1]);
-        let alone = open.all(|to| to != usize::MAX) && around.all(|to| to != usize::MAX);
-        let alone = plain && alone && !self.block.otherwise && order.commands.len() > from;
+        let alone = self.alone(order, words);
+        self.negated = false;
         self.block.pipeline_ends(order);
         if std::mem::take(&mut self.block.otherwise) {
             order.here = self.block.condition;
@@ -301,20 +353,40 @@ impl Place {
         if sure {
             order.assumed.push(order.here);
         }
-        if alone {
-            order.succeeded.push((order.commands.len() - 1, order.here));
+        if let Some(command) = alone {
+            order.succeeded.push((command, order.here));
         }
     }
 
     /// `||`
     pub(super) fn or(&mut self, order: &mut Order) {
+        self.negated = false;
         self.block.pipeline_ends(order);
         self.block.otherwise = true;
         order.under(self.block.condition);
     }
 
-    /// A list ends. One that ends in `&` may still run when the next one does.
-    pub(super) fn next(&mut self, order: &mut Order, background: bool) {
+    /// `words`, where an `if` asks them, else nothing: what [`Place::next`] gets of a command.
+    pub(super) fn words_asked(&self, words: &[Word]) -> Vec<Word> {
+        match self.ifs.last() {
+            Some(Some(_)) => words.to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A list of which `words` were read last ends. One that ends in `&` may still run when the next one
+    /// does.
+    pub(super) fn next(&mut self, order: &mut Order, background: bool, words: &[Word]) {
+        // After its `;` a blank line may follow.
+        let read = order.commands.len() > self.block.list;
+        if read && matches!(self.ifs.last(), Some(Some(_))) {
+            let alone = self.alone(order, words);
+            self.asked = match background {
+                true => Vec::new(),
+                false => self.needed(order, alone),
+            };
+        }
+        self.negated = false;
         self.block.pipeline_ends(order);
         if background {
             let here = order.commands.len();
@@ -357,6 +429,11 @@ impl Place {
                         branches.push(order.here);
                     }
                     *otherwise |= word == "else";
+                    let asked = std::mem::take(&mut self.asked);
+                    if word == "then" {
+                        let holds = asked.into_iter().map(|command| (command, order.here));
+                        order.succeeded.extend(holds);
+                    }
                 }
             }
             "}" | "fi" | "done" | "esac" => {
@@ -372,6 +449,7 @@ impl Place {
                     order.branches.push(branches);
                 }
             }
+            "!" => self.negated = true,
             _ => {}
         }
     }
@@ -465,6 +543,15 @@ mod tests {
             "a && x | b",
             "a && if x; then b; fi",
             "if x; then a && b; fi",
+            // What an `if` asks, in its branch.
+            "if a; then b; fi",
+            "if a\nthen\n  x\n  b\nfi",
+            "if x; a; then b; fi",
+            "if x && a; then b; fi",
+            "if a && x; then b; fi",
+            "if a && x && y; then z && b; fi",
+            "if x; then y; elif a; then b; fi",
+            "if a; then if x; then b; fi; fi",
         ] {
             assert!(succeeded(line), "{line}");
         }
@@ -480,7 +567,18 @@ mod tests {
             "(a) && b",
             "(a && x) && b",
             "{ a; } && b",
-            "if a; then b; fi",
+            "if ! a; then b; fi",
+            "if ! a && x; then b; fi",
+            "if a || x; then b; fi",
+            "if a && x || y; then b; fi",
+            "if a; x; then b; fi",
+            "if (a); then b; fi",
+            "if a | x; then b; fi",
+            "if a; then x; else b; fi",
+            "if a; then x; fi; b",
+            "if a; then x; elif y; then b; fi",
+            "if x; then a; fi; if y; then b; fi",
+            "if a & then b; fi",
             "a & b",
             "a && x || b",
             "b && a",

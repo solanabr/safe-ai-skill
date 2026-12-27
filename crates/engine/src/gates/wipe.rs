@@ -262,6 +262,8 @@ struct Hit {
     keeps_git: bool,
     /// Read through a part the hook cannot work out, as any name there ([`any_name_texts`]).
     any_name: bool,
+    /// After a `cd` that fails, as its folder is not there ([`targets::walk_failed_cds`]).
+    failed_cd: bool,
 }
 
 impl Hit {
@@ -273,6 +275,7 @@ impl Hit {
     fn after_cd(shown: &str) -> Hit {
         Hit {
             any_name: false,
+            failed_cd: false,
             shown: shown.to_string(),
             kind: Kind::AfterCd,
             all: false,
@@ -287,6 +290,7 @@ impl Hit {
         }
         Hit {
             any_name: false,
+            failed_cd: false,
             shown: shown.to_string(),
             kind: Kind::Unplaced,
             all: false,
@@ -300,6 +304,7 @@ impl Hit {
     fn unlooked(shown: &str) -> Hit {
         Hit {
             any_name: false,
+            failed_cd: false,
             shown: shown.to_string(),
             kind: Kind::Unlooked,
             all: false,
@@ -312,6 +317,7 @@ impl Hit {
     fn made(part: &Path) -> Hit {
         Hit {
             any_name: false,
+            failed_cd: false,
             shown: part.display().to_string(),
             kind: Kind::Made,
             all: false,
@@ -325,6 +331,7 @@ impl Hit {
     fn unnamed(shown: &str) -> Hit {
         Hit {
             any_name: false,
+            failed_cd: false,
             shown: shown.to_string(),
             kind: Kind::Unnamed,
             all: true,
@@ -561,7 +568,8 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
     let mut kept = Kept::default();
     let mut reads = Reads::default();
     let mut pass = 0;
-    targets::walk(&parsed, start(), &mut |cmd, streams, scope| {
+    let mut judge = |cmd: &SimpleCommand, streams: Option<&shell::Streams>, scope: &Scope| {
+        let earlier = found.len();
         if scope.pass() != pass {
             pass = scope.pass();
             kept = Kept::default();
@@ -591,7 +599,11 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
         found.extend(deleted(cmd, scope, &places, &mut reads).filter(lost));
         // On each name of the loop it is in, where the line shows them; also in a script it runs there
         // (`bash -c "rm -rf '$f'"`).
-        let Some(at) = at.filter(|_| !looped.is_empty()) else {
+        let at = at.filter(|_| !looped.is_empty() && !scope.after_failed_cd());
+        let Some(at) = at else {
+            for (hit, _) in found.iter_mut().skip(earlier) {
+                hit.failed_cd = scope.after_failed_cd();
+            }
             return;
         };
         let script = dynamic_script(cmd).map(|script| shell::parse(&script).commands);
@@ -609,7 +621,10 @@ fn hits(command: &str, session: &Session, tier: Tier) -> (Vec<(Hit, How)>, bool)
                 }
             }
         }
-    });
+    };
+    targets::walk(&parsed, start(), &mut judge);
+    // Where a `cd` to a folder that is not there leaves the shell.
+    targets::walk_failed_cds(&parsed, start(), &mut judge);
     (found, reads.unread)
 }
 
@@ -1421,6 +1436,7 @@ impl Places {
             let path = path.to_string_lossy().into_owned();
             Some(Hit {
                 any_name: false,
+                failed_cd: false,
                 shown: shown.to_string(),
                 kind,
                 all,
@@ -1532,6 +1548,7 @@ impl Places {
         let kind = self.classify(git, false)?;
         (kind == Kind::Git).then(|| Hit {
             any_name: false,
+            failed_cd: false,
             shown: git.to_string_lossy().into_owned(),
             kind,
             all: false,
@@ -2055,8 +2072,20 @@ fn unset(hit: &Hit, name: &str) -> String {
     }
 }
 
-/// Why a delete is refused, in one sentence.
+/// Why a delete is refused, in one sentence, and one more where a `cd` before it fails.
 fn refusal(hit: &Hit, how: How) -> String {
+    let why = refused(hit, how);
+    match hit.failed_cd {
+        true => format!(
+            "{why} The folder that a `cd` before it names is not there, so the `cd` fails and the line goes \
+             on where it was: write `cd … && …`."
+        ),
+        false => why,
+    }
+}
+
+/// [`refusal`] of the delete by itself.
+fn refused(hit: &Hit, how: How) -> String {
     if matches!(how, How::Move | How::Remove) {
         return moved_refusal(hit, how);
     }
@@ -2858,6 +2887,7 @@ fn keypair_read(
                 };
                 return Some(Hit {
                     any_name: false,
+                    failed_cd: false,
                     shown,
                     kind: Kind::Keypair,
                     all: false,

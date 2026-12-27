@@ -193,7 +193,7 @@ impl Lexer<'_> {
             self.skip_blanks();
             let Some(c) = self.peek() else {
                 let reads = self.flush(&mut cmd, indirect || after_break, false);
-                self.place.next(&mut self.out.order, false);
+                self.place.next(&mut self.out.order, false, &[]);
                 self.here_documents(bodies, line_reads.max(reads));
                 break;
             };
@@ -214,11 +214,12 @@ impl Lexer<'_> {
                     let others = bodies.len().saturating_sub(cmd.heredocs);
                     let own = bodies.iter().skip(others);
                     cmd.documents = own.map(|(doc, body)| doc.word(body)).collect();
+                    let words = self.place.words_asked(&cmd.words);
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                     self.chained = false;
                     self.testing = false;
-                    self.place.next(&mut self.out.order, false);
+                    self.place.next(&mut self.out.order, false, &words);
                     self.here_documents(std::mem::take(&mut bodies), line_reads);
                     line_reads = Reads::Data;
                     after_break = true;
@@ -230,11 +231,12 @@ impl Lexer<'_> {
                     if ends_arm || self.peek() == Some(';') {
                         self.i += 1;
                     }
+                    let words = self.place.words_asked(&cmd.words);
                     line_reads =
                         line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                     self.chained = false;
                     self.testing = false;
-                    self.place.next(&mut self.out.order, false);
+                    self.place.next(&mut self.out.order, false, &words);
                     if ends_arm {
                         if self.peek() == Some('&') {
                             self.i += 1;
@@ -271,7 +273,7 @@ impl Lexer<'_> {
                             line_reads.max(self.flush(&mut cmd, indirect || after_break, false));
                         self.chained = false;
                         self.testing = false;
-                        self.place.next(&mut self.out.order, true);
+                        self.place.next(&mut self.out.order, true, &[]);
                         after_break = true;
                     }
                 },

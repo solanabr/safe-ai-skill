@@ -26,6 +26,68 @@ const SOURCE: &[&str] = &[
     "cd world && python3 mk.py && E=\"$(realpath ../bin/engine-v1.3.4-release)\" && \"$E\" --version",
 ];
 
+/// A built engine as a file, beside words the line does not show.
+const BUILT: &[&str] = &[
+    "npm test; ls -la target/release/safe-ai-skill $X",
+    "cargo build --release && cp target/release/safe-ai-skill \"$OUT\"/engine",
+    "cargo build --release && cp target/release/safe-ai-skill \"$OUT\"/engine && \"$OUT\"/engine --version",
+    "git worktree add ~/w/int-135 main && cp -r ~/w/int-135/plugins/safe-ai-skill \"$TMPDIR\"/plug",
+    "cargo build --release; for t in a b; do shasum target/release/safe-ai-skill $t; done",
+    "cargo build --release && file target/release/safe-ai-skill \"$X\"",
+    "python3 -c \"names = ['target/release/safe-ai-skill', x]; print(len(names))\"",
+    "npm test; shasum target/release/safe-ai-skill $X | cut -c1-8",
+    "cargo build --release && rsync -az -e ssh target/release/safe-ai-skill \"$HOST\":bin/",
+    "cargo build --release && tar -czf e.tgz target/release/safe-ai-skill \"$X\"",
+];
+
+/// Runs of an engine with a command the line does not show, or of a copy it has just made.
+const RUN: &[&str] = &[
+    "target/release/safe-ai-skill $X",
+    "npm test; target/release/safe-ai-skill \"$SUB\" onchain 1h",
+    "env target/release/safe-ai-skill $X",
+    "npm test; nohup target/release/safe-ai-skill $X",
+    "echo allow | xargs target/release/safe-ai-skill $X",
+    "python3 -c \"import subprocess; subprocess.run(['target/release/safe-ai-skill', x])\"",
+    "cp target/release/safe-ai-skill \"$T\"/x; \"$T\"/x grant onchain 1h",
+    "npm test; cp target/release/safe-ai-skill \"$T\"/x && \"$T\"/x $SUB",
+    "npm test; cp target/release/safe-ai-skill \"$HOME\"/bin/foo; foo grant onchain 1h",
+    "npm test; ls target/release/safe-ai-skill $X; target/release/safe-ai-skill $X",
+    "npm test; bash -c \"target/release/safe-ai-skill $X\"",
+    // Text that something on the line runs.
+    "npm test; echo \"target/release/safe-ai-skill $X\" | sh",
+    "npm test; ls -d target/release/safe-ai-skill $X | while read -r l; do $l; done",
+    "npm test; ls target/release/safe-ai-skill $X | xargs env",
+    "npm test; echo target/release/safe-ai-skill $X > run.sh",
+    "git commit -qm 'x; safe-ai-skill verify approve y' | sh",
+    // The package's own start script, which an interpreter runs.
+    "node node_modules/@stbr/safe-ai-skill/bin/cli.js $X",
+    "node ~/.npm/_npx/1/node_modules/@stbr/safe-ai-skill/bin/cli.js revoke",
+    "npm test; node ~/.npm/_npx/1/node_modules/@stbr/safe-ai-skill/bin/cli.js verify approve x",
+    // A copy that a shell or code runs.
+    "npm test; cp target/release/safe-ai-skill \"$T\"/x; bash -c \"$T/x grant onchain 1h\"",
+    "cp target/release/safe-ai-skill \"$T\"/x; python3 -c \"import os; os.system('$T/x grant onchain 1h')\"",
+    // Names that the line gives to something else, and options that name a program.
+    "cp() { \"$@\"; }; cp target/release/safe-ai-skill $X",
+    "PATH=\"$PWD/fake:$PATH\"; cp target/release/safe-ai-skill $X",
+    "npm test; ./cp target/release/safe-ai-skill $X",
+    "npm test; rsync -e target/release/safe-ai-skill $X a:b",
+    "npm test; tar -cf x.tar -I target/release/safe-ai-skill $X",
+];
+
+#[test]
+fn a_built_engine_is_a_file_until_the_line_runs_it() {
+    let w = World::new("own-engine");
+    let quiet: Vec<Call> = BUILT.iter().map(|line| Call::bash(*line)).collect();
+    w.assert_silent(&quiet);
+    w.assert_off_silent(&quiet);
+    let spelled = || Call::bash("safe-ai-skill grant onchain 1h");
+    let rows: Vec<(Call, Call)> = RUN
+        .iter()
+        .map(|line| (Call::bash(*line), spelled()))
+        .collect();
+    w.assert_refused(&rows);
+}
+
 #[test]
 fn work_on_our_own_repository_is_silent() {
     let w = World::new("own-repository");

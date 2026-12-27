@@ -526,6 +526,13 @@ const PASSES_ON: &[&str] = &[
     "md5sum",
 ];
 
+/// Whether `cmd` only passes on what it reads, or takes it for text ([`PASSES_ON`]).
+pub(super) fn passes_on(cmd: &SimpleCommand) -> bool {
+    let program = cmd.program();
+    let acts = |w: &Word| acts(&program, &w.text);
+    PASSES_ON.contains(&program.as_str()) && !cmd.words.iter().skip(1).any(acts)
+}
+
 /// Programs that run what is in files of these names, or of any name.
 const RUNS_FILES: &[(&[&str], &[&str])] = &[
     (&["make", "gmake"], &["makefile", "gnumakefile"]),
@@ -547,11 +554,6 @@ fn quiet_texts(command: &str, parsed: &Parsed) -> Vec<String> {
     };
     let message =
         |cmd: &SimpleCommand| matches!(cmd.program().as_str(), "git" | "gh") && inert_command(cmd);
-    let passes = |cmd: &SimpleCommand| {
-        let program = cmd.program();
-        let acts = |w: &Word| acts(&program, &w.text);
-        PASSES_ON.contains(&program.as_str()) && !cmd.words.iter().skip(1).any(acts)
-    };
     let mut texts: Vec<String> = Vec::new();
     // What is only passed on or written, when nothing on the line may run it.
     let mut passed: Vec<String> = Vec::new();
@@ -560,14 +562,14 @@ fn quiet_texts(command: &str, parsed: &Parsed) -> Vec<String> {
     let mut files: Vec<&str> = line.redirects.iter().map(|(f, _)| f.as_str()).collect();
     for (cmd, stdin) in parsed.commands.iter().zip(&line.stdin) {
         let Some(text) = stdin.text() else {
-            runs_printed |= matches!(stdin, Stdin::Unread) && !message(cmd) && !passes(cmd);
+            runs_printed |= matches!(stdin, Stdin::Unread) && !message(cmd) && !passes_on(cmd);
             continue;
         };
         let quiet = interpreter(cmd).is_some_and(|p| !shell::starts_program_in(&p, text));
         if cmd.program() == "tee" {
             files.extend(cmd.words.iter().skip(1).map(|w| w.text.as_str()));
         }
-        match (message(cmd) || quiet, passes(cmd)) {
+        match (message(cmd) || quiet, passes_on(cmd)) {
             (true, _) => texts.push(text.to_string()),
             (_, true) => passed.push(text.to_string()),
             _ => {
@@ -620,7 +622,7 @@ fn is_quiet_code(parsed: &Parsed, files: &[&str], texts: &[String]) -> bool {
 
 /// Whether something may run what a line writes to `file`: the line itself ([`Parsed::may_run`]), or the
 /// system later, by itself. A document is no program, whatever else names it.
-fn may_run(parsed: &Parsed, file: &str) -> bool {
+pub(super) fn may_run(parsed: &Parsed, file: &str) -> bool {
     /// What documents and data end in.
     const DOCUMENTS: &[&str] = &[
         "adoc", "csv", "html", "json", "jsonl", "log", "markdown", "md", "mdx", "rst", "svg",

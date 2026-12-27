@@ -2440,7 +2440,7 @@ mod tests {
     }
 
     /// After a `..` that steps back from a folder that is not there, typed code that names no link
-    /// makes only a name spelled out count below Medium.
+    /// makes only a name spelled out count: code that hides one could make the copy itself.
     #[test]
     fn a_step_back_after_typed_code_counts_by_what_is_spelled_out() {
         let proj = std::fs::canonicalize(std::env::temp_dir()).unwrap();
@@ -2450,7 +2450,7 @@ mod tests {
         };
         let contents = "cp -r dist/. not-there-yet/..";
         assert!(!decided(contents, Tier::Relaxed));
-        assert!(decided(contents, Tier::Medium));
+        assert!(!decided(contents, Tier::Medium));
         let spelled = "cp k.txt not-there-yet/../authorized_keys";
         assert!(decided(spelled, Tier::Relaxed));
     }

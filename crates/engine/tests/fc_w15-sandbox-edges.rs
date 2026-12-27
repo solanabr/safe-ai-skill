@@ -3281,7 +3281,10 @@ fn what_concerns_no_block_is_left_alone() {
         ] {
             assert_eq!(s.bash(&command), "none", "{tier:?}: {command}");
         }
-        assert_eq!(s.bash("rm -rf .claude"), "deny", "{tier:?}");
+        // The `cd` to a folder that is not there leaves the line here.
+        for command in ["rm -rf .claude", "cd gone; rm -rf .claude"] {
+            assert_eq!(s.bash(command), "deny", "{tier:?}: {command}");
+        }
         // Another project's settings, and a fixture's.
         let off = r#"{"sandbox":{"enabled":false}}"#;
         for file in [

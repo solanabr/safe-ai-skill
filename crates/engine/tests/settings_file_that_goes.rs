@@ -37,6 +37,11 @@ const GOES: &[&str] = &[
     "mv ~/.claude/settings.json ~/old.json",
     "cd ~/.claude && rm settings.json",
     "rm .claude/settings.json",
+    "rm -rf .claude",
+    "cd src; cd ..; rm -rf .claude",
+    // `gone` is not there: the `cd` fails, and the line goes on here.
+    "cd gone; rm -rf .claude",
+    "cd gone || true; rm .claude/settings.json",
 ];
 
 #[test]
@@ -67,6 +72,13 @@ fn a_settings_file_that_stays_is_no_question() {
         "git stash -u",
         "rm -rf node_modules dist",
         "rm config/settings.json",
+        // Another folder's, which holds none.
+        "cd src && rm -rf .claude",
+        "cd src; rm -f .claude/settings.json",
+        "(cd src && rm -rf .claude)",
+        "git clone https://example.org/x.git r && cd r && rm -rf .claude",
+        "cd gone && rm -rf .claude",
+        "mkdir -p w && cd w && rm -rf .claude",
     ]));
 }
 

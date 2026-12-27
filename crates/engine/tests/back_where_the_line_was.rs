@@ -62,6 +62,10 @@ const FROM_INSIDE: &[&str] = &[
     "mkdir -p out/work && cd out/work && make && tar -czf \"$TMPDIR\"/w.tgz ..",
     "mkdir -p out/work && cd out/work && make && rm -rf ../dist",
     "git clone https://example.org/x.git r && cd r && npm ci && cat ../package.json",
+    // A copy makes no link of the folder it names itself.
+    "cp -r dist/. new/..",
+    "mkdir new && cp -r dist/. new/..",
+    "python3 -c \"import os; os.makedirs('out', exist_ok=True)\" && cp -r dist/. new/..",
     // A link the line makes elsewhere is no folder it goes into.
     "mkdir -p out/work && cd out/work && ln -sfn app current && grep -rn TODO ..",
     "mkdir -p out/work && cd out/work && ln -sfn \"$PWD\"/app current && grep -rn TODO ..",
