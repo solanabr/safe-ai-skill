@@ -1962,12 +1962,17 @@ fn a_long_scripts_starts_are_read_in_time_that_grows_as_its_length() {
             .min()
             .unwrap_or_default()
     };
-    let (short, long) = (read(&script(200)), read(&script(2000)));
-    eprintln!("200 steps {short:?}, 2,000 steps {long:?}");
-    assert!(
-        long < short * 40 + Duration::from_millis(20),
-        "{short:?} {long:?}"
-    );
+    // On a machine under load the long one is held up more often than the short one: one quiet moment in
+    // ten is enough, which a reading that grows with the square never gets.
+    let (steps, more) = (script(200), script(2000));
+    let mut long = Duration::MAX;
+    let grows_as_its_length = (0..10).any(|_| {
+        let short = read(&steps);
+        long = read(&more);
+        eprintln!("200 steps {short:?}, 2,000 steps {long:?}");
+        long < short * 40 + Duration::from_millis(20)
+    });
+    assert!(grows_as_its_length);
     if std::env::var_os("SAFE_AI_SKILL_PERF").is_some() {
         let bound = Duration::from_millis(if cfg!(debug_assertions) { 3_000 } else { 300 });
         assert!(long < bound, "{long:?}");
