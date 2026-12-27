@@ -121,7 +121,7 @@ enum Who {
 
 /// What the word that says a change (a mode, an owner, flags) holds where the command runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Given {
+pub(crate) enum Given {
     /// Each value it may have, with [`UNSET`] for a part that nothing in sight sets.
     Shown(Vec<String>),
     /// What a file or a command the hook does not know gives.
@@ -164,7 +164,7 @@ fn without_unset(value: &str, read: &dyn Fn(&str) -> Change) -> Change {
 
 /// What `word`, of a command of the line `parsed` that sees `scope`, holds there ([`Given`]), through
 /// `left` variables that take their value from another one at most.
-fn given_in(
+pub(crate) fn given_in(
     word: &Word,
     parsed: &shell::Parsed,
     scope: &targets::Scope,
@@ -1065,19 +1065,32 @@ struct Places {
     names: LineNames,
 }
 
+/// `path` where its links lead, or as given where it is not there. In one form: on Windows a resolved path
+/// has a `\\?\` before it, one that is not there has none.
+fn real(path: PathBuf) -> PathBuf {
+    let path = crate::localfs::canonicalize(&path).unwrap_or(path);
+    match cfg!(windows) {
+        true => PathBuf::from(&*crate::localfs::without_verbatim(&path.to_string_lossy())),
+        false => path,
+    }
+}
+
 impl Places {
-    fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Places {
-        let var = |key: &str| env(key).filter(|v| v.starts_with('/'));
-        let real = |path: PathBuf| crate::localfs::canonicalize(&path).unwrap_or(path);
-        let home = var("HOME").map(PathBuf::from).map(real);
+    /// Those that `env` names, for the session's `home` ([`targets::session_homes`]).
+    fn from_env(env: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Places {
+        let var = |key: &str| {
+            let given = env(key)?;
+            let path = PathBuf::from(&*targets::native(&given));
+            path.is_absolute().then_some(path)
+        };
+        let home = home.map(|home| real(home.to_path_buf()));
         let config = var("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|home| home.join(".claude")))
             .map(real);
         let roots: Vec<PathBuf> = ["CLAUDE_PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA"]
             .iter()
             .filter_map(|key| var(key))
-            .map(|root| real(PathBuf::from(root)))
+            .map(real)
             .collect();
         let mut places = Places::default();
         let add = |folders: &mut Vec<PathBuf>, folder: PathBuf| {
@@ -1115,7 +1128,7 @@ impl Places {
             }
         }
         places.roots = roots;
-        let root = var("CLAUDE_PLUGIN_ROOT").map(|root| real(PathBuf::from(root)));
+        let root = var("CLAUDE_PLUGIN_ROOT").map(real);
         let installed = config.as_ref().map(|config| config.join("plugins/cache"));
         places.programs = root.into_iter().chain(installed.map(real)).collect();
         places.config = config;
@@ -1243,7 +1256,7 @@ impl Places {
         let mut seen: std::collections::HashSet<PathBuf> =
             out.iter().map(|(path, _)| path.clone()).collect();
         let mut add = |path: PathBuf, unplaced: bool| {
-            let path = crate::localfs::canonicalize(&path).unwrap_or(path);
+            let path = real(path);
             if seen.insert(path.clone()) {
                 out.push((path, unplaced));
             }
@@ -1801,7 +1814,7 @@ fn matches_part(part: &str, name: &str, options: glob::MatchOptions) -> bool {
 
 /// Whether a path word is taken from the folder the line runs in.
 fn is_relative(text: &str) -> bool {
-    !text.is_empty() && !text.starts_with(['/', '~', '$'])
+    !text.is_empty() && !text.starts_with(['/', '~', '$']) && !Path::new(text).has_root()
 }
 
 /// The rest a path word names from the folder the line runs in: the word where it is relative,
@@ -1850,7 +1863,7 @@ struct Found {
 impl Found {
     /// The target as a reason names it.
     fn shown(&self) -> String {
-        let target = self.target.display();
+        let target = targets::spelled(&self.target);
         match &self.unplaced {
             None => format!("`{target}`"),
             Some(word) => format!(
@@ -1882,20 +1895,21 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
         return Vec::new();
     }
     let env = |name: &str| std::env::var(name).ok();
-    let mut places = Places::from_env(&env);
+    let homes = targets::session_homes();
+    let home = homes.first().cloned();
+    let mut places = Places::from_env(&env, home.as_deref());
     if places.folders.is_empty() && places.roots.is_empty() {
         return Vec::new();
     }
     places.session = Some(wipe::Session {
         cwd: cwd.to_path_buf(),
         root: crate::gates::envread::session_root(cwd),
-        homes: targets::session_homes(),
+        homes,
         now: std::time::SystemTime::now(),
         part: false,
     });
     // A file a lock names is read for a keypair while this lives ([`Places::personal`]).
     let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
-    let home = env("HOME").map(PathBuf::from);
     let project = crate::gates::envread::session_root(cwd);
     let start = targets::Scope::new(&env, home.as_deref(), project.as_deref(), cwd, false);
     let mut parsed = shell::parse(command);
@@ -2164,7 +2178,7 @@ fn typed_changes(
                 true => path,
                 false => cwd.join(path),
             };
-            let path = crate::localfs::canonicalize(&path).unwrap_or(path);
+            let path = real(path);
             (places.place(&path).is_some() || places.keyed_folder(&path)).then_some(path)
         })
     };
