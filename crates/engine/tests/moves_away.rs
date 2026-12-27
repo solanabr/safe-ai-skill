@@ -40,6 +40,11 @@ fn world() -> (BashWorld, TempDir) {
 
 /// The stricter decision of the two Bash hooks on `command` at `tier`, headless or not.
 fn verdict(w: &(BashWorld, TempDir), tier: Tier, headless: bool, command: &str) -> String {
+    said(w, tier, headless, command).0
+}
+
+/// [`verdict`], and what the hook that gave it printed.
+fn said(w: &(BashWorld, TempDir), tier: Tier, headless: bool, command: &str) -> (String, String) {
     let (w, data) = w;
     let input = serde_json::json!({
         "hook_event_name": "PreToolUse",
@@ -54,14 +59,15 @@ fn verdict(w: &(BashWorld, TempDir), tier: Tier, headless: bool, command: &str) 
             .cwd(w.proj.path())
             .tier(tier)
             .headless(headless);
-        decision_label(&inv.stdin(input.to_string()).run())
+        let run = inv.stdin(input.to_string()).run();
+        (decision_label(&run), run.stdout)
     };
     let decisions = [hook("gate-bash"), hook("gate-bash-secrets")];
     ["deny", "ask", "allow"]
         .into_iter()
-        .find(|d| decisions.iter().any(|got| got == d))
+        .find_map(|d| decisions.iter().find(|(got, _)| got == d))
+        .cloned()
         .unwrap_or_default()
-        .to_string()
 }
 
 #[test]
@@ -107,10 +113,10 @@ fn a_move_away_of_a_protected_folder_is_refused_and_everyday_moves_stay_silent()
             }
         }
         for command in &silent {
-            let got = verdict(&w, tier, headless, command);
+            let (got, why) = said(&w, tier, headless, command);
             if !got.is_empty() {
                 wrong.push(format!(
-                    "{tier:?} headless={headless} want silent, got {got:?}: {command}"
+                    "{tier:?} headless={headless} want silent, got {got:?}: {command}\n    {why}"
                 ));
             }
         }

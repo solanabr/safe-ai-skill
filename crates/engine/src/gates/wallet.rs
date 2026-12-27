@@ -1566,9 +1566,14 @@ fn clobber(cmd: &SimpleCommand, dirs: &Dirs, homes: &Homes, wallets: &Wallets) -
     };
     // What `rm`, `srm` and `mv` delete or move away: a link with no slash after it goes, not what
     // it points to.
+    let recursive = program == "mv" || crate::gates::wipe::is_recursive(cmd);
     let gone = |w: &Word| {
         let follows = program == "shred";
-        match path_hit_as(&w.text, w.splits, dirs, homes, wallets, true, follows) {
+        // In a folder the line may have gone to, a pattern matches folders too, and `rm` without `-r`
+        // takes none.
+        let pattern = w.splits && w.text.contains(['*', '?', '[']) && !is_absolute_word(&w.text);
+        let folders = recursive || !(dirs.unknown && pattern);
+        match path_hit_as(&w.text, w.splits, dirs, homes, wallets, folders, follows) {
             Some(Hit::Wallet(t)) => Some(t),
             _ => None,
         }

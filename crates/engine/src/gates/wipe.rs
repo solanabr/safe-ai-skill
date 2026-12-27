@@ -652,6 +652,7 @@ fn deleted(
     let operands = || rm_operands(args).1;
     match how {
         How::Rm => rm(args, scope, places)
+            .or_else(|| ignored(&operands(), scope))
             .or_else(|| keypair(&operands(), scope, places, reads))
             .map(|hit| (hit, how)),
         How::Unlink => keypair(&operands(), scope, places, reads).map(|hit| (hit, how)),
@@ -865,7 +866,9 @@ impl Places {
             })
             .collect();
         let Some((name, above)) = parts.split_last() else {
-            return Some(Kind::Root);
+            // `/v` is the drive `V:` in Git Bash, where the system has one.
+            let there = in_git_bash(path) || crate::localfs::exists(path);
+            return there.then_some(Kind::Root);
         };
         if targets::is_home(path, &self.homes) {
             return Some(Kind::Home);
@@ -1017,11 +1020,7 @@ impl Places {
         }
         if let Some(all) = scope.git_files(word) {
             // What git ignores is made again, but for env files and keys, as `git clean -X` is judged.
-            let spared = || {
-                let code = targets::substitution(word)?;
-                listed_keys(code, scope.dir.as_deref()?).map(|loses| !loses)
-            };
-            let lost = all && act == Act::Delete && spared() != Some(true);
+            let lost = all && act == Act::Delete && loses_ignored(word, scope) != Some(false);
             return lost.then(|| Hit {
                 kind: Kind::GitFiles,
                 ..Hit::unnamed(&word.text)
@@ -2368,6 +2367,28 @@ fn unnamed_rm(cmd: &SimpleCommand, scope: &Scope, places: &Places) -> Option<Hit
     let known = scope.texts(program).iter().any(|t| !t.text.is_empty());
     let spelled = |hit: &Hit| PERSONAL.contains(&hit.kind) && hit.empty.is_none() && !hit.any_name;
     rm(args, scope, places).filter(|hit| !known && spelled(hit))
+}
+
+/// Whether a delete of `word`, all that a `git ls-files` lists of what git ignores, loses an env file or a
+/// key ([`listed_keys`]); `None` where it lists other files.
+fn loses_ignored(word: &Word, scope: &Scope) -> Option<bool> {
+    listed_keys(targets::substitution(word)?, scope.dir.as_deref()?)
+}
+
+/// The hit of an `rm` without `-r` of all that git lists as ignored, `operands`, where an env file or a key
+/// is among it, as [`Places::target`] has it of one with `-r`.
+fn ignored(operands: &[&Word], scope: &Scope) -> Option<Hit> {
+    let lost =
+        |w: &&&Word| scope.git_files(w) == Some(true) && loses_ignored(w, scope) == Some(true);
+    operands.iter().find(lost).map(|w| Hit {
+        kind: Kind::GitFiles,
+        ..Hit::unnamed(&w.text)
+    })
+}
+
+/// Whether `cmd`, an `rm` or its like, takes folders with all in them.
+pub(crate) fn is_recursive(cmd: &SimpleCommand) -> bool {
+    rm_operands(cmd.words.get(1..).unwrap_or_default()).0
 }
 
 /// Whether `rm` with `args` deletes recursively, and its operands.

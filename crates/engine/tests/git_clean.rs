@@ -105,6 +105,9 @@ fn a_delete_of_what_git_lists_as_ignored_is_judged_as_a_clean() {
         "git ls-files -z -oi --exclude-standard --directory | xargs -0 rm -rf",
         "rm -rf $(git -C . ls-files -oi --exclude-standard)",
         "cd src && rm -rf $(git ls-files -oi --exclude-standard :/)",
+        // Without `-r` it takes the files, and an env file is one.
+        "git ls-files --others --ignored --exclude-standard | xargs rm -f",
+        "rm -f $(git ls-files -oi --exclude-standard)",
     ];
     // Without `-i`, with the files under git, and by patterns of its own it lists others.
     let others = [
@@ -116,12 +119,24 @@ fn a_delete_of_what_git_lists_as_ignored_is_judged_as_a_clean() {
     ];
     expect(["", "", ""], &ignored);
     expect(["ask", "deny", "deny"], &others);
+    // A repository in the project, with commits of its own, goes as it does typed.
+    repo.write("ref/lib/.git/refs/heads/main", "1111111\n");
+    repo.write(
+        "ref/lib/.git/logs/HEAD",
+        "0000000 1111111 Dev <d@x> 1764700100 +0000\tcommit: work\n",
+    );
+    expect(["", "", ""], &["rm -rf ref/lib", "rm -rf ref"]);
+    expect(["", "", ""], &ignored);
     repo.write(".env", ENV);
     expect(["ask", "deny", "deny"], &ignored);
     // It lists what is below the folder it runs in.
     expect(
         ["", "", ""],
-        &["cd src && rm -rf $(git ls-files -oi --exclude-standard)"],
+        &[
+            "cd src && rm -rf $(git ls-files -oi --exclude-standard)",
+            // Untracked files may go one by one.
+            "git ls-files --others --exclude-standard | xargs rm -f",
+        ],
     );
 }
 

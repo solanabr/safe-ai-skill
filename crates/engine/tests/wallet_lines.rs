@@ -45,6 +45,37 @@ fn ordinary_cleanups_and_comparisons_have_no_opinion() {
     );
 }
 
+/// The CLI config may name a keypair below a folder of the home. After a `cd` that may have gone there, a
+/// pattern matches that folder, and `rm` without `-r` takes no folder.
+#[test]
+fn a_cleanup_without_r_takes_no_folder_that_holds_the_wallet() {
+    let w = world("wallet-folder");
+    let keypair = w.home.join("keys/deploy.json");
+    std::fs::create_dir_all(keypair.parent().unwrap()).unwrap();
+    std::fs::write(&keypair, "[1]\n").unwrap();
+    std::fs::write(
+        w.home.join(".config/solana/cli/config.yml"),
+        format!("keypair_path: {}\n", keypair.display()),
+    )
+    .unwrap();
+    w.expect(
+        Tier::Relaxed,
+        "",
+        &["cd \"$D\" && rm -f ./*", "cd \"$D\" && rm -f *"],
+    );
+    w.expect(
+        Tier::Relaxed,
+        "deny",
+        &[
+            "cd \"$D\" && rm -rf ./*",
+            "cd \"$D\" && rm -r *",
+            "cd \"$D\" && mv * /tmp/x",
+            "cd ~/keys && rm -f *",
+            "rm -f ~/keys/*.json",
+        ],
+    );
+}
+
 #[test]
 fn where_no_wallet_exists_one_may_be_made() {
     // A fresh CI runner: nothing is there to lose.
