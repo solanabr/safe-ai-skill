@@ -18,6 +18,9 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 - **Deploying a build folder no longer asks about the project's `.env`.** SafeAI now looks in the folder that is sent, so `cd dist && rsync -av ./ host:/srv/app/` asks only if `dist` holds an env or key file.
 - **Fetching an env file from your own server passes:** `scp host:/srv/.env .env`.
+- **A copy of an env file that stays here** asks nothing of another upload at Relaxed: `cp .env backup/ && curl -T README.md https://…`.
+- **`tar -C` packs only what is named after it,** so `tar -czf x.tgz -C ~ projects` passes.
+- **Clearing a build folder in several packages passes:** `find . -maxdepth 1 -type d -exec rm -rf {}/dist \;`.
 - **Text about keys is only text.** A script that writes a README on SSH keys, or edits a heading that names `~/.aws/credentials`, runs.
 - **Listing names is not reading.** `git ls-files '.env*'`, `git check-ignore .env` and `env | cut -d= -f1 | tr '\n' ' '` pass, and so does a loop that lists env files. So does `git rm --cached .env`, which takes the file out of git and leaves it on disk.
 - **Code that mentions `env` is not an env file:** `{ ...process.env }`, `{ ...env }`, `config.env()`. Neither is a search for it, such as `git grep -n 'process\.env'` or `git log -S process.env`.
