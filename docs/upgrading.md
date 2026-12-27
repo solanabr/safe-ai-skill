@@ -35,22 +35,23 @@ The product is now called SafeAI. The command, the plugin id, the packages, your
 
 1. **Refused now,** from Relaxed up unless it says otherwise. The reason tells you what to do instead.
    - **Personal folders:** moving one away or locking it (`mv ~/Documents /tmp/x`, `chmod -R 000 ~/Documents`), as deleting it already was.
-   - **A folder whose name isn't known or may be empty:** deleting all of it, since the line could be `rm -rf /*`: `rm -rf "$(cat dir.txt)"`, `rm -rf "$(npm config get cache)"/*`, `rm -rf "$X/Documents"`. `rm -rf "${X:?}"/*` passes, because the shell stops when the name is empty. The same holds for code that git runs, as in `git submodule foreach` and `git rebase --exec`.
+   - **A folder whose name isn't known or may be empty:** deleting all of it, since the line could be `rm -rf /*`: `rm -rf "$(cat dir.txt)"`, `rm -rf "$(npm config get cache)"/*`, `rm -rf "$X/Documents"`. `rm -rf "${X:?}"/*` passes, because the shell stops when the name is empty, and so does deleting a folder that the same line made under that name. The same holds for code that git runs, as in `git submodule foreach` and `git rebase --exec`.
    - **A path written another way:** through a link, a wildcard, a variable or a change of folder, it gets the answer of the plain path ([how paths are judged](tiers.md#how-paths-are-judged)).
-   - **Files that hold a Solana keypair,** whatever their name: deleting, reading and sending them. A Solana command may still name its signer. `~/.pgpass` counts as a credential store.
+   - **Files that hold a Solana keypair,** whatever their name: deleting, writing over, reading and sending them, also in typed code. A Solana command may still name its signer. `~/.pgpass` counts as a credential store.
    - **Env files,** from Medium: also when a wildcard in a folder's name, a listing, `xargs` or a loop supplies the name.
    - **The wallet in scripts and typed code:** sending the key or handing it to another program, and a Solana command that code starts on mainnet, or on a cluster that can't be told. Run such a command on its own line, and it gets its own answer. Code, `yarn` and `pnpm` can't write over the default wallet with `solana-keygen new --force` either.
    - **SafeAI itself:** uninstalling it or turning it off with a `claude` command inside a session. Do that in your own terminal. Locking or opening up the folders that hold it is refused at Off too.
+   - **What would ask, when your settings say that nobody answers:** with `permissions.denyInsteadOfPrompting` on in your own Claude Code settings, SafeAI refuses instead of asking ([more](tiers.md#headless), item 7).
    - **Less common:** uploading a key through a batch or config file, `busybox` and `toybox` commands (judged as the program they run), Playwright's `browser_run_code_unsafe` with code that reads a secret file, and, in headless runs, a privileged container whose mount comes from a variable's default.
 2. **Asked now.** A headless run refuses what asks.
-   - **A new or changed script with a line that nothing brings back,** such as one that deletes a personal folder or shows a keypair. It asks at Relaxed and Medium and is refused at High. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed. What is committed is not read for this ([scripts the line runs](tiers.md#scripts-the-line-runs)).
+   - **A new or changed script with a line that nothing brings back,** such as one that deletes a personal folder, or shows or writes over a keypair. It asks at Relaxed and Medium and is refused at High. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed. What is committed is not read for this ([scripts the line runs](tiers.md#scripts-the-line-runs)).
    - **A file in the place of a program such as `git` or `ssh`,** in a folder that comes before the system's in `PATH` (`cp x.sh ~/.cargo/bin/git`). From Medium, that is refused for any system program ([more](tiers.md#files-named-like-a-system-program)).
    - **Sending a folder that holds a Solana keypair,** and from Medium archiving one. An Anchor project has them in `target/deploy`: leave it out with `tar czf ../p.tgz --exclude=target .` or `zip -r ../p.zip . -x 'target/*'`.
    - **A Solana command on a local cluster,** when the same line forwards that port to mainnet: it is judged as on mainnet.
    - **At Medium and High, reading from an archive** that the same line downloads.
 3. **Passes now.**
    - Deploying a build folder when the env file lies elsewhere in the project (`cd dist && rsync -av ./ host:/srv/app/`).
-   - Commands that only list env files (`git ls-files '.env*'`, `git check-ignore .env`), and scripts that write text about keys.
+   - Commands that only list env files (`git ls-files '.env*'`, `git check-ignore .env`), `git rm --cached .env`, and scripts that write text about keys.
    - Signing with the default wallet: a login message whose signature alone is sent, a devnet transaction in typed code, `solana balance --keypair <wallet>` in a script, a check that the file exists.
    - `spl-token create-token`, `create-account` and `mint` on a test cluster at Medium.
    - Long scripts given as one command, such as solana-ai-kit's `install.sh`; a curl or wget config file that sends nothing; `GIT_AUTHOR_NAME=x git stash pop`; on Windows, a git discard that loses nothing; on Linux, wildcards beside a file name that isn't UTF-8.

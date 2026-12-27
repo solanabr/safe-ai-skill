@@ -18,7 +18,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 - **Deploying a build folder no longer asks about the project's `.env`.** SafeAI now looks in the folder that is sent, so `cd dist && rsync -av ./ host:/srv/app/` asks only if `dist` holds an env or key file.
 - **Text about keys is only text.** A script that writes a README on SSH keys, or edits a heading that names `~/.aws/credentials`, runs.
-- **Listing names is not reading.** `git ls-files '.env*'`, `git check-ignore .env` and `env | cut -d= -f1 | tr '\n' ' '` pass, and so does a loop that lists env files.
+- **Listing names is not reading.** `git ls-files '.env*'`, `git check-ignore .env` and `env | cut -d= -f1 | tr '\n' ' '` pass, and so does a loop that lists env files. So does `git rm --cached .env`, which takes the file out of git and leaves it on disk.
 - **Code that mentions `env` is not an env file:** `{ ...process.env }`, `{ ...env }`, `config.env()`.
 - **Signing with the Solana wallet is left alone more often:**
   - a script that signs a login message and sends only the signature;
@@ -43,6 +43,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 
 - **Install one release and stay on it:** `install.sh --version X.Y.Z`. Without a version you get the latest, and the plugin takes later releases when you update it. The installer never moves or removes what is already there.
 - **The audit log keeps what was asked about or refused:** the first 160 characters of the call, with the kinds of secret SafeAI knows redacted. File names and hosts are kept. A call nobody objected to keeps only its fingerprint, as before. `safe-ai-skill status` lists the last ten.
+- **Leaving an agent alone:** with `permissions.denyInsteadOfPrompting` on in your own Claude Code settings, SafeAI refuses what it would have asked about, so the agent goes on instead of waiting for you. It tells you what it refused ([how](docs/tiers.md#headless), item 7).
 - **Codex:** a prompt that pastes a Solana private key or a seed phrase is blocked before it is sent, and sessions write a report. `doctor --codex` says when Codex ignores a project's hooks because it doesn't trust the project.
 - **Grok Build:** the calls of its Agents Window are read. This was tested offline, not in the live window. `doctor` warns about versions before 1.0.106.
 
@@ -57,7 +58,7 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 - **A change of folder** counts, however the line makes it.
 - **A script on standard input** is read like the file: `cat p.sh | sh` like `sh p.sh`.
 
-**Names SafeAI can't know.** Deleting all of a folder whose name comes from a file or a command is refused: `rm -rf "$(cat dir.txt)"`. So is emptying a folder whose name may turn out empty, which makes the line `rm -rf /*`: `rm -rf "$(npm config get cache)"/*` without npm, or `rm -rf "$d"/*` where `read` takes `d` from a file. The same goes for deleting a personal folder (`Documents`, `Desktop`, `.ssh` and the like) below a variable that nothing sets: `rm -rf "$X/Documents"`. Your shell may set that variable to your home. Everyday lines stay silent: `cp dist/* "$DEPLOY_DIR/$APP"/`, `rm -rf "$X/build"`, `rm -rf $(find . -name node_modules -prune)`.
+**Names SafeAI can't know.** Deleting all of a folder whose name comes from a file or a command is refused: `rm -rf "$(cat dir.txt)"`. So is emptying a folder whose name may turn out empty, which makes the line `rm -rf /*`: `rm -rf "$(npm config get cache)"/*` without npm, or `rm -rf "$d"/*` where `read` takes `d` from a file. The same goes for deleting a personal folder (`Documents`, `Desktop`, `.ssh` and the like) below a variable that nothing sets: `rm -rf "$X/Documents"`. Your shell may set that variable to your home. Everyday lines stay silent: `cp dist/* "$DEPLOY_DIR/$APP"/`, `rm -rf "$X/build"`, `rm -rf $(find . -name node_modules -prune)`. So does deleting a folder that the same line made: `V=$(cat VERSION); mkdir -p release/$V && cd release && rm -rf "$V"`.
 
 **Personal folders and keys:**
 
@@ -71,6 +72,7 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 
 - **A new or changed script is read for a short list of things nothing brings back:** deleting, moving or locking your home or a personal folder, deleting the wallet or a keypair, showing or copying a keypair, and touching SafeAI's own files. It asks at Relaxed and Medium, and is refused at High and in headless runs. Scripts that sign with the wallet, clean `build/` or run tests say nothing, and committed scripts are not read for this. The scripts behind `npm run X` and `make X` count too, when `package.json` or the Makefile is new or changed.
 - **What code starts is judged as the command it runs:** `subprocess.run(['rm', '-rf', …])`, `os.system`, `execSync`, and calls that do the same themselves, such as `shutil.rmtree`. So is code that git runs, as in `git submodule foreach` and `git rebase --exec`.
+- **Code that writes over a Solana keypair is judged like code that deletes it:** `open(path, 'w')`, `fs.writeFileSync`, or a redirect in a shell script. Typed code that does it is refused, whatever the file is called. A new or changed script asks at Relaxed and Medium, and is refused at High and in headless runs. Code that writes a keypair where there is none passes.
 - **A script that uses the wallet is judged by what happens to the key.** Sending the key to the network, to a file or to another program is refused.
 - **A Solana command that code starts on mainnet, or on a cluster that can't be told, is refused** if the same line typed would ask or be refused. Run it on its own line, and it gets its own answer.
 
@@ -122,7 +124,7 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 
 ### Tooling & CI
 
-- **A test holds over 6,000 everyday command lines silent at Relaxed.** Any line there that asks or is refused stops a release.
+- **A test holds over 10,000 everyday command lines silent at Relaxed.** Any line there that asks or is refused stops a release.
 - **The latency job runs every test with a time budget,** the npm checks cover Windows, and real Grok Build turns run against a fake model.
 
 ## [1.3.12] — 2026-12-16
