@@ -5058,6 +5058,8 @@ struct Walk<'p> {
     /// How many more rounds of its loops are walked.
     rounds_left: usize,
     makers: std::cell::OnceCell<Makers>,
+    /// The commands that end the line or the round of a loop ([`Walk::leaves_after`]), by their numbers.
+    leavers: std::cell::OnceCell<Vec<usize>>,
 }
 
 /// The commands of a line that could make a folder, by their numbers.
@@ -5088,6 +5090,7 @@ impl<'p> Walk<'p> {
             failed: Vec::new(),
             rounds_left: MAX_LOOPED,
             makers: std::cell::OnceCell::new(),
+            leavers: std::cell::OnceCell::new(),
         }
     }
 
@@ -5203,14 +5206,26 @@ impl<'p> Walk<'p> {
     /// succeeds: an `exit` or a `continue` comes before what runs in any case (`cd app || exit 1`), or a
     /// function of the line's, which may hold one.
     fn leaves_after(&self, index: usize, fails: bool) -> bool {
-        let commands = self.parsed.commands.iter().enumerate().skip(index + 1);
-        let mut after = commands
-            .take_while(|(at, _)| !self.parsed.stand_together(index, *at))
-            .filter(|(at, _)| self.parsed.succeeded_before(index, *at) != fails);
-        after.any(|(_, cmd)| {
-            let program = cmd.program();
-            let functions = &self.parsed.functions;
-            LEAVES.contains(&program.as_str()) || functions.iter().any(|f| f.name() == program)
+        let commands = &self.parsed.commands;
+        let leavers = self.leavers.get_or_init(|| {
+            let leaves = |cmd: &SimpleCommand| {
+                let program = cmd.program();
+                let functions = &self.parsed.functions;
+                LEAVES.contains(&program.as_str()) || functions.iter().any(|f| f.name() == program)
+            };
+            let all = commands.iter().enumerate();
+            all.filter(|(_, cmd)| leaves(cmd))
+                .map(|(at, _)| at)
+                .collect()
+        });
+        let later = leavers.iter().filter(|at| **at > index);
+        let mut later = later
+            .filter(|at| self.parsed.succeeded_before(index, **at) != fails)
+            .peekable();
+        // Most lines have none: what runs in any case after it is looked for only then.
+        later.peek().is_some_and(|first| {
+            let mut between = index + 1..=**first;
+            !between.any(|at| self.parsed.stand_together(index, at))
         })
     }
 

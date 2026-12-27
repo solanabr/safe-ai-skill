@@ -367,6 +367,7 @@ fn verdicts(
     let _project = envread::Project::enter(cwd);
     // Each folder the gates look into is listed once ([`crate::localfs::listed`]).
     let _listings = crate::localfs::Listings::enter();
+    let _judging = crate::localfs::Judging::enter();
     let mut all = Vec::with_capacity(16);
     let mut add = |verdict: Option<Verdict>| {
         if keep {

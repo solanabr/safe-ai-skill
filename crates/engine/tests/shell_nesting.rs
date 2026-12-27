@@ -532,13 +532,18 @@ fn a_long_line_is_judged_in_time_that_grows_as_its_length() {
     took("ls");
     let nested = |n: usize| "$(".repeat(n) + "echo x" + &")".repeat(n);
     let listed = |n: usize| "`a` ".repeat(n);
-    for (what, line) in [
-        ("nested", &nested as &dyn Fn(usize) -> String),
-        ("listed", &listed),
-    ] {
-        let (few, many) = (took(&line(1_250)), took(&line(5_000)));
-        assert!(many < few * 8, "{what}: 1,250 took {few:?}, 5,000 {many:?}");
-        assert!(many < Duration::from_secs(3), "{what}: 5,000 took {many:?}");
+    let deep = |n: usize| "cd x && ".repeat(n) + "true; cat ~/.config/solana/id.json";
+    let kinds = [
+        ("nested", 1_250, nested(1_250), nested(5_000)),
+        ("listed", 1_250, listed(1_250), listed(5_000)),
+        ("cds", 100, deep(100), deep(400)),
+    ];
+    for (what, size, few, many) in kinds {
+        let (few, many) = (took(&few), took(&many));
+        assert!(
+            many < few * 8 && many < Duration::from_secs(3),
+            "{what}: {size} took {few:?}, four times as many {many:?}"
+        );
     }
     for line in [
         "cp -r app \"$TMPDIR/copy\" && cd \"$TMPDIR/copy\" && mkdir -p \"$DEPLOY_DIR/$RELEASE\" \

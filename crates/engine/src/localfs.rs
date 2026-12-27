@@ -98,7 +98,18 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     if let Some(real) = known {
         return Ok(real);
     }
-    let real = or_missing(std::fs::canonicalize(path))?;
+    if is_missing(path) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let real = or_missing(std::fs::canonicalize(path)).inspect_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            MISSING.with(|known| {
+                if let Some(known) = known.borrow_mut().as_mut() {
+                    known.insert(path.into());
+                }
+            });
+        }
+    })?;
     imp::trust(&real);
     LISTINGS.with(|cache| {
         if let Some(line) = cache.borrow_mut().as_mut() {
@@ -1219,6 +1230,46 @@ pub(crate) fn program_once(
     told
 }
 
+thread_local! {
+    /// The paths [`canonicalize`] found nothing at while a [`Judging`] lives.
+    static MISSING: RefCell<Option<std::collections::HashSet<std::ffi::OsString>>> =
+        const { RefCell::new(None) };
+}
+
+/// Whether nothing was at `path`, or at the folder it is in, when the guards looked before.
+fn is_missing(path: &Path) -> bool {
+    MISSING.with(|known| {
+        let known = known.borrow();
+        known.as_ref().is_some_and(|known| {
+            let holds = |path: &Path| known.contains(path.as_os_str());
+            !known.is_empty() && (holds(path) || path.parent().is_some_and(holds))
+        })
+    })
+}
+
+/// While it lives, the guards judge a line and write nothing: a path that is not there is looked for once.
+/// Entered while another lives, it keeps that one.
+pub(crate) struct Judging(bool);
+
+impl Judging {
+    pub(crate) fn enter() -> Judging {
+        Judging(MISSING.with(|known| {
+            let mut known = known.borrow_mut();
+            let first = known.is_none();
+            known.get_or_insert_with(Default::default);
+            first
+        }))
+    }
+}
+
+impl Drop for Judging {
+    fn drop(&mut self) {
+        if self.0 {
+            MISSING.with(|known| *known.borrow_mut() = None);
+        }
+    }
+}
+
 /// While it lives, [`listed`] keeps what it lists: the checks of one command line list a folder
 /// once. Entered while another lives, it keeps that one.
 pub struct Listings(bool);
@@ -2131,6 +2182,26 @@ mod tests {
             assert!(canonicalize(dir.join("new")).is_ok());
         }
         assert_eq!(canonicalize(&link).unwrap(), dir.join("two"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What is not there is looked for once while the guards judge, and what is below it; again after.
+    #[test]
+    fn what_is_not_there_is_looked_for_once_while_a_line_is_judged() {
+        let dir = canonicalize(folder("missing")).unwrap();
+        let (new, below) = (dir.join("new"), dir.join("new/below"));
+        {
+            let _judging = Judging::enter();
+            assert!(canonicalize(&new).is_err());
+            std::fs::create_dir_all(&below).unwrap();
+            {
+                let _inner = Judging::enter();
+                assert!(canonicalize(&new).is_err() && canonicalize(&below).is_err());
+            }
+            assert!(canonicalize(&new).is_err());
+            assert_eq!(canonicalize(&dir).unwrap(), dir);
+        }
+        assert_eq!(canonicalize(&below).unwrap(), below);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

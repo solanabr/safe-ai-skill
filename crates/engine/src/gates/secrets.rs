@@ -166,6 +166,7 @@ const WGET_REDIRECTING: &[&str] = &[
 pub fn decide(command: &str, cwd: &Path, policy: &Policy) -> Decision {
     let _project = crate::gates::envread::Project::enter(cwd);
     let _listings = crate::localfs::Listings::enter();
+    let _judging = crate::localfs::Judging::enter();
     // Self-grant / state-tamper tripwire first: its deny is final, whatever else matches. Both
     // scans share one work budget; running out asks (this gate is a hard guard), so a command
     // built to be slow to inspect never gets no opinion.
