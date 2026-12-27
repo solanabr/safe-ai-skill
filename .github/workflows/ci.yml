@@ -824,6 +824,7 @@ jobs:
           }
           cargo test --manifest-path "$MANIFEST" --release --locked --target x86_64-unknown-linux-musl --test rules_perf
           perf --lib --bin safe-ai-skill \
+            --test cds_that_fail_or_climb \
             --test cluster_default --test creds_archive_links --test env_walk \
             --test ex_g4-report --test ex_g5-keyfiles \
             --test folder_listings --test gate_bash_parsing --test history_scan --test home_folder \
@@ -838,6 +839,7 @@ jobs:
             a_tree_past_the_run_lookups_is_silent_at_relaxed_only \
             a_tree_past_the_walks_cap_asks_but_at_relaxed \
             a_zip_of_a_large_project_is_decided_within_a_second \
+            a_long_line_of_cds_is_read_in_time \
             past_the_cap_the_links_the_git_index_lists_are_judged \
             large_log_is_bounded \
             sweep_is_bounded \
