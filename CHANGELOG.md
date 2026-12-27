@@ -60,7 +60,7 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 **A path gets the same answer however a command writes it** ([how paths are judged](docs/tiers.md#how-paths-are-judged)):
 
 - **Links** are followed to where they lead: one that is there, and one the same line makes, copies, moves or unpacks. Copying or archiving a folder counts what the links inside it lead to.
-- **Wildcards and variables** are filled in where the line or the folder shows what they stand for, also when a line builds a name in steps or hands it to `sh -c` or `xargs`. An unset `$TMP` counts as empty, so `rm -rf "$TMP"/*` is a delete from `/`.
+- **Wildcards and variables** are filled in where the line or the folder shows what they stand for, also when a line builds a name in steps or hands it to `sh -c` or `xargs`. An unset `$TMP` counts as empty, so `rm -rf "$TMP"/*` is a delete from `/`. zsh's qualifiers count as nothing behind a name: `rm -rf ~/Documents(N)` is refused like `rm -rf ~/Documents`.
 - **Folders with brackets in their names** count like any other, such as a Next.js app's `app/[slug]` and `app/(auth)`: `rm -f "app/[slug]/keys"/*.json` is refused when a keypair lies there.
 - **A change of folder** counts, however the line makes it.
 - **A `file:` address** is the path in it, whatever host it names: `curl file://localhost/…` is judged like `curl file:///…`.
