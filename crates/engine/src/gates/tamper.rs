@@ -133,7 +133,7 @@
 mod codes;
 mod computed;
 pub(crate) mod folders;
-mod found;
+pub(crate) mod found;
 mod mentions;
 
 pub(in crate::gates) use computed::TEMP_ROOTS;

@@ -50,7 +50,7 @@ pub(super) fn rules_go(command: &str, cwd: &Path, homes: &ConfigHomes) -> Option
 }
 
 /// Whether the line may run a finder at all, by its text.
-pub(super) fn may_list(command: &str) -> bool {
+pub(crate) fn may_list(command: &str) -> bool {
     let lower = command.to_lowercase();
     let names = finddelete::FINDS.iter().chain(finddelete::FDS);
     names.into_iter().any(|name| lower.contains(name))
@@ -206,7 +206,7 @@ pub(super) fn surely_in(parsed: &Parsed, cwd: &Path, home: Option<&Path>) -> Vec
 /// The finders whose names the command `at` of `parsed`, `cmd`, is given by a loop it is in or by a
 /// substitution among its words, each with the command run on what it finds, and the number of the loop's head.
 /// None for a command that the shell keeps to itself ([`OWN_TO_THE_SHELL`]).
-pub(super) fn run_on_lists(
+pub(crate) fn run_on_lists(
     parsed: &Parsed,
     at: usize,
     cmd: &SimpleCommand,
@@ -253,7 +253,7 @@ fn variable(word: &Word) -> Option<&str> {
 /// The words of the command `at` of `parsed`, `cmd`, that stand for nothing but names that finders on the line
 /// print: a substitution, or the variable of a loop over them. Those [`run_on_lists`] answers for. None on
 /// a line that gives names a meaning of its own.
-pub(super) fn only_listed(
+pub(crate) fn only_listed(
     parsed: &Parsed,
     at: usize,
     cmd: &SimpleCommand,
@@ -292,7 +292,7 @@ const HANDED: &[&str] = &["{}", "$XARGS", "$LAUNCHER"];
 
 /// The arguments `args` of a copy or a move with the name a finder or an `xargs` hands it where the line
 /// writes the `{}`: the parser adds it after the last one, where the folder it goes to stands.
-pub(super) fn handed_in_place(args: &[Word]) -> Vec<Word> {
+pub(crate) fn handed_in_place(args: &[Word]) -> Vec<Word> {
     let placed = args.split_last().filter(|(last, before)| {
         HANDED[1..].contains(&last.text.as_str()) && before.iter().any(|w| w.text.contains("{}"))
     });

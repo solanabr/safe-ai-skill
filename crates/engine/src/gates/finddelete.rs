@@ -45,6 +45,7 @@
 
 mod expr;
 mod fd;
+pub(crate) mod links;
 mod pattern;
 
 use std::path::{Component, Path, PathBuf};
@@ -1663,8 +1664,9 @@ impl Ask<'_> {
         !self.acts_on(place, &other)
     }
 
-    /// Whether the finder could act on `candidate`, below `place`, as the question asks.
-    fn acts_on(&self, place: &Place, candidate: &Candidate) -> bool {
+    /// Whether the finder comes to `candidate`, below `place`, at all: its depth, fd's hidden names and
+    /// what `-prune` leaves out.
+    fn meets(&self, place: &Place, candidate: &Candidate) -> bool {
         let f = self.finder;
         if !place.loose {
             let way = place.trail.join(&candidate.rel);
@@ -1682,7 +1684,13 @@ impl Ask<'_> {
                 return false;
             }
         }
-        if f.prunes && self.leaves_out(place, candidate) {
+        !(f.prunes && self.leaves_out(place, candidate))
+    }
+
+    /// Whether the finder could act on `candidate`, below `place`, as the question asks.
+    fn acts_on(&self, place: &Place, candidate: &Candidate) -> bool {
+        let f = self.finder;
+        if !self.meets(place, candidate) {
             return false;
         }
         let entry = Entry {
