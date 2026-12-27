@@ -230,6 +230,42 @@ const FOUND: &[(&str, &str, &str, &str)] = &[
         "bash k7.sh x",
         "line 1 runs `[ \"$1\" ] && cd ~ && rm -rf Documents`",
     ),
+    (
+        "k8.sh",
+        "sudo chown -R nobody:\"$(id -gn)\" ~/Documents\n",
+        "bash k8.sh x",
+        "line 1 runs `sudo chown -R nobody:\"$(id -gn)\" ~/Documents`",
+    ),
+    (
+        "k9.sh",
+        "sudo chown -R root ~/Documents \"$1\"\n",
+        "bash k9.sh x",
+        "line 1 runs `sudo chown -R root ~/Documents \"$1\"`",
+    ),
+    (
+        "k10.sh",
+        "chmod -R a-w ~/Documents \"$1\"\n",
+        "bash k10.sh x",
+        "line 1 runs `chmod -R a-w ~/Documents \"$1\"`",
+    ),
+    (
+        "k11.sh",
+        "MODE=000\nchmod -R \"$MODE\" ~/Documents\n",
+        "bash k11.sh x",
+        "line 2 runs `chmod -R \"000\" ~/Documents`",
+    ),
+    (
+        "k12.sh",
+        "OWNER=\"nobody\"\nsudo chown -R \"$OWNER:$(id -gn)\" ~/Documents\n",
+        "bash k12.sh x",
+        "line 2 runs `sudo chown -R \"nobody:$(id -gn)\" ~/Documents`",
+    ),
+    (
+        "k13.sh",
+        "chmod $FLAGS 000 ~/Documents\n",
+        "bash k13.sh x",
+        "line 1 runs `chmod $FLAGS 000 ~/Documents`",
+    ),
 ];
 
 #[test]
@@ -679,4 +715,59 @@ fn an_existence_check_beside_signing_is_silent_typed_and_as_a_script() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Lines of a script that give a folder of the home to the user, or rights that lock nothing, with a part
+/// made at run time: an owner or a mode nobody can know is no lock (rule 400).
+const TO_ONESELF: &[&str] = &[
+    "chown -R \"$(whoami)\" ~/Documents \"$1\"",
+    "chown -R \"$(whoami)\" ~/Documents",
+    "sudo chown -R $(whoami) ~/Documents",
+    "sudo chown -R `whoami` ~/Documents",
+    "sudo chown -R \"$USER\" ~/Documents",
+    "sudo chown -R $USER:$USER ~/Documents",
+    "sudo chown -R \"$USER\":staff ~/Documents",
+    "sudo chown -R \"${USER}\" ~/Documents",
+    "sudo chown -R \"$LOGNAME\" ~/Documents",
+    "sudo chown -R \"$(id -un)\" ~/Documents",
+    "sudo chown -R \"$(id -u):$(id -g)\" ~/Documents",
+    "sudo chown -R $(id -u):$(id -g) \"$HOME/Documents\"",
+    "sudo chown -R \"$(id -un):$(id -gn)\" ~/Documents ~/.cache/app",
+    "sudo chown -R \"${SUDO_USER:-$USER}\" ~/Documents",
+    "OWNER=$(whoami)\nsudo chown -R \"$OWNER\" ~/Documents",
+    "OWNER=$USER\nchown -R \"$OWNER\" ~/Documents",
+    "U=$(id -u); G=$(id -g)\nchown -R \"$U:$G\" ~/Documents",
+    "[ -w ~/Documents ] || sudo chown -R \"$USER\" ~/Documents",
+    "for d in Documents Pictures; do sudo chown -R \"$USER\" ~/\"$d\"; done",
+    "chgrp -R \"$(id -gn)\" ~/Documents",
+    "chgrp -R staff ~/Documents \"$1\"",
+    "chmod -R u+rwX ~/Documents \"$1\"",
+    "chmod -R \"$MODE\" ~/Documents",
+    "chmod $MODE ~/Documents",
+    "chmod $MODE ~/Downloads/a.sh ~/Documents",
+    "MODE=${MODE:-755}\nchmod -R \"$MODE\" ~/Documents",
+    "MODE=755\nchmod -R \"$MODE\" ~/Documents \"$1\"",
+    "MODE=000\nMODE=\"$1\"\nchmod -R \"$MODE\" ~/Documents",
+    "chmod 700 ~/Documents \"$1\"",
+    "chmod \"$1\" ~/Documents",
+    "find ~/Documents -name \"$1\" -exec chmod 644 {} +",
+    "find ~/Documents -type d -exec chmod \"$MODE\" {} +",
+    "find ~/Documents -type d -exec chmod $MODE {} +",
+    "sudo chown -R \"$USER\" ~/Documents && chmod -R \"$MODE\" ~/Documents",
+    "chown -R $USER src dist && chmod -R \"$MODE\" src",
+];
+
+#[test]
+fn a_folder_given_to_the_user_is_no_finding() {
+    let w = World::new("scripts-owner");
+    let mut wrong = Vec::new();
+    for (at, text) in TO_ONESELF.iter().enumerate() {
+        let name = format!("o{at}.sh");
+        std::fs::write(w.proj.join(&name), format!("#!/bin/bash\n{text}\n")).unwrap();
+        let (got, reason) = w.decide(Tier::Relaxed, false, &format!("bash {name} x"));
+        if !got.is_empty() {
+            wrong.push(format!("{got} {reason:?}: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }

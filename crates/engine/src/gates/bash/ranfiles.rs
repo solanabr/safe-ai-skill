@@ -2435,6 +2435,8 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let mut moved = false;
     let mut paths: Vec<(String, String)> = Vec::new();
     let mut folders: Vec<(String, String)> = Vec::new();
+    // What the script gives a variable that may be a mode or an owner, None for more than one value.
+    let mut rights: Vec<(String, Option<String>)> = Vec::new();
     let mut keys: Vec<KeyText> = Vec::new();
     let lines = numbered_lines(text);
     let functions = own_functions(&lines);
@@ -2484,8 +2486,23 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                 line
             }
         });
+        let line = match has_word(&line, &["chmod", "chown"]) {
+            true => rights.iter().fold(line, |line, (name, value)| {
+                value
+                    .as_ref()
+                    .map_or(line.clone(), |value| with_value(&line, name, value))
+            }),
+            false => line,
+        };
         let set = assignment_alone(&line);
         if let Some((name, value)) = &set {
+            let plain = value.trim_matches(['"', '\'']);
+            let word = |c: char| c.is_ascii_alphanumeric() || "_-+=,:.".contains(c);
+            let known = !plain.is_empty() && plain.chars().all(word);
+            match rights.iter_mut().find(|(set, _)| set == name) {
+                Some((_, value)) => *value = None,
+                None => rights.push((name.clone(), known.then(|| plain.to_string()))),
+            }
             paths.retain(|(known, _)| known != name);
             folders.retain(|(known, _)| known != name);
             keys.retain(|key| key.name != *name);
@@ -2662,9 +2679,10 @@ const MOST_KNOWN_PARTS: usize = 128;
 /// Why the part of a shell `line` that is spelled out is refused typed for a folder it deletes, moves away
 /// or locks, or for safe-ai-skill's own files, where the script makes another part of the line at run time
 /// (`rm -rf ~/Documents "$OUT"`, `[ -n "$1" ] && rm -rf ~/Documents`): each such part counts as a name of
-/// its own, or as the options of an `rm` it stands right after. The variable of a loop in `line` is the
-/// loop's. Not one that enters a folder made at run time or sets the home itself, nor one with a relative
-/// path in a script that has `moved`. At most `left` more lines are judged.
+/// its own, or as the options of an `rm` or `chmod` it stands right after. A mode or an owner made at run
+/// time names no lock ([`with_rights`]). The variable of a loop in `line` is the loop's. Not one that enters
+/// a folder made at run time or sets the home itself, nor one with a relative path in a script that has
+/// `moved`. At most `left` more lines are judged.
 fn known_refusal(line: &str, dir: &Path, moved: bool, left: &Cell<usize>) -> Option<String> {
     use crate::gates::{locks, tamper, wipe};
     if spelled_out(line) || line.contains("HOME=") || !may_ruin(line) || left.get() == 0 {
@@ -2703,20 +2721,49 @@ fn known_refusal(line: &str, dir: &Path, moved: bool, left: &Cell<usize>) -> Opt
     if enters("cd ") || enters("pushd ") || has_word(line, &["popd"]) {
         return None;
     }
-    let refused = |line: String| {
+    let taken = |line: String| {
         left.set(left.get().saturating_sub(1));
-        wipe::home_refusal(&line, dir)
-            .or_else(|| match tamper::own_files_bash(&line, dir) {
-                Decision::Deny { reason } => Some(reason),
-                _ => None,
-            })
-            .or_else(|| match locks::decide_bash(&line, dir, Tier::Relaxed) {
-                Some(Verdict::Deny(reason)) => Some(reason),
-                _ => None,
-            })
+        wipe::home_refusal(&line, dir).or_else(|| match tamper::own_files_bash(&line, dir) {
+            Decision::Deny { reason } => Some(reason),
+            _ => None,
+        })
+    };
+    let locked = |line: String| match locks::decide_bash(&line, dir, Tier::Relaxed) {
+        Some(Verdict::Deny(reason)) => Some(reason),
+        _ => None,
     };
     let options = ["rm $", "rm \"$"].iter().any(|rm| line.contains(rm));
-    refused(with("x")?).or_else(|| refused(with("-rf").filter(|_| options)?))
+    // `chmod $FLAGS 000 ~/app`: with a mode after it, it is none.
+    let flags = line.split("chmod $").skip(1).any(|given| {
+        let mode = given.split_whitespace().nth(1);
+        let part = |c: char| c.is_ascii_digit() || "ugoarwxXst+-=,".contains(c);
+        mode.is_some_and(|mode| mode.chars().all(part))
+    });
+    taken(with("x")?)
+        .or_else(|| locked(with_rights(&entered, UNKNOWN)))
+        .or_else(|| locked(with("-R").filter(|_| flags)?))
+        .or_else(|| taken(with("-rf").filter(|_| options)?))
+}
+
+/// Shell `line` with a word in place of each `part` that a script makes at run time, for the lock guard: a
+/// mode that locks nothing after `chmod` or `install`, and no owner after `chown`, since a mode or an owner
+/// nobody can know is no lock (rule 400), and mostly the user's own (`chown -R "$(whoami)" ~/app`,
+/// `"$(id -u):$(id -g)"`); elsewhere a name.
+fn with_rights(line: &str, part: &str) -> String {
+    const STANDS: &[(&str, &str)] = &[("chmod", "755"), ("install", "755"), ("chown", ":x")];
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once(part) {
+        out.push_str(before);
+        let last = STANDS
+            .iter()
+            .filter_map(|(program, stands)| Some((out.rfind(program)?, *stands)));
+        let stands = last.max().map_or("x", |(_, stands)| stands);
+        out.push_str(stands);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A loop's `text` over lines as one line, for a reason.
