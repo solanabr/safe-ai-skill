@@ -9,7 +9,7 @@ mod linevars;
 mod linkworld;
 
 use linevars::{age_home, names, pairs, Forms, DATA};
-use linkworld::{Call, World};
+use linkworld::{Call, World, DECIDING};
 
 /// A list's words with quotes, one that `+=` adds, a word picked by its number as bash numbers them
 /// (from 0) and as zsh does (from 1, `$A` every word), and a substitution of each word's start
@@ -270,6 +270,8 @@ fn a_long_list_of_plain_names_is_no_question() {
     let files = names("src/f", 70, None);
     let packages = names("pkg", 70, None);
     let last = names("pkg", 70, Some("~/Documents"));
+    let packed = names("packages/p", 40, None);
+    let kept = names("~/Work/p", 17, None);
     let silent: Vec<Call> = [
         format!("FILES=({files}); rm -f \"${{FILES[@]:1}}\""),
         format!("FILES=({files}); prettier --write \"${{FILES[@]:0:50}}\""),
@@ -279,6 +281,8 @@ fn a_long_list_of_plain_names_is_no_question() {
             "pkgs=({packages}); for i in {{1..70}}; do rm -rf \"node_modules/${{pkgs[$i]}}\"; done"
         ),
         format!("for f in {files}; do rm -f \"$f\"; done"),
+        format!("A=({packed}); rm -rf \"${{A[$i]}}\""),
+        format!("A=({kept}); for d in \"${{A[@]}}\"; do rm -rf \"$d/dist\"; done"),
     ]
     .into_iter()
     .map(Call::bash)
@@ -290,4 +294,10 @@ fn a_long_list_of_plain_names_is_no_question() {
     w.assert_silent(&silent);
     w.assert_off_silent(&silent);
     w.assert_refused(&refused);
+    // More paths from the home than are read, any of which it deletes: a question.
+    let line = Call::bash(format!("A=({kept}); rm -rf \"${{A[$i]}}\""));
+    for setting in DECIDING {
+        let (said, why) = w.decide(setting, &line);
+        assert!(!said.is_empty(), "{}: {why}", linkworld::shown(setting));
+    }
 }

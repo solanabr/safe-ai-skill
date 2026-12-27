@@ -72,6 +72,12 @@ fn what_follows_a_subshell_runs_where_the_line_was() {
         "cd ~; ps aux | rg node",
         "cd ~ && ls | rg notes",
         "cd ~; ps aux | grep node",
+        // A file by its name, from the folder its own command runs in.
+        "(cd ~/.ssh && ls); cat README.md 2>/dev/null",
+        "(cd ~/.aws; pwd); cat config.json",
+        "bash -c 'cd ~/.ssh && ls'; head -5 x.log",
+        "cd ~/.ssh && ls && cd - && cat README.md",
+        "(cd ~/.ssh && ls); cat < notes.txt",
     ];
     let wrong = wrong(&w, &silent, "");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -108,6 +114,13 @@ fn a_search_in_the_home_stays_refused() {
         // A redirect is opened where its command runs.
         "(cd ~/.ssh && cat < id_ed25519); ls",
         "(cd ~/.ssh; cat < id_ed25519) | wc -l; echo done",
+        // A file of the folder, whatever its name says.
+        "(cd ~/.ssh; cat notes.txt)",
+        "{ cd ~/.ssh; }; cat notes.txt",
+        "cd ~/.ssh; (ls); cat < notes.txt",
+        "cat notes.txt; cd ~/.ssh; cat notes.txt",
+        "for i in 1 2; do cat notes.txt; cd ~/.ssh; done",
+        "f() { cat notes.txt; }; cd ~/.ssh; f",
     ];
     let wrong = wrong(&w, &refused, "deny");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

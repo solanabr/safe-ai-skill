@@ -2492,6 +2492,9 @@ struct Placed {
     dirs: Vec<PathBuf>,
     /// A command of the line runs in a directory the hook cannot place.
     unknown: bool,
+    /// For each word of its commands ([`word_key`]), those of `dirs` that the commands it stands in run
+    /// in, by their number. Empty where a word may run elsewhere than it stands (a function's).
+    words: std::collections::HashMap<String, WordPlaces>,
     /// The parts the line makes ([`secretpath::Made`]).
     made: secretpath::Made,
     /// Which `..` after a part that is not there is taken at its worst ([`landed_class`]).
@@ -2515,6 +2518,20 @@ struct Placed {
     /// The first word it reads or sends from where it unpacks what the hook cannot see all of,
     /// and why it cannot ([`CopiedLinks::unseen`]).
     unseen_read: Option<(String, Unseen)>,
+}
+
+/// Where the commands that hold a word run ([`Placed::words`]).
+#[derive(Debug, Default)]
+struct WordPlaces {
+    dirs: std::collections::BTreeSet<usize>,
+    unknown: bool,
+}
+
+/// A word as [`Placed::words`] names it: without quotes, or the end of a subshell the scan leaves on it.
+fn word_key(word: &str) -> String {
+    normalize_path(word)
+        .trim_end_matches([')', '`'])
+        .to_string()
 }
 
 /// Why the hook cannot see all the links an unpack restores ([`CopiedLinks::unseen`]).
@@ -3477,9 +3494,13 @@ fn line_placed(parsed: &Parsed, command: &str, cwd: &Path) -> Placed {
     let homes = targets::session_homes();
     let start = targets::Scope::new(&env, homes.first().map(PathBuf::as_path), None, cwd, false);
     let names = unknowns::names_of(command, parsed, &start);
-    let (dirs, unknown) = match parsed.cwd_changed {
+    let LinePlaces {
+        dirs,
+        unknown,
+        words,
+    } = match parsed.cwd_changed {
         true => line_dirs(parsed, cwd, &names),
-        false => (Vec::new(), false),
+        false => LinePlaces::default(),
     };
     let mut values = std::collections::HashMap::new();
     if command.contains(['$', '`']) {
@@ -3503,6 +3524,7 @@ fn line_placed(parsed: &Parsed, command: &str, cwd: &Path) -> Placed {
     Placed {
         dirs,
         unknown,
+        words,
         made: secretpath::Made::of(parsed, cwd),
         steps_back: targets::StepsBack::of(parsed, may_link, Some(cwd)),
         project: Some(cwd.to_path_buf()),
@@ -3543,12 +3565,20 @@ impl Drop for LineDirs {
     }
 }
 
+/// [`Placed`]'s `dirs`, `unknown` and `words`.
+#[derive(Debug, Default)]
+struct LinePlaces {
+    dirs: Vec<PathBuf>,
+    unknown: bool,
+    words: std::collections::HashMap<String, WordPlaces>,
+}
+
 /// The directories the commands of the line `parsed`, which starts in `cwd`, run in as its `cd`,
 /// `pushd` and `popd` lead ([`crate::gates::targets::walk`]), and where each leads through its
 /// links: the shell opens a relative path from that one, while `cd` and `$PWD` keep the spelling.
 /// At most [`MAX_LINE_DIRS`]; and whether a command runs where the hook cannot place it, unless
 /// what its `cd` went to names nothing by itself (`names`).
-fn line_dirs(parsed: &Parsed, cwd: &Path, names: &LineNames) -> (Vec<PathBuf>, bool) {
+fn line_dirs(parsed: &Parsed, cwd: &Path, names: &LineNames) -> LinePlaces {
     use crate::gates::targets;
     let env = |name: &str| std::env::var(name).ok();
     let homes = targets::session_homes();
@@ -3558,25 +3588,42 @@ fn line_dirs(parsed: &Parsed, cwd: &Path, names: &LineNames) -> (Vec<PathBuf>, b
     // After a `cd` the hook cannot place, where the line runs is not known; and whether what it went
     // to names nothing by itself.
     let mut cds: ByCd<(bool, bool)> = ByCd::default();
+    let mut words: std::collections::HashMap<String, WordPlaces> = Default::default();
     let mut visit = |scope: &targets::Scope, lost: bool, unset: bool| {
+        let mut here = WordPlaces::default();
         if lost || scope.unplaced_dir() {
+            here.unknown = !unset;
             unknown |= !unset;
-            return;
+            return here;
         }
         // As the shell spells the directory, and where the system has it.
         for dir in scope.dirs() {
             let Some(dir) = dir else {
+                here.unknown |= !unset;
                 unknown |= !unset;
                 continue;
             };
-            if dirs.len() < MAX_LINE_DIRS && !dirs.iter().any(|d| d == dir) {
+            let known = dirs.iter().position(|d| d == dir);
+            if known.is_none() && dirs.len() < MAX_LINE_DIRS {
                 dirs.push(dir.to_path_buf());
             }
+            here.dirs.extend(known.or(dirs.len().checked_sub(1)));
         }
+        here
     };
-    let end = targets::walk(parsed, start, &mut |cmd, _, scope| {
+    // What a function or a trap runs is not where its words stand.
+    let elsewhere = |cmd: &SimpleCommand| matches!(cmd.program().as_str(), "trap" | "alias");
+    let told = parsed.functions.is_empty() && !parsed.commands.iter().any(elsewhere);
+    let end = targets::walk(parsed, start, &mut |cmd, streams, scope| {
         let (lost, unset) = cds.at(scope);
-        visit(scope, lost, unset);
+        let here = visit(scope, lost, unset);
+        let redirected = streams.into_iter().flat_map(|s| &s.redirections);
+        let redirected = redirected.filter_map(|r| r.target.as_ref());
+        for word in cmd.words.iter().chain(redirected).filter(|_| told) {
+            let places = words.entry(word_key(&word.text)).or_default();
+            places.dirs.extend(&here.dirs);
+            places.unknown |= here.unknown;
+        }
         match cmd.program().as_str() {
             "cd" | "pushd" => {
                 let lost = secretpath::cd_lost(cmd, scope, lost);
@@ -3589,24 +3636,42 @@ fn line_dirs(parsed: &Parsed, cwd: &Path, names: &LineNames) -> (Vec<PathBuf>, b
     let (lost, unset) = cds.at(&end);
     // Where a redirect with no command runs: after the last `cd` (`cd ~ && < .aws/credentials`).
     visit(&end, lost, unset);
-    let real: Vec<PathBuf> = dirs
+    let real: Vec<Option<PathBuf>> = dirs
         .iter()
-        .filter_map(|dir| crate::localfs::canonicalize(dir).ok())
+        .map(|dir| crate::localfs::canonicalize(dir).ok())
         .collect();
-    for dir in real {
-        let known = dirs.iter().any(|d| secretpath::same_spelled(d, &dir));
-        if dirs.len() < MAX_LINE_DIRS * 2 && !known {
+    for (at, dir) in real.into_iter().enumerate() {
+        let Some(dir) = dir else {
+            continue;
+        };
+        let known = dirs.iter().position(|d| secretpath::same_spelled(d, &dir));
+        if known.is_none() && dirs.len() < MAX_LINE_DIRS * 2 {
             dirs.push(dir);
         }
+        let Some(real) = known.or(dirs.len().checked_sub(1)) else {
+            continue;
+        };
+        for places in words
+            .values_mut()
+            .filter(|places| places.dirs.contains(&at))
+        {
+            places.dirs.insert(real);
+        }
     }
-    (dirs, unknown)
+    LinePlaces {
+        dirs,
+        unknown,
+        words,
+    }
 }
 
 /// The secret the relative path `arg` names from a directory the line's commands run in, when the
-/// line changes directory and `cwd` is not given ([`LineDirs`]): as its text folds there, where a
+/// line changes directory and `cwd` is not given ([`LineDirs`]), one that holds that word where the
+/// line tells ([`Placed::words`]): as its text folds there, where a
 /// `..` in it lands ([`landed_class`]), and through its links ([`linked_class`]). `cd ~ && base64
 /// < .aws/credentials` reads the home's credentials.
 fn moved_class(arg: &str, policy: &Policy, cwd: Option<&Path>, how: Reach<'_>) -> Option<ArgClass> {
+    let arg = without_redirection(arg)?;
     let word = normalize_path(arg);
     // Only a path the directory places: relative, or spelled from `$PWD`.
     let placed =
@@ -3617,7 +3682,11 @@ fn moved_class(arg: &str, policy: &Policy, cwd: Option<&Path>, how: Reach<'_>) -
     let secret = |class: &ArgClass| matches!(class, ArgClass::Secret(_));
     let (dirs, unknown) = PLACED.with(|line| {
         let line = line.borrow();
-        (line.dirs.clone(), line.unknown)
+        let Some(places) = line.words.get(&word_key(arg)) else {
+            return (line.dirs.clone(), line.unknown);
+        };
+        let dirs = places.dirs.iter().filter_map(|at| line.dirs.get(*at));
+        (dirs.cloned().collect(), places.unknown)
     });
     let placed = dirs.iter().find_map(|dir| {
         let paths = word_paths(&word, Some(dir));
@@ -3656,6 +3725,18 @@ fn moved_class(arg: &str, policy: &Policy, cwd: Option<&Path>, how: Reach<'_>) -
     whole
         .find_map(secret_at)
         .or_else(|| places.find_map(secret_at))
+}
+
+/// The file of a word that a redirection starts (`2>/dev/null`, `<x`); another word as it is. `None` for
+/// one that names none (`<`, `2>&1`).
+fn without_redirection(word: &str) -> Option<&str> {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    if !rest.starts_with(['<', '>']) && !rest.starts_with("&>") {
+        return Some(word);
+    }
+    let file = rest.trim_start_matches(['<', '>', '&', '|']);
+    let descriptor = file.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+    (!descriptor).then_some(file)
 }
 
 /// `word` with each backslash that quotes the character after it taken out, as the shell reads
