@@ -27,7 +27,7 @@ use std::time::SystemTime;
 
 mod forms;
 
-pub use forms::glob_forms;
+pub use forms::{glob_forms, glob_readings};
 
 /// Trust the share `path` lies on (the hook payload's `cwd`, a configured wallet). No effect
 /// off Windows or for a local path.
@@ -845,9 +845,9 @@ pub fn glob(pattern: &str) -> Result<glob::Paths, glob::PatternError> {
 /// Each match is followed by where its links lead when that is elsewhere ([`link_reading`]);
 /// [`Paths::matches_only`] leaves them out. A `..` after a wildcard is walked part by part
 /// ([`walk_pattern`]). A form the `glob` crate reads otherwise is walked as each pattern it stands
-/// for ([`glob_forms`]).
+/// for, and a folder by its own name ([`readings_of`]).
 pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, glob::PatternError> {
-    let mut walks = glob_forms(pattern)
+    let mut walks = readings_of(pattern)
         .into_iter()
         .map(|form| glob_with_one(&form, options));
     let mut paths = match walks.next() {
@@ -858,6 +858,37 @@ pub fn glob_with(pattern: &str, options: glob::MatchOptions) -> Result<Paths, gl
         paths.then.push_back(walk?);
     }
     Ok(paths)
+}
+
+/// The patterns that `pattern` stands for on disk ([`glob_readings`]), and each with the folders in it
+/// that have a name with a set in it (`app/[slug]/*`) by that name: such a part may have been in quotes,
+/// or come from the folder the command runs in.
+fn readings_of(pattern: &str) -> Vec<String> {
+    let mut out = glob_readings(pattern, false);
+    for at in 0..out.len() {
+        out.extend(with_named_sets(&out[at]));
+    }
+    out
+}
+
+/// `pattern` with each folder in it that is there by a name with a set in it (`[slug]`) spelled as that
+/// name; `None` when there is none. Below a wildcard no folder is looked for.
+fn with_named_sets(pattern: &str) -> Option<String> {
+    let (folders, last) = pattern.rsplit_once('/').filter(|(f, _)| f.contains('['))?;
+    let mut folder = PathBuf::from("/");
+    let mut parts: Vec<Cow<str>> = Vec::new();
+    let (mut there, mut any) = (true, false);
+    for part in folders.split('/') {
+        let named = there && part.contains('[') && symlink_metadata(folder.join(part)).is_ok();
+        there &= named || !part.contains(['*', '?', '[']);
+        any |= named;
+        folder.push(part);
+        parts.push(match named {
+            true => glob::Pattern::escape(part).into(),
+            false => part.into(),
+        });
+    }
+    any.then(|| format!("{}/{last}", parts.join("/")))
 }
 
 /// [`glob_with`] of one pattern in the `glob` crate's own reading.
@@ -1472,14 +1503,14 @@ pub fn expand_matched(
     })
 }
 
-/// What `expand` finds for each pattern `pattern` stands for ([`glob_forms`]), at most `limit`
+/// What `expand` finds for each pattern `pattern` stands for ([`readings_of`]), at most `limit`
 /// matches of them all, each once; whether that is all of it.
 fn each_form(
     pattern: &str,
     limit: usize,
     expand: impl Fn(&str, usize) -> Result<(Vec<PathBuf>, bool), glob::PatternError>,
 ) -> Result<(Vec<PathBuf>, bool), glob::PatternError> {
-    let forms = glob_forms(pattern);
+    let forms = readings_of(pattern);
     if let [form] = forms.as_slice() {
         return expand(form, limit);
     }
@@ -1517,7 +1548,7 @@ fn expand_matched_one(
             found.truncate(limit);
             return Ok((found, complete));
         }
-        let mut walk = glob_with(pattern, options)?;
+        let mut walk = glob_with_one(pattern, options)?;
         let mut found = Vec::new();
         while found.len() < limit {
             let Some(next) = walk.next_match() else {
@@ -1777,7 +1808,7 @@ pub struct Paths {
     pending: Option<PathBuf>,
     /// What has been given, so each path comes once.
     seen: std::collections::HashSet<PathBuf>,
-    /// The walks of the pattern's other forms ([`glob_forms`]), each taken up when the one before
+    /// The walks of the pattern's other forms ([`readings_of`]), each taken up when the one before
     /// ends.
     then: std::collections::VecDeque<Paths>,
 }
@@ -2542,6 +2573,33 @@ mod tests {
         }
         for walked in ["**/*.json", "*/x", ".h*", "relative/*", "/a/./b/*"] {
             assert!(last_part(walked).is_none(), "{walked}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder with brackets in its name is found by that name, below a wildcard-free start.
+    #[test]
+    fn a_folder_with_brackets_in_its_name_holds_what_a_pattern_matches() {
+        let dir = folder("brackets");
+        let options = glob::MatchOptions::new();
+        for name in ["App (v2)", "[slug]", "[[...slug]]", "a (b)/[c]", "{d}"] {
+            let inside = dir.join(name).join("x");
+            std::fs::create_dir_all(&inside).unwrap();
+            std::fs::write(inside.join("f.txt"), "x").unwrap();
+            for end in ["x/*", "*/f.txt", "**/*.txt"] {
+                let pattern = format!("{}/{end}", dir.join(name).display());
+                let want = vec![inside.join("f.txt")];
+                assert_eq!(
+                    expand(&pattern, options).unwrap(),
+                    (want.clone(), true),
+                    "{pattern}"
+                );
+                let walked: Vec<PathBuf> = glob_with(&pattern, options)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .collect();
+                assert_eq!(walked, want, "{pattern}");
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

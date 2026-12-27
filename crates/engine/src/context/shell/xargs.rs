@@ -247,6 +247,7 @@ fn put(words: &[Word], at: usize, w: &Word, place: &str, item: &Word) -> Word {
         dynamic: w.dynamic || (item.dynamic && !code),
         splits: w.splits || (item.splits && !code),
         quoted: w.quoted,
+        plain_parens: Word::plain_parens_in(&[w, item]),
     }
 }
 
@@ -257,7 +258,7 @@ fn handed(text: &str) -> Word {
         text: text.to_string(),
         dynamic,
         splits: dynamic,
-        quoted: false,
+        ..Word::default()
     }
 }
 

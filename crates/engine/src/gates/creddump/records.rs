@@ -13,7 +13,7 @@ use super::{
     resolve_all, sets, split_statements, substitutions, Check, Cwds, Pipe, Seen, Stop, TooComplex,
     Use, Walk, ENV_RELOCATORS, INLINE_FLAGS, METADATA, PATH_PRINTERS,
 };
-use crate::context::shell::{self, SimpleCommand};
+use crate::context::shell::{self, Expands, SimpleCommand};
 use crate::gates::envread::{self, calls};
 use crate::gates::secretpath::{self, Projects};
 use crate::gates::secrets;
@@ -379,7 +379,11 @@ impl Records<'_> {
             file.into_iter().chain([piece])
         });
         files.into_iter().find_map(|piece| {
-            let paths = alternatives(piece, true).into_iter();
+            let expands = Expands {
+                splits: true,
+                plain_parens: false,
+            };
+            let paths = alternatives(piece, expands).into_iter();
             let paths: Vec<PathBuf> = paths.flat_map(|path| self.resolved(&path)).collect();
             // `${F}` is `$F`.
             let plain = |text: &str| text.replace("${", "$").replace('}', "");

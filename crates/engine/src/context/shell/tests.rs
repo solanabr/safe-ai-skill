@@ -2227,6 +2227,33 @@ fn a_brace_list_expands_as_bash_expands_it() {
     assert!(!words("f() { :; }")[0].splits);
 }
 
+/// Parentheses in quotes or behind a backslash are text beside a pattern too; where one of a word's groups
+/// alternatives, or it has none, that is not said of it.
+#[test]
+fn a_word_says_whether_its_parentheses_are_text() {
+    let plain = |line: &str| parse(line).commands.last().unwrap().words[1].plain_parens;
+    for line in [
+        "ls \"App (v2)\"/*",
+        "ls 'app/(auth)'/*.tsx",
+        "ls app/\\(auth\\)/*",
+        "ls \"$(pwd)\"/*",
+        "ls {a,b}\"(c)\"/*",
+    ] {
+        assert!(plain(line), "{line}");
+    }
+    for line in [
+        "ls a/.(ssh|aws)/x",
+        "ls \"App (v2)\"/.@(ssh|aws)",
+        "ls {a,b}/.(ssh|aws)",
+        "ls src/*.ts",
+        "ls $D/*",
+    ] {
+        assert!(!plain(line), "{line}");
+    }
+    let targets = parse("cat < ~/.(ssh|aws)/a < \"App (v2)/b\" > out/(x)");
+    assert_eq!(targets.group_files, ["~/.(ssh|aws)/a", "out/(x)"]);
+}
+
 /// The substitutions that stand for a list the line does not show, and the words it spells beside
 /// one.
 #[test]

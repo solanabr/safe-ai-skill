@@ -13,6 +13,9 @@
 //!
 //! An expansion (`$X`, `${…}`, `$(…)`, backticks, `<(…)`) is left as it is spelled. Past
 //! [`MAX_FORMS`] patterns, a group is read as `*`.
+//!
+//! Parentheses in quotes, and those of a folder's own name (`App (v2)`, Next.js's `app/(auth)`), are
+//! text: [`glob_readings`] keeps them.
 
 /// Most patterns the forms of one text stand for; past them each further group is read as `*`.
 pub(crate) const MAX_FORMS: usize = 64;
@@ -104,22 +107,45 @@ impl Class {
 /// The patterns, as the `glob` crate reads them, that `text` stands for as bash and zsh read it
 /// (see the module docs): `text` itself when it holds no form the crate reads otherwise.
 pub fn glob_forms(text: &str) -> Vec<String> {
+    read(text, false)
+}
+
+/// [`glob_forms`] of a text whose parentheses are plain ([`crate::context::shell::Word::plain_parens`]):
+/// they stay as they are. Where that is not known, each group also stands for itself as spelled, for it
+/// may be in a folder's name.
+pub fn glob_readings(text: &str, plain_parens: bool) -> Vec<String> {
+    match plain_parens {
+        true => vec![with_sets(&text.chars().collect::<Vec<char>>())],
+        false => read(text, true),
+    }
+}
+
+fn read(text: &str, or_itself: bool) -> Vec<String> {
     if !text.contains(['(', '[']) {
         return vec![text.to_string()];
     }
     let mut budget = MAX_GROUPS_READ;
-    let mut out = forms(text, &mut budget);
+    let mut out = forms(text, or_itself, &mut budget);
+    if or_itself && out.len() > 1 {
+        for form in &mut out {
+            *form = form.replace(PLAIN, "(");
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     out.retain(|form| seen.insert(form.clone()));
     out
 }
+
+/// An opening parenthesis that opens no group, as a set of its own ([`first_group`]).
+const PLAIN: &str = "[(]";
 
 /// Most groups one text's forms expand one by one; past them each group is read as `*`.
 const MAX_GROUPS_READ: usize = 256;
 
 /// The forms of `text`: its first group expanded, and the rest of each in turn. A group whose
 /// forms would be more than [`MAX_FORMS`], and every group once `budget` is spent, is read as `*`.
-fn forms(text: &str, budget: &mut usize) -> Vec<String> {
+/// With `or_itself`, a group stands for itself too, its parentheses as text.
+fn forms(text: &str, or_itself: bool, budget: &mut usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let Some(group) = first_group(&chars) else {
         return vec![with_sets(&chars)];
@@ -161,11 +187,15 @@ fn forms(text: &str, budget: &mut usize) -> Vec<String> {
     if let Some(qualified) = qualifier_reading(&head, &group, after.is_empty()) {
         texts.extend(qualified);
     }
+    if or_itself {
+        let inside = at(group.open + 1, chars.len());
+        texts.push(format!("{head}{PLAIN}{inside}"));
+    }
     let mut out = Vec::new();
     for text in texts {
-        out.extend(forms(&text, budget));
+        out.extend(forms(&text, or_itself, budget));
         if out.len() > MAX_FORMS {
-            return forms(&format!("{before}*{after}"), budget);
+            return forms(&format!("{before}*{after}"), or_itself, budget);
         }
     }
     out
@@ -592,6 +622,24 @@ mod tests {
         assert!(matches("src/*.@(ts|js)", "src/a.ts"));
         assert!(!matches("src/*.@(ts|js)", "src/a.rs"));
         assert_eq!(glob_forms("[(]a|b)"), ["[(]a|b)"]);
+    }
+
+    #[test]
+    fn parentheses_that_are_text_stay() {
+        for text in ["/w/App (v2)/*", "app/(auth)/[slug]/*", ".(ssh|aws)/x"] {
+            assert_eq!(glob_readings(text, true), [text]);
+            // Where that is not known, the text stands beside what the groups stand for.
+            let forms = glob_readings(text, false);
+            assert!(forms.contains(&text.to_string()), "{forms:?}");
+            for form in glob_forms(text) {
+                assert!(forms.contains(&form), "{form}: {forms:?}");
+            }
+        }
+        let both = glob_readings("/w/App (v2)/.(ssh|aws)/x", false);
+        assert!(both.contains(&"/w/App (v2)/.ssh/x".to_string()), "{both:?}");
+        assert_eq!(glob_readings("(v2)/[[=s=]]", true), ["(v2)/[s]"]);
+        let wide = glob_readings(&"(a|b|c|d)".repeat(6), false);
+        assert!(wide.len() <= MAX_FORMS, "{}", wide.len());
     }
 
     #[test]

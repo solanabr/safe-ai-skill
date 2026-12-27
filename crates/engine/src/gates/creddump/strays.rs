@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::{alternatives, expand_known, expanded, is_link, line_facts, pieces, resolve_all};
 use super::{ENV_RELOCATORS, MAX_GLOB_MATCHES};
+use crate::context::shell::Expands;
 use crate::gates::{credpaths, envread, secrets, unknowns};
 
 /// Programs beside the readers and the copiers that hand on what is in the files they are given.
@@ -29,10 +30,10 @@ pub(super) fn takes_files(program: &str) -> bool {
 }
 
 /// The ssh key that the word `text` names, run in one of `cwds`: itself, through a link, or as a match of its
-/// pattern. `splits`: the shell can split the word, so its braces are alternatives.
-pub(super) fn named(text: &str, splits: bool, cwds: &[PathBuf]) -> Option<String> {
+/// pattern.
+pub(super) fn named(text: &str, expands: Expands, cwds: &[PathBuf]) -> Option<String> {
     let known = |piece: &str| -> Vec<String> {
-        let forms = alternatives(piece, splits).into_iter();
+        let forms = alternatives(piece, expands).into_iter();
         forms.flat_map(|form| expand_known(&form)).collect()
     };
     let words = pieces(text).into_iter().filter(|p| !p.starts_with('-'));

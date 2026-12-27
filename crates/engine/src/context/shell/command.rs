@@ -521,7 +521,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                 text: "$XARGS".to_string(),
                 dynamic: true,
                 splits: true,
-                quoted: false,
+                ..Word::default()
             };
             // Without a command it runs `echo`.
             if !words.is_empty() {
@@ -818,6 +818,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
                     dynamic: args.iter().skip(2).any(|w| w.dynamic),
                     splits: false,
                     quoted: true,
+                    plain_parens: true,
                 };
                 variables::assigned(out, &word, &subs, always);
                 for value in args.iter().skip(2) {
@@ -1087,6 +1088,7 @@ fn record_command(pending: Pending, indirect: bool, depth: usize, out: &mut Pars
             dynamic: code.open,
             splits: false,
             quoted: true,
+            plain_parens: true,
         };
         words.splice(at..at.saturating_add(replaced), [script]);
     }
@@ -1198,6 +1200,7 @@ fn spelled_out(word: &Word, line: &Spelling<'_>, parsed: &Parsed) -> Option<Word
         text,
         dynamic: false,
         quoted: word.quoted,
+        plain_parens: word.plain_parens,
     })
 }
 

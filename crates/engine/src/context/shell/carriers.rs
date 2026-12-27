@@ -356,6 +356,7 @@ pub(super) fn joined(words: &[Word]) -> Word {
         dynamic: words.iter().any(|w| w.dynamic),
         splits: false,
         quoted: true,
+        plain_parens: true,
     }
 }
 

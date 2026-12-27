@@ -971,7 +971,7 @@ fn parallel_runs(words: &[Word]) -> Vec<Vec<Word>> {
             text: "$XARGS".to_string(),
             dynamic: true,
             splits: true,
-            quoted: false,
+            ..Word::default()
         });
     }
     runs
@@ -1013,7 +1013,7 @@ fn run_program(
         text: "$LAUNCHER".to_string(),
         dynamic: true,
         splits: true,
-        quoted: false,
+        ..Word::default()
     });
     out.steps.push(Step::Run(out.commands.len()));
     if out.machine {

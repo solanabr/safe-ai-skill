@@ -1973,7 +1973,7 @@ fn any_name_texts(word: &Word, scope: &Scope) -> Vec<targets::Text> {
             text,
             dynamic: true,
             splits: true,
-            quoted: false,
+            ..Word::default()
         };
         for mut text in scope.texts(&word) {
             text.pattern = true;
@@ -2752,6 +2752,7 @@ fn in_dir(dir: Option<&Word>, word: &Word) -> Word {
             dynamic: dir.dynamic || word.dynamic,
             splits: dir.splits || word.splits,
             quoted: dir.quoted || word.quoted,
+            plain_parens: Word::plain_parens_in(&[dir, word]),
         },
         _ => word.clone(),
     }

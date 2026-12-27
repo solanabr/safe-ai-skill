@@ -4525,7 +4525,7 @@ fn check_text(
         }
         let alternatives: Vec<String> = expand_braces(raw)
             .iter()
-            .flat_map(|a| crate::localfs::glob_forms(a))
+            .flat_map(|a| crate::localfs::glob_readings(a, false))
             .collect();
         budget.spend(alternatives.len().saturating_mul(raw.len()))?;
         let home_len = protected.homes.first().map_or(0, String::len);
@@ -9158,7 +9158,7 @@ fn with_braces_expanded<'a>(cmd: &'a SimpleCommand, budget: &mut usize) -> Cow<'
         }
         let texts: Vec<String> = texts
             .iter()
-            .flat_map(|t| crate::localfs::glob_forms(t))
+            .flat_map(|t| crate::localfs::glob_readings(t, word.plain_parens))
             .collect();
         *budget = budget.saturating_sub(texts.len());
         let texts = texts.into_iter().filter(|t| !t.is_empty());
@@ -10775,6 +10775,10 @@ impl Downloader {
                     None => name.to_string(),
                 },
                 splits: file.splits || dir.is_some_and(|d| d.splits),
+                plain_parens: match dir {
+                    Some(dir) => Word::plain_parens_in(&[dir, file]),
+                    None => file.plain_parens,
+                },
                 ..file.clone()
             };
             for file in values(self.output) {

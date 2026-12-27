@@ -35,6 +35,7 @@ impl Heredoc {
             dynamic: self.expands && body.contains(['$', '`']),
             splits: false,
             quoted: !self.expands,
+            plain_parens: true,
         }
     }
 
@@ -1077,6 +1078,9 @@ impl Lexer<'_> {
             cmd.herestrings.push(target);
         } else {
             let descriptor = target.text == "-" || target.text.chars().all(|c| c.is_ascii_digit());
+            if target.text.contains('(') && !target.plain_parens {
+                self.out.group_files.push(target.text.clone());
+            }
             if first == '<' && !descriptor {
                 self.out.input_files.push(target.text.clone());
             }
@@ -1285,6 +1289,8 @@ impl Lexer<'_> {
         let start = self.i;
         let mut word = Word::default();
         self.word_procsub = None;
+        // It holds a group outside quotes.
+        let mut group = false;
         // A process substitution after only `/`s, as the word's text then stands.
         let mut slashed: Option<(usize, Output)> = None;
         while let Some(c) = self.peek() {
@@ -1329,6 +1335,7 @@ impl Lexer<'_> {
                         let ends = array || body.trim().is_empty();
                         // Any other is a group, which globs (zsh's `(a|b)`, bash's `@(a|b)`).
                         word.splits |= !ends;
+                        group |= !ends;
                         word.text.push('(');
                         word.text.push_str(&body);
                         word.text.push(')');
@@ -1427,6 +1434,7 @@ impl Lexer<'_> {
         if let Some((_, output)) = slashed.filter(|(len, _)| *len == word.text.len()) {
             self.word_procsub = Some((word.text.clone(), output));
         }
+        word.plain_parens = !group && word.text.contains('(');
         Some(word)
     }
 
@@ -1772,6 +1780,7 @@ pub(super) fn brace_words(out: &mut Parsed, words: &[Word]) -> Option<Vec<Word>>
                     // begins with is the home, and a pattern in it still globs.
                     quoted: program || word.quoted,
                     splits: !program && text.contains(['*', '?', '[', '(']),
+                    plain_parens: word.plain_parens,
                     dynamic: false,
                     text,
                 }),

@@ -333,7 +333,7 @@ impl<'a> Http<'a> {
                 text: token.clone(),
                 dynamic: token.contains('$'),
                 splits: token.starts_with('$'),
-                quoted: false,
+                ..Word::default()
             })
             .collect();
         let words = self.line(policy).expanded(&words).into_iter();

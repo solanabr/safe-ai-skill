@@ -192,6 +192,7 @@ impl Loop {
                     dynamic: spelled.dynamic || rest.contains(['$', '`']),
                     splits: true,
                     quoted: spelled.quoted && rest.is_empty(),
+                    plain_parens: spelled.plain_parens,
                 }))),
                 Item::Listing(code) if all => {
                     let some = if chosen { " | grep ." } else { "" };
@@ -199,7 +200,7 @@ impl Loop {
                         text: format!("$({code}{some}){rest}"),
                         dynamic: true,
                         splits: true,
-                        quoted: false,
+                        ..Word::default()
                     })));
                 }
                 Item::Finder(finder, some) if all => {
@@ -278,6 +279,7 @@ fn document(line: &Parsed, end: &Word, depth: usize, items: &mut Vec<Item>) {
                 dynamic: !end.quoted && text.contains(['$', '`']),
                 splits: false,
                 quoted: true,
+                plain_parens: true,
             };
             name(line, &word, depth, items);
         }
@@ -412,6 +414,7 @@ pub(crate) fn shown(word: &Word, renames: &dyn Fn(&str) -> bool) -> Option<Vec<I
             dynamic: name.dynamic || rest.contains(['$', '`']),
             splits: true,
             quoted: name.quoted && rest.is_empty(),
+            plain_parens: name.plain_parens,
         }),
         item => item,
     };

@@ -81,7 +81,7 @@ mod tools;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::context::shell::{self, SimpleCommand, Word};
+use crate::context::shell::{self, Expands, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::cds::{self, Folder};
 use crate::gates::copyargs::{self, CopyArgs, Dest};
@@ -332,10 +332,13 @@ fn inspect(
             // An ssh key outside the ssh folder, where a file is opened and not only named.
             let opened = || {
                 let mut files = files.iter().filter(|_| what != "assignment");
-                let key = files.find_map(|file| strays::named(file, false, cwds))?;
+                let key = files.find_map(|file| {
+                    let expands = in_redirect(file, &parsed.group_files);
+                    strays::named(file, expands, cwds)
+                })?;
                 Some((format!("{what} {key}"), Matched::CredentialStore))
             };
-            Ok(file_hit(what, files, cwds)?.or_else(opened))
+            Ok(file_hit(what, files, &parsed.group_files, cwds)?.or_else(opened))
         })
         .find_map(Result::transpose)
         .transpose()?,
@@ -439,6 +442,7 @@ fn inspect(
             code: &code,
             code_writes,
             outputs: &parsed.output_files,
+            groups: &parsed.group_files,
             lists: only_lists(parsed),
         },
         cwd,
@@ -503,8 +507,9 @@ fn redirect_onto_key_material(
         if envread::is_socket_path(target) || target.trim().is_empty() {
             continue;
         }
-        let hit =
-            secretpath::with_transcripts_closed(|| word_hit(target, false, &cwds, Exempt::None));
+        let hit = secretpath::with_transcripts_closed(|| {
+            word_hit(target, Expands::default(), &cwds, Exempt::None)
+        });
         if let Some((what, matched)) = hit {
             return Ok(Some(format!(
                 "Protected secret file blocked: a redirect would overwrite {what} ({}); writing it is denied at every tier.",
@@ -735,7 +740,7 @@ fn printer_hit(parsed: &shell::Parsed, cwds: &[PathBuf]) -> Option<(String, Matc
                 continue;
             }
             named = true;
-            if let Some((hit, matched)) = word_hit(text, word.splits, cwds, Exempt::None) {
+            if let Some((hit, matched)) = word_hit(text, word.expands(), cwds, Exempt::None) {
                 return Some((format!("{program} {hit}"), matched));
             }
             if !lists {
@@ -1942,6 +1947,7 @@ fn stage_env_read(
             code: &code,
             code_writes: false,
             outputs: &[],
+            groups: &parsed.group_files,
             lists: only_lists(parsed),
         },
         cwd,
@@ -2078,7 +2084,7 @@ pub(crate) fn with_picked_keys(
     let is_env = |word: &str| {
         let spelled = Spelled::Word {
             opens: true,
-            splits: false,
+            expands: Expands::default(),
         };
         env_word_hit(word, spelled, &cwds, &homes, policy).is_some()
     };
@@ -2357,8 +2363,8 @@ fn loader_to_network(
         let words: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
         let opens = opens_operands(&cmd.program());
         let hit = |file: &Operand| {
-            let splits = file.splits;
-            let spelled = Spelled::Word { opens, splits };
+            let expands = file.expands;
+            let spelled = Spelled::Word { opens, expands };
             env_word_hit(&file.text, spelled, &cwds, &homes, policy)
         };
         let read = |files: &Vec<Operand>| {
@@ -3745,8 +3751,7 @@ pub(crate) enum Use {
 /// A file a word of a command names.
 struct Operand {
     text: String,
-    /// The shell can split the word, so its braces are alternatives.
-    splits: bool,
+    expands: Expands,
     used: Use,
 }
 
@@ -3778,7 +3783,7 @@ fn operands(cmd: &SimpleCommand) -> Vec<Vec<Operand>> {
         if let Some(operands) = out.get_mut(i) {
             operands.extend(files.into_iter().map(|(text, used)| Operand {
                 text,
-                splits: word.splits,
+                expands: word.expands(),
                 used,
             }));
         }
@@ -3938,6 +3943,8 @@ struct EnvInputs<'a> {
     code_writes: bool,
     /// Output redirect targets: writes.
     outputs: &'a [String],
+    /// The redirect targets that hold a group outside quotes.
+    groups: &'a [String],
     /// The line only lists ([`only_lists`]): what a loop on it runs over is named, not read.
     lists: bool,
 }
@@ -4416,7 +4423,13 @@ fn env_check(
     let paths = |files: &[String]| -> Vec<EnvHit> {
         let files = files.iter();
         files
-            .flat_map(|f| hits(f, Spelled::Path, &every_cwd))
+            .flat_map(|f| {
+                let spelled = match inputs.groups.contains(f) {
+                    true => Spelled::Group,
+                    false => Spelled::Path,
+                };
+                hits(f, spelled, &every_cwd)
+            })
             .collect()
     };
     let in_code = paths(inputs.code);
@@ -4485,7 +4498,7 @@ fn env_check(
                 }
                 let spelled = Spelled::Word {
                     opens: opens_operands(&program),
-                    splits: operand.splits,
+                    expands: operand.expands,
                 };
                 let found = hits(&operand.text, spelled, &cwds);
                 if writes.to(i, word) || operand.used == Use::Write || git_rm.is_some() {
@@ -4583,11 +4596,21 @@ pub(crate) fn edits_in_place(program: &str, words: &[&str]) -> bool {
     }
 }
 
+/// What the shell expands in `file`, a file named outside the words: the groups of a redirect's target
+/// ([`shell::Parsed::group_files`]).
+fn in_redirect(file: &String, groups: &[String]) -> Expands {
+    Expands {
+        splits: groups.contains(file),
+        plain_parens: false,
+    }
+}
+
 /// A credential path among `files`, which the command reads outside its words (a `NAME=`
 /// value, `xargs -a F`, an input redirect, a path in interpreter code), resolved against `cwds`.
 fn file_hit(
     what: &str,
     files: &[String],
+    groups: &[String],
     cwds: &[PathBuf],
 ) -> Result<Option<(String, Matched)>, TooComplex> {
     if files.len() > MAX_WORDS {
@@ -4599,7 +4622,7 @@ fn file_hit(
     Ok(files
         .iter()
         .find_map(|f| {
-            let hit = shell_word_hit(f, false, cwds, Exempt::None, !code);
+            let hit = shell_word_hit(f, in_redirect(f, groups), cwds, Exempt::None, !code);
             let tail = || code.then(|| code_tail_hit(f)).flatten();
             hit.or_else(|| tail().map(|matched| (f.clone(), matched)))
         })
@@ -4612,7 +4635,7 @@ fn file_hit(
 pub(crate) fn code_path_deny(path: &str, hook_cwd: &Path) -> Option<String> {
     let files = [path.to_string()];
     let cwds = [hook_cwd.to_path_buf()];
-    let (what, matched) = file_hit("code", &files, &cwds).ok().flatten()?;
+    let (what, matched) = file_hit("code", &files, &[], &cwds).ok().flatten()?;
     Some(path_reason(&what, matched))
 }
 
@@ -5368,6 +5391,12 @@ fn types_commands(program: &str, code: &str) -> bool {
         && shell::starts_program_in(program, code)
 }
 
+/// Characters in the names of folders at which the path scan of code splits a token.
+const IN_NAMES: &[char] = &[' ', '(', ')', '[', ']', '{', '}', '@', '+', ',', '&', '#'];
+
+/// Most strings of a piece of code looked up whole ([`scan_code`]).
+const MAX_LOOKED_UP: usize = 256;
+
 /// Add the path tokens of code `text` to `seen` (see [`code_paths`]). `members`: the code reaches
 /// members with a `.` ([`member_code`]), so outside its strings `name.env` is one.
 fn scan_code(
@@ -5382,10 +5411,24 @@ fn scan_code(
     let lower = code.to_ascii_lowercase();
     let has_text = !typed && !starts_programs(&lower);
     let exists = |dir: &str| cwd.iter().any(|c| crate::localfs::is_dir(c.dir.join(dir)));
+    // The strings that are the path of something on disk, with characters in them that split a token:
+    // no part of one is a path of its own (`"/w/App (v2)/.env"` names no `/.env`).
+    let mut paths: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut looks = MAX_LOOKED_UP;
     for quote in ['\'', '"', '`'] {
         let marks: Vec<usize> = code.match_indices(quote).map(|(i, _)| i).collect();
         for pair in marks.windows(2) {
             let span = code.get(pair[0] + 1..pair[1]).unwrap_or_default();
+            if span.contains('/') && span.contains(IN_NAMES) && !span.contains('\n') && looks > 0 {
+                looks -= 1;
+                let there =
+                    |c: &CwdNames| crate::localfs::symlink_metadata(c.dir.join(span)).is_ok();
+                if cwd.iter().any(there) {
+                    keep_path(span, cwd, seen)?;
+                    paths.push(pair[0] + 1..pair[1]);
+                    continue;
+                }
+            }
             if !span.contains('/') || !span.contains(' ') || span.contains('\n') {
                 continue;
             }
@@ -5404,7 +5447,7 @@ fn scan_code(
         let start = at;
         let (before, after) = (&code[..at], &code[at + token.len()..]);
         at += token.len() + after.chars().next().map_or(0, char::len_utf8);
-        if has_text && is_in_sentence(before, after) {
+        if has_text && is_in_sentence(before, after) || paths.iter().any(|p| p.contains(&start)) {
             continue;
         }
         let in_code = members
@@ -6175,13 +6218,14 @@ const JSON_MARKS: &[&str] = &["{\"", "[\"", "\":", "\",", "\"}", "\"]"];
 enum Spelled {
     /// As a path: the target of a redirect, a file `xargs -a` reads, a path in code.
     Path,
+    /// As the target of a redirect with a group outside quotes ([`shell::Parsed::group_files`]).
+    Group,
     /// As a word of a command, which is text when it has blanks and names no file
     /// ([`is_spaced_path`]).
     Word {
         /// The command opens its operands ([`opens_operands`]).
         opens: bool,
-        /// The shell can split it, so its braces are alternatives.
-        splits: bool,
+        expands: Expands,
     },
 }
 
@@ -6240,9 +6284,14 @@ fn env_word_files(
     if word.len() > 4096 {
         return Vec::new();
     }
-    let (opens, splits) = match spelled {
-        Spelled::Path => (None, true),
-        Spelled::Word { opens, splits } => (Some(opens), splits),
+    let path = |plain_parens| Expands {
+        splits: true,
+        plain_parens,
+    };
+    let (opens, expands) = match spelled {
+        Spelled::Path => (None, path(true)),
+        Spelled::Group => (None, path(false)),
+        Spelled::Word { opens, expands } => (Some(opens), expands),
     };
     let code = inline_module_at(word).unwrap_or(word.len());
     // The most specific piece first (`of=.env` names `.env`, `HEAD:.env` too).
@@ -6267,7 +6316,7 @@ fn env_word_files(
             continue;
         }
         let mut files = Vec::new();
-        for variant in alternatives(piece, splits) {
+        for variant in alternatives(piece, expands) {
             for expanded in expand_vars(&variant) {
                 files.extend(env_candidate(&expanded, cwds, homes, policy));
             }
@@ -6282,12 +6331,18 @@ fn env_word_files(
 /// Characters that code and data have and paths do not.
 const TEXT_MARKS: &[char] = &['{', '}', '"', '\'', '(', ')', '<', '>', ';', '|', '\n'];
 
-/// Whether a candidate path is text with a [`TEXT_MARKS`] character, and no file has that name.
+/// Whether a candidate path is text with a [`TEXT_MARKS`] character, and no file has that name, nor
+/// has a folder with those characters in its name what it names (`app/(auth)/*`).
 fn is_marked_text(word: &str, cwds: &[PathBuf]) -> bool {
-    word.contains(TEXT_MARKS)
-        && !resolve_all(word, cwds)
-            .iter()
-            .any(|path| crate::localfs::symlink_metadata(path).is_ok())
+    let Some(mark) = word.rfind(TEXT_MARKS) else {
+        return false;
+    };
+    let there = |path: &str| {
+        let mut paths = resolve_all(path, cwds).into_iter();
+        paths.any(|path| crate::localfs::symlink_metadata(path).is_ok())
+    };
+    let folder = word[mark..].find('/').map(|end| &word[..mark + end]);
+    !there(word) && !folder.is_some_and(there)
 }
 
 /// Whether the names in `path` allow it to be an env file ([`secretpath::classify`]): it has
@@ -6707,7 +6762,7 @@ fn path_check(
             .collect::<Vec<_>>();
         for (_, file) in &signer_writes {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
-            let hit = || word_hit(&file.text, file.splits, &cwds, Exempt::None);
+            let hit = || word_hit(&file.text, file.expands(), &cwds, Exempt::None);
             if let Some((hit, matched)) = secretpath::with_transcripts_closed(hit) {
                 return Ok(Some((format!("{program} {hit}"), matched)));
             }
@@ -6719,7 +6774,7 @@ fn path_check(
         let dest = copy.as_ref().and_then(|copy| copy.dest.as_ref());
         if let Some(Dest::Into(word)) = dest {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
-            let hit = || word_hit(&word.text, word.splits, &cwds, Exempt::None);
+            let hit = || word_hit(&word.text, word.expands(), &cwds, Exempt::None);
             if let Some((hit, matched)) = secretpath::with_transcripts_closed(hit) {
                 return Ok(Some((format!("{program} {hit}"), matched)));
             }
@@ -6772,7 +6827,10 @@ fn path_check(
             for file in files.iter().filter(|file| file.used != Use::Remote) {
                 // A container's mount, as the shell globs it whole before the runtime splits it.
                 let (texts, cwds): (_, &[PathBuf]) = match mounts.contains(&i) {
-                    true => (mount_texts(&file.text, file.splits, &placed), &placed),
+                    true => (
+                        mount_texts(&file.text, file.expands.splits, &placed),
+                        &placed,
+                    ),
                     false => (vec![file.text.clone()], &cwds),
                 };
                 for text in &texts {
@@ -6783,7 +6841,7 @@ fn path_check(
                         true => Exempt::LinkKept,
                         false => exempt,
                     };
-                    let hit = || word_hit(text, file.splits, cwds, exempt);
+                    let hit = || word_hit(text, file.expands, cwds, exempt);
                     let hit = match written || file.used == Use::Write {
                         true => secretpath::with_transcripts_closed(hit),
                         false => hit(),
@@ -6800,7 +6858,7 @@ fn path_check(
                         false => identity.contains(&i),
                     };
                     let takes = reads && !signs_in && strays::takes_files(&program);
-                    let key = || strays::named(text, file.splits, cwds);
+                    let key = || strays::named(text, file.expands, cwds);
                     if let Some(key) = takes.then(key).flatten() {
                         return Ok(Some((format!("{program} {key}"), Matched::CredentialStore)));
                     }
@@ -6809,7 +6867,8 @@ fn path_check(
         }
         for (_, value) in signed.values.iter().filter(|(at, _)| *at == c) {
             budget = budget.checked_sub(1).ok_or(TooComplex)?;
-            if let Some((hit, matched)) = word_hit(value, false, &cwds, Exempt::Solana) {
+            if let Some((hit, matched)) = word_hit(value, Expands::default(), &cwds, Exempt::Solana)
+            {
                 return Ok(Some((format!("assignment {hit}"), matched)));
             }
         }
@@ -8316,11 +8375,13 @@ fn before_comma(piece: &str) -> Option<&str> {
     (listed && path).then_some(field)
 }
 
-/// A word with its brace groups expanded, when the shell can split it.
-fn alternatives(word: &str, splits: bool) -> Vec<String> {
-    if splits {
+/// A word with its brace groups expanded, when the shell can split it, and the groups of its patterns.
+fn alternatives(word: &str, expands: Expands) -> Vec<String> {
+    if expands.splits {
         let forms = expand_braces(word).into_iter();
-        forms.flat_map(|w| crate::localfs::glob_forms(&w)).collect()
+        forms
+            .flat_map(|w| crate::localfs::glob_readings(&w, expands.plain_parens))
+            .collect()
     } else {
         vec![word.to_string()]
     }
@@ -8331,14 +8392,14 @@ fn is_bare(word: &str) -> bool {
 }
 
 /// Whether the word `text` names a credential path (see the module docs); the hit's text and
-/// what it matched. `splits`: the shell can split it, so its braces are alternatives.
+/// what it matched.
 fn word_hit(
     text: &str,
-    splits: bool,
+    expands: Expands,
     cwds: &[PathBuf],
     exempt: Exempt,
 ) -> Option<(String, Matched)> {
-    shell_word_hit(text, splits, cwds, exempt, true)
+    shell_word_hit(text, expands, cwds, exempt, true)
 }
 
 /// [`word_hit`]; with `unknown`, a word a part of which the hook cannot know is taken at its worst
@@ -8346,7 +8407,7 @@ fn word_hit(
 /// word counts only by the store path after its unknown part ([`unknown_tail_hit`]).
 fn shell_word_hit(
     text: &str,
-    splits: bool,
+    expands: Expands,
     cwds: &[PathBuf],
     exempt: Exempt,
     unknown: bool,
@@ -8361,7 +8422,7 @@ fn shell_word_hit(
         if piece.starts_with('-') {
             continue;
         }
-        for variant in alternatives(piece, splits) {
+        for variant in alternatives(piece, expands) {
             let known = expand_known(&variant);
             for expanded in &known {
                 let hit = match expanded.contains(['$', '`']) {
@@ -9662,7 +9723,7 @@ fn tree_hit(
         }
     }
     for operand in paths {
-        for variant in alternatives(&operand.text, operand.splits) {
+        for variant in alternatives(&operand.text, operand.expands()) {
             for expanded in expand_vars(&variant) {
                 // A link the archiver keeps as the link is judged where it is, unless the word goes
                 // into it (`link/`, `link/.`).
@@ -11160,8 +11221,13 @@ mod tests {
         assert_eq!(items, 501);
         assert!(pieces(&list.join(":"))[1..].iter().all(|p| p.len() < 16));
         // Braces are alternatives only where the shell expands them.
-        assert_eq!(alternatives("{a,b}", true), ["a", "b"]);
-        assert_eq!(alternatives("{a,b}", false), ["{a,b}"]);
+        let expands = |splits, plain_parens| Expands {
+            splits,
+            plain_parens,
+        };
+        assert_eq!(alternatives("{a,b}", expands(true, false)), ["a", "b"]);
+        assert_eq!(alternatives("{a,b}", expands(false, false)), ["{a,b}"]);
+        assert_eq!(alternatives("x(a|b)", expands(true, true)), ["x(a|b)"]);
     }
 
     #[test]

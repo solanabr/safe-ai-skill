@@ -754,12 +754,16 @@ impl<'a> Scope<'a> {
         if part.len() > MAX_TEXT {
             return Vec::new();
         }
+        let plain = word.plain_parens;
         let spelled = match word.splits {
-            true => unqualified(part)
-                .iter()
-                .flat_map(|p| braces(p))
-                .flat_map(|p| crate::localfs::glob_forms(&p))
-                .collect(),
+            true => match plain {
+                true => vec![part.to_string()],
+                false => unqualified(part),
+            }
+            .iter()
+            .flat_map(|p| braces(p))
+            .flat_map(|p| crate::localfs::glob_readings(&p, plain))
+            .collect(),
             false => vec![part.to_string()],
         };
         let texts = spelled.iter().flat_map(|text| self.expanded(word, text));
@@ -3845,7 +3849,7 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
             text: "$LAUNCHER".into(),
             dynamic: true,
             splits: true,
-            quoted: false,
+            ..Word::default()
         });
         let inner = SimpleCommand {
             words,
@@ -7161,7 +7165,7 @@ pub(crate) fn matches_within_dots(
     let mut entries_left = limit;
     let mut found: Vec<PathBuf> = Vec::new();
     let mut complete = true;
-    for form in crate::localfs::glob_forms(text) {
+    for form in crate::localfs::glob_readings(text, false) {
         let (more, all) = form_matches_within(&form, cwd, &mut entries_left, dots);
         complete &= all;
         // One form lists no path twice; a later one may list those of an earlier one again.
@@ -7245,7 +7249,8 @@ fn form_matches_within(
                 *entries_left = left;
                 let entry_name = entry.to_string_lossy();
                 let dot = name.starts_with('.') == entry_name.starts_with('.');
-                if (dots || dot) && pattern.matches(&entry_name) {
+                // A folder that is named as the part is spelled (`app/[slug]`) is it, too.
+                if (dots || dot) && pattern.matches(&entry_name) || entry_name == name {
                     next.push(dir.join(entry));
                 }
             }

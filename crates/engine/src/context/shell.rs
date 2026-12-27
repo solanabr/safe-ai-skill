@@ -153,9 +153,34 @@ pub struct Word {
     pub splits: bool,
     /// Spelled with quotes or escapes.
     pub quoted: bool,
+    /// Its parentheses are text: they stood in quotes, or belong to an expansion or a definition
+    /// (`"App (v2)"/*`, `app/\(auth\)/*`). Not set where one of them groups alternatives (zsh's
+    /// `(a|b)`, bash's `@(a|b)`), or where that is not known.
+    pub plain_parens: bool,
+}
+
+/// What the shell expands in a word ([`Word::splits`], [`Word::plain_parens`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Expands {
+    pub splits: bool,
+    pub plain_parens: bool,
 }
 
 impl Word {
+    pub fn expands(&self) -> Expands {
+        Expands {
+            splits: self.splits,
+            plain_parens: self.plain_parens,
+        }
+    }
+
+    /// Whether the parentheses are text in all of `words`, of which one word is made
+    /// ([`Word::plain_parens`]).
+    pub fn plain_parens_in(words: &[&Word]) -> bool {
+        let mut with = words.iter().filter(|w| w.text.contains('(')).peekable();
+        with.peek().is_some() && with.all(|w| w.plain_parens)
+    }
+
     /// The word of `text` where a command line names a file in another place than its words: a
     /// redirect, the value of a flag.
     pub fn spelled(text: &str) -> Word {
@@ -392,6 +417,8 @@ pub struct Parsed {
     /// Output redirect targets (`> F`, `>> F`, `>| F`, `<> F`), other than a descriptor: the
     /// files the command line writes through a redirect.
     pub output_files: Vec<String>,
+    /// The redirect targets that hold a group outside quotes (`< ~/.(ssh|aws)/id`), which zsh globs.
+    pub group_files: Vec<String>,
     /// The output redirect targets of no simple command, each with the index in
     /// [`Parsed::commands`] of the first command that runs with it open: of a group, a compound
     /// command, a subshell or a function's body (`{ …; } > f`, `f() { …; } > f`), or of no command
@@ -648,7 +675,7 @@ pub fn resolved_text(command: &str) -> String {
         out.push(' ');
         // And the patterns a form the `glob` crate reads otherwise stands for (`.(ssh|aws)`).
         if word.splits && word.text.contains(['(', '[']) {
-            for form in crate::localfs::glob_forms(&word.text) {
+            for form in crate::localfs::glob_readings(&word.text, word.plain_parens) {
                 out.push_str(&form.to_lowercase());
                 out.push(' ');
             }
