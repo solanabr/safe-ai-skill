@@ -22,14 +22,24 @@ const MAX_DEPTH: usize = 8;
 /// How a line names a variable at one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Use {
-    /// `d=x`; `true` for `d+=x`.
+    /// A statement `d=x` (`export d=x` too); `true` for `d+=x`.
     Set(bool),
     /// `for d in …`.
     Loop,
     /// `$d`, `${d…}`.
     Read,
-    /// As a word (`read d`, `unset d`) or in arithmetic: not read here.
+    /// As a word (`read d`, `unset d`), in arithmetic, or in a text that only looks like a statement
+    /// (`echo d=x`, a here-document's, a prefix `d=x cmd`): not read here.
     Other,
+}
+
+/// What [`Found::inside`] finds in a line.
+#[derive(Debug, Default)]
+struct Found {
+    /// What stands between the brackets of each shell of its own, the inner ones first.
+    shells: Vec<Range<usize>>,
+    /// Where a statement or a loop gives a variable its value: the place of the name.
+    sets: BTreeMap<usize, Use>,
 }
 
 /// `source` with the variables that a shell of its own sets named apart, where the line reads them outside
@@ -40,15 +50,19 @@ pub fn apart(source: &str) -> Option<String> {
     if !starts || !source.contains('$') || !source.contains('=') {
         return None;
     }
-    let mut shells = Vec::new();
-    inside(source, 0, MAX_DEPTH, &mut shells)?;
+    let mut found = Found::default();
+    found.inside(source, 0, MAX_DEPTH)?;
     // Where each name stands that is renamed, with the number of the shell; and what a shell starts with.
     let mut renamed: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     let mut given: BTreeMap<usize, String> = BTreeMap::new();
-    for (number, shell) in shells.iter().enumerate() {
+    for (number, shell) in found.shells.iter().enumerate() {
         let number = number + 1;
-        for name in names_set(&source[shell.clone()]) {
-            let places = places(source, name);
+        let names: BTreeSet<&str> = (found.sets.range(shell.clone()))
+            .map(|(at, _)| name_at(&source[*at..]))
+            .filter(|name| !KEPT.contains(name) && !TEMP_VARS.contains(name))
+            .collect();
+        for name in names {
+            let places = places(source, name, &found.sets);
             let (within, outside): (Vec<_>, Vec<_>) =
                 places.into_iter().partition(|(at, _)| shell.contains(at));
             let within: Vec<_> = within
@@ -58,7 +72,12 @@ pub fn apart(source: &str) -> Option<String> {
             let sets = |(_, used): &(usize, Use)| matches!(used, Use::Set(_) | Use::Loop);
             let read = outside.iter().any(|(_, used)| *used == Use::Read);
             let other = |(_, used): &(usize, Use)| *used == Use::Other;
-            if !read || !within.iter().any(sets) || within.iter().any(other) {
+            // `d=$(d=x; echo "$d")`: what it is given in there comes out.
+            let comes_out = outside.iter().any(|&(at, used)| {
+                let end = || word_end(source, at).is_none_or(|end| end > shell.start);
+                at < shell.start && used != Use::Read && end()
+            });
+            if !read || !within.iter().any(sets) || within.iter().any(other) || comes_out {
                 continue;
             }
             if !starts_with_it(source, shell, name, &within) {
@@ -111,149 +130,191 @@ pub fn as_typed(text: &str) -> String {
     out
 }
 
-/// Adds what stands between the brackets of each shell of its own in `text` to `out`, the inner ones first:
-/// `(…)`, `$(…)`, backticks, `<(…)`, and the script of a `-c '…'`. `text` starts at `base` in the line. `None`
-/// where a quote or a bracket does not close, a `case` may close one for the shell, or there are too many.
-fn inside(text: &str, base: usize, depth: usize, out: &mut Vec<Range<usize>>) -> Option<()> {
-    let depth = depth.checked_sub(1)?;
-    let mut open: Vec<usize> = Vec::new();
-    let mut before = "";
-    let tokens = tokens(text)?;
-    if tokens.iter().any(|t| &text[t.at.clone()] == "case") {
-        return None;
-    }
-    for token in tokens {
-        let spelled = &text[token.at.clone()];
-        let start = base + token.at.start;
-        match token.kind {
-            Kind::Op if spelled == "(" => open.push(start + 1),
-            Kind::Op if spelled == ")" => out.push(open.pop()?..start),
-            Kind::Word if spelled.starts_with("((") => {}
-            Kind::Word | Kind::Document => {
-                let script = before.starts_with('-') && before.ends_with('c');
-                let quoted = spelled
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''));
-                match quoted.filter(|script| !script.contains('\'')) {
-                    Some(inner) if script => {
-                        inside(inner, start + 1, depth, out)?;
-                        out.push(start + 1..start + 1 + inner.len());
-                    }
-                    _ => substitutions(spelled, start, depth, out)?,
-                }
-            }
-            _ => {}
-        }
-        if token.kind == Kind::Word {
-            before = spelled;
-        }
-        if out.len() > MAX_SHELLS {
-            return None;
-        }
-    }
-    open.is_empty().then_some(())
+/// The words after which a command starts.
+const OPENS: &[&str] = &[
+    "{", "!", "if", "then", "elif", "else", "while", "until", "do", "time",
+];
+
+/// Commands whose arguments `d=x` are statements of the shell they run in.
+const STATEMENTS: &[&str] = &[
+    "export", "declare", "typeset", "local", "readonly", "integer", "float",
+];
+
+/// Where the reader of a script is in a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// Where one starts, or after assignments before it.
+    Start,
+    /// Among the arguments of one of [`STATEMENTS`].
+    Statement,
+    /// Where a loop names its variable.
+    Loop,
+    Words,
 }
 
-/// [`inside`] for the substitutions of one word, or of a here-document's text.
-fn substitutions(word: &str, base: usize, depth: usize, out: &mut Vec<Range<usize>>) -> Option<()> {
-    let bytes = word.as_bytes();
-    let (mut i, mut double) = (0, false);
-    while let Some(&byte) = bytes.get(i) {
-        let next = bytes.get(i + 1).copied();
-        let script = match byte {
-            b'\\' => {
-                i += 2;
-                continue;
-            }
-            b'"' => {
-                double = !double;
-                None
-            }
-            b'\'' if !double => {
-                i += 2 + word[i + 1..].find('\'')?;
-                continue;
-            }
-            b'$' if word[i..].starts_with("$((") => {
-                i = closes(word, i + 1)?;
-                continue;
-            }
-            b'$' if next == Some(b'(') => Some((i + 2, closes(word, i + 1)?)),
-            b'<' | b'>' if !double && next == Some(b'(') => Some((i + 2, closes(word, i + 1)?)),
-            b'`' => Some((i + 1, i + 2 + word[i + 1..].find('`')?)),
-            _ => None,
-        };
-        match script {
-            Some((start, end)) => {
-                inside(&word[start..end - 1], base + start, depth, out)?;
-                out.push(base + start..base + end - 1);
-                i = end;
-            }
-            None => i += 1,
+impl Found {
+    /// Adds the shells of their own in `text`, which starts at `base` in the line (`(…)`, `$(…)`, backticks,
+    /// `<(…)`, and the script of a `-c '…'`), and the statements of it and of those. `None` where a quote or a
+    /// bracket does not close, a `case` may close one for the shell, or there are too many.
+    fn inside(&mut self, text: &str, base: usize, depth: usize) -> Option<()> {
+        let depth = depth.checked_sub(1)?;
+        let mut open: Vec<usize> = Vec::new();
+        let (mut at, mut before, mut target) = (At::Start, "", false);
+        // The assignments that start a command: its own, where a name follows them, or statements.
+        let mut started: Vec<(usize, Use)> = Vec::new();
+        let tokens = tokens(text)?;
+        if tokens.iter().any(|t| &text[t.at.clone()] == "case") {
+            return None;
         }
+        for token in tokens {
+            let spelled = &text[token.at.clone()];
+            let start = base + token.at.start;
+            match token.kind {
+                Kind::Op => {
+                    self.sets.extend(started.drain(..));
+                    (at, target) = (At::Start, false);
+                    match spelled {
+                        "(" => open.push(start + 1),
+                        ")" => self.shells.push(open.pop()?..start),
+                        _ => {}
+                    }
+                }
+                Kind::Redirect => target = true,
+                Kind::Word if spelled.starts_with("((") => {}
+                Kind::Word => {
+                    let set = assignment(spelled).map(|used| (start, used));
+                    at = match (at, set) {
+                        _ if std::mem::take(&mut target) => at,
+                        (At::Start, Some(set)) => {
+                            started.push(set);
+                            at
+                        }
+                        (At::Start, None) => {
+                            started.clear();
+                            match spelled {
+                                "for" | "select" => At::Loop,
+                                _ if OPENS.contains(&spelled) => At::Start,
+                                _ if STATEMENTS.contains(&spelled) => At::Statement,
+                                _ => At::Words,
+                            }
+                        }
+                        (At::Statement, set) => {
+                            self.sets.extend(set);
+                            at
+                        }
+                        (At::Loop, _) => {
+                            self.sets.insert(start, Use::Loop);
+                            At::Words
+                        }
+                        (At::Words, _) => at,
+                    };
+                    let script = before.starts_with('-') && before.ends_with('c');
+                    let quoted = spelled
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''));
+                    match quoted.filter(|script| !script.contains('\'')) {
+                        Some(inner) if script => {
+                            self.inside(inner, start + 1, depth)?;
+                            self.shells.push(start + 1..start + 1 + inner.len());
+                        }
+                        _ => self.substitutions(spelled, start, depth)?,
+                    }
+                    before = spelled;
+                }
+                Kind::Document => self.substitutions(spelled, start, depth)?,
+                Kind::Space | Kind::Comment | Kind::Literal => {}
+            }
+            if self.shells.len() > MAX_SHELLS {
+                return None;
+            }
+        }
+        self.sets.extend(started);
+        open.is_empty().then_some(())
     }
-    Some(())
+
+    /// [`Found::inside`] for the substitutions of one word, or of a here-document's text.
+    fn substitutions(&mut self, word: &str, base: usize, depth: usize) -> Option<()> {
+        let bytes = word.as_bytes();
+        let (mut i, mut double) = (0, false);
+        while let Some(&byte) = bytes.get(i) {
+            let next = bytes.get(i + 1).copied();
+            let script = match byte {
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    double = !double;
+                    None
+                }
+                b'\'' if !double => {
+                    i += 2 + word[i + 1..].find('\'')?;
+                    continue;
+                }
+                b'$' if word[i..].starts_with("$((") => {
+                    i = closes(word, i + 1)?;
+                    continue;
+                }
+                b'$' if next == Some(b'(') => Some((i + 2, closes(word, i + 1)?)),
+                b'<' | b'>' if !double && next == Some(b'(') => Some((i + 2, closes(word, i + 1)?)),
+                b'`' => Some((i + 1, i + 2 + word[i + 1..].find('`')?)),
+                _ => None,
+            };
+            match script {
+                Some((start, end)) => {
+                    self.inside(&word[start..end - 1], base + start, depth)?;
+                    self.shells.push(base + start..base + end - 1);
+                    i = end;
+                }
+                None => i += 1,
+            }
+        }
+        Some(())
+    }
+}
+
+/// The name that `text` starts with.
+fn name_at(text: &str) -> &str {
+    &text[..text.find(|c| !in_name(c)).unwrap_or(text.len())]
+}
+
+/// How the word `word` sets a variable (`d=x`, `d+=x`), as far as it is one that does.
+fn assignment(word: &str) -> Option<Use> {
+    let name = name_at(word);
+    let first = name.chars().next()?;
+    let value = &word[name.len()..];
+    let sets = value.starts_with('=') || value.starts_with("+=");
+    (sets && !first.is_ascii_digit()).then_some(Use::Set(value.starts_with('+')))
 }
 
 fn in_name(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// The names that `text` gives a value (`d=x`, `for d in`), each once.
-fn names_set(text: &str) -> BTreeSet<&str> {
-    let mut names = BTreeSet::new();
-    let mut from = 0;
-    while let Some(found) = text[from..].find(|c: char| c.is_ascii_alphabetic() || c == '_') {
-        let start = from + found;
-        let rest = &text[start..];
-        let name = &rest[..rest.find(|c| !in_name(c)).unwrap_or(rest.len())];
-        from = start + name.len();
-        let begins = !text[..start].ends_with(in_name);
-        let kept = KEPT.contains(&name) || TEMP_VARS.contains(&name);
-        let set = || matches!(used_as(text, start, name), Use::Set(_) | Use::Loop);
-        if begins && !kept && set() {
-            names.insert(name);
-        }
-    }
-    names
-}
-
-/// Each place where `text` names the variable `name`, and how.
-fn places(text: &str, name: &str) -> Vec<(usize, Use)> {
+/// Each place where `text` names the variable `name`, and how; `sets` as [`Found`] has them.
+fn places(text: &str, name: &str, sets: &BTreeMap<usize, Use>) -> Vec<(usize, Use)> {
     let whole = |at: &usize| {
         !text[..*at].ends_with(in_name) && !text[at + name.len()..].starts_with(in_name)
     };
-    let found = text.match_indices(name).map(|(at, _)| at).filter(whole);
-    let used = found.map(|at| (at, used_as(text, at, name)));
+    let used = |at: usize| {
+        let read = ["$", "${", "${#", "${!"]
+            .iter()
+            .any(|open| text[..at].ends_with(open));
+        match read {
+            true => Use::Read,
+            false => sets.get(&at).copied().unwrap_or(Use::Other),
+        }
+    };
     // A part of another word (`-d`, `d/x`, `./d`) names a file or an option.
     let part = |at: usize| {
         text[..at].ends_with(['-', '/', '.', '\\', '%', '~'])
             || text[at + name.len()..].starts_with(['-', '/', '.', '%', ':'])
     };
-    used.filter(|(at, used)| *used != Use::Other || !part(*at))
+    let found = text.match_indices(name).map(|(at, _)| at).filter(whole);
+    let found = found.map(|at| (at, used(at)));
+    found
+        .filter(|(at, used)| *used != Use::Other || !part(*at))
         .collect()
-}
-
-/// How `text` uses the variable `name` where it stands at `at`.
-fn used_as(text: &str, at: usize, name: &str) -> Use {
-    let (before, after) = (&text[..at], &text[at + name.len()..]);
-    let braced = ["${", "${#", "${!"]
-        .iter()
-        .any(|open| before.ends_with(open));
-    if braced || before.ends_with('$') {
-        return Use::Read;
-    }
-    let starts = |c: char| c.is_whitespace() || ";&|({`'".contains(c);
-    if !(before.is_empty() || before.ends_with(starts)) {
-        return Use::Other;
-    }
-    if after.starts_with("+=") || after.starts_with('=') && !after.starts_with("==") {
-        return Use::Set(after.starts_with('+'));
-    }
-    let word = before.trim_end().rsplit(|c| !in_name(c)).next();
-    match matches!(word, Some("for" | "select")) && before.ends_with([' ', '\t']) {
-        true => Use::Loop,
-        false => Use::Other,
-    }
 }
 
 /// Whether the shell between the brackets `shell` gives `name` a value before all else it does with it: a
@@ -359,8 +420,8 @@ mod tests {
                 "d=a; (d__sub1=a; d__sub1=$d__sub1/b; ls $d__sub1); rm $d",
             ),
             (
-                "d=a; (d=b ls $d); rm $d",
-                "d=a; (d__sub1=a; d__sub1=b ls $d__sub1); rm $d",
+                "d=a; (export -x d=b; if ls; then d=c; fi; ls $d); rm $d",
+                "d=a; (export -x d__sub1=b; if ls; then d__sub1=c; fi; ls $d__sub1); rm $d",
             ),
         ] {
             assert_eq!(apart(line).as_deref(), Some(read), "{line}");
@@ -372,6 +433,14 @@ mod tests {
             "d=a; (ls $d); rm $d",
             "{ d=b; }; rm $d",
             "echo \"$((d=1))\"; rm $d",
+            // What it is given in there comes out.
+            "d=$(d=b; echo $d); rm $d",
+            "d=`d=b; echo $d`; rm $d",
+            // A text that only looks like a statement, and a prefix.
+            "export $(echo d=b); rm $d",
+            "(echo d=b > e.sh); . ./e.sh; rm $d",
+            "(d=b sh c.sh; ls $d); rm $d",
+            "(cat <<E\nd=b\nE\nls $d\n); rm $d",
             // Not told: another word for it, a value the shell hides, a bracket of a `case`.
             "(read d; d=b; ls $d); rm $d",
             "for d in a b; do (ls $d; d=c); done",

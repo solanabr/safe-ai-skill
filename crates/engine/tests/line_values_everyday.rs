@@ -104,6 +104,9 @@ fn a_value_ends_with_the_shell_it_is_set_in() {
         "d=~/Documents; (cd src && d=dist; rm -rf \"$d\"); ls \"$d\"",
         "d=dist; (d=~/Documents; x=$(rm -rf \"$d\")); ls \"$d\"",
         "d=dist; if true; then d=~/Documents; fi; rm -rf \"$d\"",
+        // A text that looks like a statement is none of the shell's, and what it prints may come out.
+        "export $(echo d=~/Documents); rm -rf \"$d\"",
+        "d=$(d=~/Documents; echo \"$d\"); rm -rf \"$d\"",
     ]
     .into_iter()
     .map(|line| (line, folder.clone()))
