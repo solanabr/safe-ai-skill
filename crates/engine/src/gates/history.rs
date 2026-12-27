@@ -29,8 +29,9 @@
 //!
 //! [`decide_bash`] denies a Bash command that names one, whatever the program, metadata commands
 //! (`ls`, `stat`, `test`, …) and counts (`wc -l`, `grep -c`) excepted: readers, `cp`, `tar`, editors, a script given the path,
-//! interpreter code that gives the path to a call that reads ([`reads`]), an input or output
-//! redirect, `xargs -a`, a variable the line set, a pattern the shell expands to one, and a recursive
+//! interpreter code that gives the path to a call that reads ([`reads`]) or that fills it in as a
+//! pattern and opens what it finds ([`fills_in`]), an input or output redirect, `xargs -a`, a
+//! variable the line set, a pattern the shell expands to one, and a recursive
 //! reader ([`tree_roots`]) rooted at a directory that holds one. A name without a directory counts
 //! when the file is there: a search pattern, a line for `.gitignore` and a pathspec of git's are text.
 //! `git` is left to the key-file staging gate, except its content readers (`show`, `cat-file`,
@@ -509,7 +510,8 @@ impl Judge<'_> {
         let named = |f: &&String| end.iter().any(|end| self.names(&Word::spelled(f), f, end));
         found.or_else(|| files.find(named).cloned()).or_else(|| {
             let mut code = parsed.stdin_code.iter();
-            code.find_map(|c| end.iter().find_map(|end| self.code(c, end)))
+            let perl = parsed.commands.iter().any(|cmd| is_perl(&cmd.program()));
+            code.find_map(|c| end.iter().find_map(|end| self.code(c, perl, end)))
         })
     }
 
@@ -676,7 +678,7 @@ impl Judge<'_> {
             }
             let is_code = |c: char| c.is_whitespace() || "()'\";".contains(c);
             if code && word.text.contains(is_code) {
-                if let Some(shown) = self.code(&word.text, scope) {
+                if let Some(shown) = self.code(&word.text, is_perl(&program), scope) {
                     return Some(shown);
                 }
             }
@@ -979,30 +981,53 @@ impl Judge<'_> {
             })
     }
 
-    /// The string in interpreter code `code` that names a history file, or a command line that does,
-    /// and that the code gives a call that reads or runs it.
-    fn code(&self, code: &str, scope: &Scope) -> Option<String> {
+    /// The string in interpreter code `code` (Perl's, with `perl`) that names a history file, or a command
+    /// line that does, and that the code gives a call that reads or runs it, or one that lists the files a
+    /// pattern matches where the code opens what it finds.
+    fn code(&self, code: &str, perl: bool, scope: &Scope) -> Option<String> {
         let home = self.names.first()?;
+        let opens_found = crate::gates::creddump::opens_found(&code.to_ascii_lowercase());
         let histfile = histfile_name();
-        let wanted = |t: &str| {
+        let named = |t: &str| {
             let lower = t.to_ascii_lowercase();
             lower.contains("hist")
                 || lower.contains("_sessions")
                 || lower.contains("dbshell")
                 || histfile.as_deref().is_some_and(|name| lower.contains(name))
         };
+        // A pattern may match one whose name it does not spell (`~/.zsh_h*`).
+        let wanted = |t: &str| named(t) || (opens_found && t.contains(['*', '?', '[']));
         if !wanted(code) {
             return None;
         }
-        let is = |text: &str| self.names(&Word::default(), text, scope);
+        let code = &match perl {
+            true => perl_as_read(code),
+            false => code.to_string(),
+        };
+        // `filled`: the code has the wildcards in it expanded, as a shell does.
+        let is = |text: &str, filled: bool| {
+            let word = Word {
+                splits: filled,
+                ..Word::default()
+            };
+            self.names(&word, text, scope)
+        };
+        if perl && opens_found {
+            if let Some(found) = angled(code).into_iter().find(|text| is(text, true)) {
+                return Some(found);
+            }
+        }
         let found = codeuse::taken(code, &wanted).into_iter().find(|(t, call)| {
             if t.contains(char::is_whitespace) {
                 return runs(call) && self.line(&shell::parse(t), scope.clone()).is_some();
             }
             // `homedir() + '/.zsh_history'`, `f"{home}/.zsh_history"`.
             let end = t.rsplit('}').next().unwrap_or(t).trim_start_matches('/');
-            let joined = end.starts_with('.') && names_home(code);
-            reads(call) && (is(t) || (joined && is(&format!("{home}/{end}"))))
+            let joined =
+                end.starts_with('.') && (names_home(code) || (perl && code.contains("$HOME")));
+            let filled = opens_found && fills_in(call);
+            (filled || (named(t) && reads(call)))
+                && (is(t, filled) || (joined && is(&format!("{home}/{end}"), filled)))
         });
         found.map(|(text, _)| text)
     }
@@ -1096,6 +1121,66 @@ fn git_reads(cmd: &SimpleCommand) -> bool {
         }
     }
     false
+}
+
+fn is_perl(program: &str) -> bool {
+    program.starts_with("perl")
+}
+
+/// Perl code with its home as a shell spells it, since a brace would end what the code gives a call, and
+/// `q{…}` and `qq{…}` as the strings they are.
+fn perl_as_read(code: &str) -> String {
+    let homes = ["$ENV{HOME}", "$ENV{'HOME'}", "$ENV{\"HOME\"}"];
+    let code = homes
+        .iter()
+        .fold(code.to_string(), |code, home| code.replace(home, "$HOME"));
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code.as_str();
+    while let Some(at) = rest.find(['{', '(']) {
+        let (before, body) = rest.split_at(at + 1);
+        let close = if before.ends_with('{') { '}' } else { ')' };
+        let ahead = &before[..at];
+        let ahead = ahead.strip_suffix("qq").or(ahead.strip_suffix('q'));
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '@' | '%' | '&');
+        let ahead = ahead.filter(|ahead| !ahead.ends_with(word));
+        let end = ahead.and_then(|_| body.find([close, '"', '\n', '{', '(']));
+        let end = end.filter(|end| body[*end..].starts_with(close));
+        match ahead.zip(end) {
+            Some((ahead, end)) => {
+                out.extend([ahead, "\"", &body[..end], "\""]);
+                rest = &body[end + 1..];
+            }
+            None => {
+                out.push_str(before);
+                rest = body;
+            }
+        }
+    }
+    out + rest
+}
+
+/// Whether `call` lists the files that the pattern it takes matches.
+fn fills_in(call: &Call) -> bool {
+    let name = call.name.as_str();
+    matches!(
+        name,
+        "glob" | "bsd_glob" | "iglob" | "rglob" | "globsync" | "globby"
+    )
+}
+
+/// The patterns that Perl code fills in without a call: `<~/.zsh_history>`. A match pattern and a
+/// string that hold such text name nothing.
+fn angled(code: &str) -> Vec<String> {
+    let code = crate::gates::creddump::blank_patterns(code, "perl", false);
+    let in_string = crate::gates::creddump::string_bytes(&code);
+    let pattern = |(at, _): (usize, &str)| {
+        let rest = &code[at + 1..];
+        let end = rest.find(|c: char| matches!(c, '<' | '>') || c.is_whitespace())?;
+        let text = &rest[..end];
+        let path = text.starts_with(['/', '~', '$']) && text.contains('/');
+        (path && !in_string[at] && rest[end..].starts_with('>')).then(|| text.to_string())
+    };
+    code.match_indices('<').filter_map(pattern).collect()
 }
 
 /// Whether `call` runs a command line or a program given as a list.
@@ -1603,6 +1688,28 @@ mod tests {
         ] {
             assert_eq!(roots(command), None, "{command}");
         }
+    }
+
+    /// Perl's own spellings of a path: the home, a quote operator, and a pattern between angle brackets.
+    #[test]
+    fn perl_code_is_read_with_its_paths_as_strings() {
+        for (code, read) in [
+            ("open(F, q{~/a b})", "open(F, \"~/a b\")"),
+            ("glob(qq(~/a))", "glob(\"~/a\")"),
+            ("$ENV{HOME}.'/a'", "$HOME.'/a'"),
+            (
+                "$q{a} + seq{b} + q{\"c\"} + q{d",
+                "$q{a} + seq{b} + q{\"c\"} + q{d",
+            ),
+        ] {
+            assert_eq!(perl_as_read(code), read);
+        }
+        assert_eq!(
+            angled("<~/a>; <$HOME/b*>; <F>; <$h>; 1<2"),
+            ["~/a", "$HOME/b*"]
+        );
+        let text = "print '<~/a>'; m{<~/a>}; $x</a && $y>1";
+        assert!(angled(text).is_empty(), "{:?}", angled(text));
     }
 
     #[test]

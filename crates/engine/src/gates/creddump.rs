@@ -5429,6 +5429,11 @@ const FILLS_PATTERNS: &[&str] = &["glob(", "glob ", "globsync", "globby", "dir["
 /// What code has that opens a file it finds, in lower case; code that only lists the names has none of it.
 const OPENS_FOUND: &[&str] = &["open", "read", "copy", "<>", "@argv"];
 
+/// Whether code, in lower case, opens the files it finds, or hands them to a program.
+pub(crate) fn opens_found(code: &str) -> bool {
+    starts_programs(code) || has_any(code, OPENS_FOUND)
+}
+
 /// Keep the files that a pattern in a home or from the root matches (`glob("~/.a?s/credentials")`, `<~/.aw*/*>`),
 /// where the code `fills` it in and opens what it finds, or hands it to a shell: each is judged as `cat` of it.
 fn keep_patterns(
@@ -5439,11 +5444,10 @@ fn keep_patterns(
     cwd: &[CwdNames],
     seen: &mut std::collections::BTreeSet<String>,
 ) -> Result<(), TooComplex> {
-    let shell = starts_programs(lower);
-    if !code.contains(['*', '?', '[', '{']) || !(shell || has_any(lower, OPENS_FOUND)) {
+    if !code.contains(['*', '?', '[', '{']) || !opens_found(lower) {
         return Ok(());
     }
-    let fills = shell || fills;
+    let fills = fills || starts_programs(lower);
     let part = |c: char| is_path_char(c) || "*?[]{},!^".contains(c);
     // As these languages and a shell do, a dot at the start of a name is matched by a dot alone.
     let options = glob::MatchOptions {
@@ -5567,7 +5571,7 @@ fn member_code(program: &str) -> bool {
 /// `${…}` is code again), with a tripled quote (`'''`, `"""`), or in Lua's long brackets (`[[…]]`,
 /// `[=[…]=]`). A `\` takes the next character into the string. A string the code does not close
 /// runs to its end.
-fn string_bytes(code: &str) -> Vec<bool> {
+pub(crate) fn string_bytes(code: &str) -> Vec<bool> {
     #[derive(Clone, Copy)]
     enum Part {
         Code,
