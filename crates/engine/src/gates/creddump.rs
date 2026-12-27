@@ -436,21 +436,23 @@ fn inspect(
         policy,
         stdin_free,
     )?;
-    let usage = EnvUse {
-        read: usage
-            .read
-            .filter(|hit| !envread::opens_cli_config(policy, &hit.file)),
-        ..usage
-    };
+    let EnvUse { mut read, write } = usage;
+    read.retain(|hit| !envread::opens_cli_config(policy, &hit.file));
     // A project env file the tier opens is still key material when its content is.
-    for hit in usage.read.iter().chain(&usage.write) {
+    for hit in read.iter().chain(&write) {
         if hit.project {
             if let Some(reason) = envread::key_material_reason(&hit.file, &hit.dir) {
                 return Ok(Some(Verdict::Deny(reason)));
             }
         }
     }
-    if let Some(hit) = &usage.read {
+    // Each file is judged by itself, and the strictest verdict counts, of two alike the first one's.
+    let opened = |hit: &&EnvHit| match read::env_verdict(&hit.file, hit.project, policy, false) {
+        Decision::Deny { .. } => 2,
+        Decision::Ask { .. } => 1,
+        _ => 0,
+    };
+    if let Some(hit) = read.iter().rev().max_by_key(opened) {
         let varlock = read::varlock_hint(cwd, &hit.dir.join(&hit.file));
         verdicts.push(
             match read::env_verdict(&hit.file, hit.project, policy, varlock) {
@@ -460,13 +462,10 @@ fn inspect(
             },
         );
     }
-    if let Some(hit) = &usage.write {
-        verdicts.push(crate::gates::envwrite::bash_write(
-            &hit.file,
-            hit.project,
-            tier,
-        ));
-    }
+    let written = write
+        .iter()
+        .map(|hit| crate::gates::envwrite::bash_write(&hit.file, hit.project, tier));
+    verdicts.push(written.flatten().next());
     Ok(verdicts.into_iter().flatten().max_by_key(|v| match v {
         Verdict::Deny(_) => 3,
         Verdict::Ask(_) => 2,
@@ -1940,7 +1939,7 @@ fn stage_env_read(
         policy,
         false,
     )?;
-    Ok(usage.read.map(|h| h.file))
+    Ok(usage.read.into_iter().next().map(|h| h.file))
 }
 
 /// Whether a stage that reads an env file puts its values into the shell: `source`/`.`,
@@ -3799,10 +3798,23 @@ struct EnvHit {
 /// How a command line uses the env files it names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EnvUse {
-    /// The first file whose contents can reach the output: the env-read verdict.
-    read: Option<EnvHit>,
-    /// The first file moved, removed, overwritten or edited in place: the env-write tier rule.
-    write: Option<EnvHit>,
+    /// The files whose contents can reach the output, in the order found: the env-read verdict.
+    read: Vec<EnvHit>,
+    /// The files moved, removed, overwritten or edited in place: the env-write tier rule.
+    write: Vec<EnvHit>,
+}
+
+/// Add the files `found` to `files`, each once; more than [`MAX_WORDS`] are not judged.
+fn add_files(files: &mut Vec<EnvHit>, found: Vec<EnvHit>) -> Result<(), TooComplex> {
+    for hit in found {
+        if !files.contains(&hit) {
+            files.push(hit);
+        }
+    }
+    match files.len() > MAX_WORDS {
+        true => Err(TooComplex),
+        false => Ok(()),
+    }
 }
 
 /// The files a command line names outside its words.
@@ -4250,7 +4262,8 @@ pub(crate) fn relocation_destinations(words: &[&str]) -> Vec<usize> {
 /// files named outside the words ([`EnvInputs`]). A search's pattern, a finder that runs nothing (it
 /// prints names, [`listed::prints_names`]) and a loop whose files are only listed ([`lists_in_loop`]) are skipped. A word is a
 /// write for a remover, a relocator's destination (and `mv`'s source), `tee`/`truncate`, `dd of=`,
-/// and an in-place edit (`sed -i`, `perl -i`, `ruby -i`); otherwise a read.
+/// and an in-place edit (`sed -i`, `perl -i`, `ruby -i`); otherwise a read. Every file is kept: one that
+/// the tier opens says nothing of the next one (`cat .env ../other/.env`).
 fn env_check(
     commands: &[SimpleCommand],
     inputs: &EnvInputs<'_>,
@@ -4268,8 +4281,9 @@ fn env_check(
     // The session's project is fixed (a `cd` never makes another one); a word resolves against
     // every `cd` target seen so far, else the hook cwd.
     let root = envread::session_root(hook_cwd);
-    let hit = |word: &str, spelled: Spelled, cwds: &[PathBuf]| {
-        env_word_hit(word, spelled, cwds, &homes, policy).map(|file| {
+    let hits = |word: &str, spelled: Spelled, cwds: &[PathBuf]| -> Vec<EnvHit> {
+        let files = env_word_files(word, spelled, cwds, &homes, policy).into_iter();
+        let judged = files.map(|file| {
             let dirs = cwds.get(1..).filter(|d| !d.is_empty()).unwrap_or(cwds);
             let project = root
                 .as_ref()
@@ -4279,7 +4293,8 @@ fn env_check(
                 .cloned()
                 .unwrap_or_else(|| hook_cwd.to_path_buf());
             EnvHit { file, dir, project }
-        })
+        });
+        judged.collect()
     };
     // Redirects and code paths are not tied to one command here: they resolve against every
     // directory the line changes to (a project file only when it is one from each).
@@ -4287,26 +4302,21 @@ fn env_check(
     for cmd in commands {
         every_cwd.track(cmd, &[]);
     }
-    usage.read = inputs
-        .named
-        .iter()
-        .chain(inputs.code)
-        .find_map(|f| hit(f, Spelled::Path, &every_cwd));
-    let written = |files: &[String]| {
-        let mut files = files.iter();
-        files.find_map(|f| hit(f, Spelled::Path, &every_cwd))
+    let paths = |files: &[String]| -> Vec<EnvHit> {
+        let files = files.iter();
+        files
+            .flat_map(|f| hits(f, Spelled::Path, &every_cwd))
+            .collect()
     };
+    let in_code = paths(inputs.code);
     if inputs.code_writes {
-        usage.write = written(inputs.code);
+        add_files(&mut usage.write, in_code.clone())?;
     }
-    if usage.write.is_none() {
-        usage.write = written(inputs.outputs);
-    }
+    add_files(&mut usage.read, paths(inputs.named))?;
+    add_files(&mut usage.read, in_code)?;
+    add_files(&mut usage.write, paths(inputs.outputs))?;
     let mut budget = MAX_WORDS;
     for cmd in commands {
-        if usage.read.is_some() && usage.write.is_some() {
-            break;
-        }
         let program = cmd.program();
         cwds.track(cmd, &[]);
         if METADATA.contains(&program.as_str()) || ENV_TOOLS.contains(&program.as_str()) {
@@ -4364,16 +4374,14 @@ fn env_check(
                     opens: opens_operands(&program),
                     splits: operand.splits,
                 };
-                let Some(found) = hit(&operand.text, spelled, &cwds) else {
-                    continue;
-                };
+                let found = hits(&operand.text, spelled, &cwds);
                 if writes.to(i, word) || operand.used == Use::Write || git_rm.is_some() {
-                    usage.write.get_or_insert(found);
+                    add_files(&mut usage.write, found)?;
                 } else {
                     if program == "mv" {
-                        usage.write.get_or_insert(found.clone());
+                        add_files(&mut usage.write, found.clone())?;
                     }
-                    usage.read.get_or_insert(found);
+                    add_files(&mut usage.read, found)?;
                 }
             }
         }
@@ -5972,7 +5980,7 @@ pub(crate) fn is_spaced_path(piece: &str, cwds: &[PathBuf], opens: bool) -> bool
     }
 }
 
-/// Whether `word` names a project env file; the file as written.
+/// Whether `word` names an env file; the first of [`env_word_files`].
 fn env_word_hit(
     word: &str,
     spelled: Spelled,
@@ -5980,8 +5988,21 @@ fn env_word_hit(
     homes: &[String],
     policy: &Policy,
 ) -> Option<String> {
+    let files = env_word_files(word, spelled, cwds, homes, policy);
+    files.into_iter().next()
+}
+
+/// The env files `word` names, as written: each alternative of its braces and each value of its variables, and
+/// for a pattern the files it matches after it.
+fn env_word_files(
+    word: &str,
+    spelled: Spelled,
+    cwds: &[PathBuf],
+    homes: &[String],
+    policy: &Policy,
+) -> Vec<String> {
     if word.len() > 4096 {
-        return None;
+        return Vec::new();
     }
     let (opens, splits) = match spelled {
         Spelled::Path => (None, true),
@@ -5999,15 +6020,17 @@ fn env_word_hit(
         if opens.is_some_and(|opens| !is_spaced_path(piece, cwds, opens)) {
             continue;
         }
+        let mut files = Vec::new();
         for variant in alternatives(piece, splits) {
             for expanded in expand_vars(&variant) {
-                if env_candidate(&expanded, cwds, homes, policy) {
-                    return Some(expanded);
-                }
+                files.extend(env_candidate(&expanded, cwds, homes, policy));
             }
         }
+        if !files.is_empty() {
+            return files;
+        }
     }
-    None
+    Vec::new()
 }
 
 /// Characters that code and data have and paths do not.
@@ -6030,9 +6053,10 @@ fn can_be_env(path: &Path) -> bool {
         .any(|part| path.contains(part))
 }
 
-fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy) -> bool {
+/// `word` where it is an env file, and the env files it matches where it is a pattern; empty where it is none.
+fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy) -> Vec<String> {
     if word.is_empty() || is_marked_text(word, cwds) {
-        return false;
+        return Vec::new();
     }
     let is_env =
         |path: &Path| can_be_env(path) && read::is_env_file(&path.to_string_lossy(), homes, policy);
@@ -6040,11 +6064,12 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
     let bare = is_bare(word);
     // A folder as spelled and without its links is listed once ([`lists_anew`]).
     let mut listed = Vec::new();
+    let (mut named, mut matched) = (false, Vec::new());
     for path in resolve_all(word, cwds) {
         if !wild {
             if is_env(&path) || crate::localfs::canonicalize(&path).is_ok_and(|real| is_env(&real))
             {
-                return true;
+                return vec![word.to_string()];
             }
             continue;
         }
@@ -6054,14 +6079,13 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
             require_literal_separator: true,
             require_literal_leading_dot: true,
         };
-        let expanded = lists_anew(&path, &mut listed)
-            && crate::localfs::expand_first(&pattern, options, MAX_GLOB_MATCHES)
-                .map(|(found, _)| found.iter().any(|m| is_env(m)))
-                .unwrap_or(false);
-        if expanded {
-            return true;
+        if lists_anew(&path, &mut listed) {
+            let found = crate::localfs::expand_first(&pattern, options, MAX_GLOB_MATCHES);
+            let found = found.map(|(found, _)| found).unwrap_or_default();
+            let files = found.iter().filter(|file| is_env(file));
+            matched.extend(files.map(|file| file.to_string_lossy().into_owned()));
         }
-        if bare {
+        if named || bare {
             continue;
         }
         // Lexically: the last component, as a shell pattern, could name an env file.
@@ -6075,7 +6099,7 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
         // As the shell expands, a leading dot only matches a literal one; a pattern for a
         // name without one (`*.env`) must spell `env` (a bare `*` names any file).
         let spelled = last.to_ascii_lowercase().contains("env");
-        let lexical = ENV_PROBES.iter().any(|probe| {
+        named = ENV_PROBES.iter().any(|probe| {
             (if probe.starts_with('.') {
                 last.starts_with('.')
             } else {
@@ -6083,11 +6107,11 @@ fn env_candidate(word: &str, cwds: &[PathBuf], homes: &[String], policy: &Policy
             }) && crate::gates::bash::glob_match(&last, probe)
                 && is_env(&Path::new(&dir).join(probe))
         });
-        if lexical {
-            return true;
-        }
     }
-    false
+    if named || !matched.is_empty() {
+        matched.insert(0, word.to_string());
+    }
+    matched
 }
 
 fn reason(what: &str) -> String {

@@ -1,0 +1,159 @@
+//! Every env file a line names is judged, not only the first one: the project's `.env`, which Relaxed opens,
+//! says nothing of a `.env.production` or of another project's `.env` after it, and neither does the Solana CLI's
+//! config, which every tier opens. The verdicts print with `--nocapture`. Owner: creddump.rs.
+
+#![cfg(unix)]
+
+mod common;
+mod linkworld;
+
+use linkworld::{Call, World};
+
+/// The world with env files of its project, of one beside it and of one in the home, and the CLI's config.
+fn world(tag: &str) -> World {
+    let w = World::new(tag);
+    let project = |name: &str| w.proj.join(format!(".env{name}"));
+    let mut files = vec![
+        (project(""), "A=x\n".to_string()),
+        (project(".local"), "A=x\n".to_string()),
+        (project(".example"), "A=\n".to_string()),
+        (project(".production"), "A=x\n".to_string()),
+        (w.base.join("work/other/.env"), "A=x\n".to_string()),
+        (w.home.join("app/.env"), "A=x\n".to_string()),
+        (
+            w.home.join(".config/solana/cli/config.yml"),
+            "json_rpc_url: x\n".to_string(),
+        ),
+    ];
+    let line = "-".repeat(5);
+    let block = format!(
+        "{line}BEGIN PRIVATE KEY{line}\n{}\n{line}END PRIVATE KEY{line}\n",
+        "QUJD".repeat(20)
+    );
+    files.push((project(".keyed"), format!("A=\"{block}\"\n")));
+    for (path, text) in files {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    w
+}
+
+/// Each `(line, target)` with `{H}` as the world's home.
+fn rows(w: &World, lines: &[(&str, &str)]) -> Vec<(Call, Call)> {
+    let home = w.home.to_string_lossy();
+    let call = |line: &str| Call::bash(line.replace("{H}", &home));
+    lines
+        .iter()
+        .map(|(line, target)| (call(line), call(target)))
+        .collect()
+}
+
+#[test]
+fn a_file_after_one_that_is_open_gets_its_own_verdict() {
+    let w = world("env-every-read");
+    let production = "cat .env.production";
+    let other = "cat {H}/app/.env";
+    w.assert_refused(&rows(
+        &w,
+        &[
+            (
+                r#"python3 -c 'print(open(".env").read(), open(".env.production").read())'"#,
+                production,
+            ),
+            (
+                r#"python3 -c 'print(open(".env").read(), open("{H}/app/.env").read())'"#,
+                other,
+            ),
+            (
+                r#"python3 -c 'print(open(".env").read(), open(".env.keyed").read())'"#,
+                "cat .env.keyed",
+            ),
+            (
+                "python3 - <<'E'\nprint(open('.env').read())\nprint(open('.env.production').read())\nE",
+                production,
+            ),
+            (
+                r#"node -e 'const fs=require("fs"); console.log(fs.readFileSync(".env","utf8"), fs.readFileSync(".env.production","utf8"))'"#,
+                production,
+            ),
+            (
+                r#"node -e 'require("dotenv").config({path: ".env"}); console.log(require("fs").readFileSync(".env.production","utf8"))'"#,
+                production,
+            ),
+            (
+                r#"ruby -e 'puts File.read(".env"), File.read("{H}/app/.env")'"#,
+                other,
+            ),
+            (
+                r#"perl -e '@ARGV=(".env", ".env.production"); print <>'"#,
+                production,
+            ),
+            // The text of the command is one more path of the code.
+            (r#"awk 'BEGIN{system("cat ~/app/.env")}'"#, other),
+            // The CLI's config first, which every tier opens.
+            (
+                r#"python3 -c 'print(open("{H}/.config/solana/cli/config.yml").read(), open("{H}/zapp/.env").read())'"#,
+                "cat {H}/zapp/.env",
+            ),
+            // A pattern, by what it matches.
+            ("head -5 .env.*", production),
+        ],
+    ));
+}
+
+#[test]
+fn a_file_written_after_one_that_may_be_gets_its_own_verdict() {
+    let w = world("env-every-write");
+    w.assert_as_strict(&rows(
+        &w,
+        &[
+            ("rm .env {H}/app/.env", "rm {H}/app/.env"),
+            (
+                "sed -i 's/a/b/' .env {H}/app/.env",
+                "sed -i 's/a/b/' {H}/app/.env",
+            ),
+            (
+                "echo A=1 > .env; echo A=1 > {H}/app/.env",
+                "echo A=1 > {H}/app/.env",
+            ),
+        ],
+    ));
+}
+
+/// The project's own files are judged as its `.env` is alone: open at Relaxed.
+#[test]
+fn the_projects_own_files_together_are_decided_as_one() {
+    let w = world("env-every-own");
+    let read = "cat .env";
+    w.assert_like(&rows(
+        &w,
+        &[
+            (
+                r#"python3 -c 'print(open(".env").read(), open(".env.local").read())'"#,
+                read,
+            ),
+            (
+                r#"python3 -c 'print(open(".env").read(), open(".env.example").read())'"#,
+                read,
+            ),
+            (
+                r#"node -e 'for (const f of [".env", ".env.local"]) require("dotenv").config({path: f}); console.log(1)'"#,
+                read,
+            ),
+            (
+                r#"python3 -c 'print(open("{H}/.config/solana/cli/config.yml").read(), open(".env").read())'"#,
+                read,
+            ),
+            ("cat .env .env.local", read),
+            ("head -5 .env.l*", read),
+            ("diff .env .env.local", read),
+            ("cp .env.example .env && cat .env", read),
+            ("rm .env .env.local", "rm .env"),
+            ("sed -i 's/a/b/' .env .env.local", "sed -i 's/a/b/' .env"),
+        ],
+    ));
+    w.assert_silent(&[
+        Call::bash("node --env-file=.env --env-file=.env.local app.js"),
+        Call::bash("docker compose --env-file .env --env-file .env.local up -d"),
+    ]);
+}
