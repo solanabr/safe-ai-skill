@@ -747,11 +747,20 @@ impl Lexer<'_> {
                 }
                 None => prints.extend(xargs::emitted(&pending.words)),
             }
+            let own = match group.as_ref().and_then(|group| group.since) {
+                Some(since) => self.out.commands.get(since..).unwrap_or_default(),
+                None => &[],
+            };
+            let own = own.iter().flat_map(|cmd| &cmd.words);
+            let own = own.chain(&pending.words).filter(|w| xargs::has_home(w));
+            let mut homes = upstream.map_or_else(Vec::new, |stdin| stdin.homes.clone());
+            homes.extend(own.map(|w| w.text.clone()));
             cmd.stdin = Some(Rc::new(Stdin {
                 from: format!("{before} {}", words.join(" ")),
                 copied,
                 line,
                 prints,
+                homes,
                 text: match group {
                     Some(group) => group.output,
                     None => pipe_output(&pending, self.out),

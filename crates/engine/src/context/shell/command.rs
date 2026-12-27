@@ -1637,7 +1637,9 @@ fn piped_items(
 ) -> Vec<Word> {
     if let Some(text) = stdin.text.text() {
         let items = handing.items(text).into_iter();
-        return items.map(xargs::as_printed).collect();
+        return items
+            .map(|item| xargs::as_printed(item, &stdin.homes))
+            .collect();
     }
     if !stdin.copied.is_empty() {
         let copied = stdin.copied.iter();

@@ -830,6 +830,9 @@ struct Stdin {
     /// The words the line spells that they print, among others or changed on the way
     /// ([`xargs::emitted`]): `~/a` of `(echo ~/a; cat list)`.
     prints: Vec<Word>,
+    /// The words of those commands that hold the home by its variable, which the shell puts in: what
+    /// [`Stdin::text`] has of them is spelled with it (`echo "$HOME/a"`, not `echo '$HOME/a'`).
+    homes: Vec<String>,
 }
 
 /// Parse `script` into `out` at nesting `depth`; `indirect` marks every command found. Returns

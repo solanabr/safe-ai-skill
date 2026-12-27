@@ -142,14 +142,34 @@ fn taker(parsed: &shell::Parsed, at: usize) -> Option<(&SimpleCommand, bool)> {
     let mut at = at;
     let mut filtered = false;
     loop {
-        let out = parsed.streams_of(at).is_some_and(|s| s.pipes_out);
-        let takes = parsed.streams_of(at + 1).is_some_and(|s| s.pipes_in);
-        let next = parsed.commands.get(at + 1).filter(|_| out && takes)?;
+        let reads = reader(parsed, at)?;
+        let next = parsed.commands.get(reads)?;
         if !passes_on(next) || next.words.iter().any(is_handed) {
             return Some((next, filtered));
         }
-        (at, filtered) = (at + 1, true);
+        (at, filtered) = (reads, true);
     }
+}
+
+/// The number of the command that reads the pipe the one at `at` of `parsed` writes: the next one, or a
+/// shell that an `xargs` runs (`xargs sh -c 'rm -rf "$@"' _`), whose script's commands the parse has first.
+fn reader(parsed: &shell::Parsed, at: usize) -> Option<usize> {
+    let takes = |at: &usize| parsed.streams_of(*at).is_some_and(|s| s.pipes_in);
+    parsed.streams_of(at).filter(|s| s.pipes_out)?;
+    if takes(&(at + 1)) {
+        return Some(at + 1);
+    }
+    let next = (at + 2..parsed.commands.len()).find(takes)?;
+    let shell = parsed.commands.get(next).filter(|cmd| runs_shell(cmd));
+    let whole = parsed
+        .piped_from(next)
+        .is_some_and(|[_, pipe]| pipe == at + 1);
+    shell.filter(|_| whole).map(|_| next)
+}
+
+/// Whether `cmd` is a shell that an `xargs` runs.
+fn runs_shell(cmd: &SimpleCommand) -> bool {
+    shell::is_shell(&cmd.program()) && cmd.words.iter().any(is_handed)
 }
 
 /// The finder at `at` of `parsed` with the deleter that an `xargs` runs on what it prints
@@ -159,6 +179,14 @@ pub(crate) fn fed_deleter(parsed: &shell::Parsed, at: usize) -> Option<(SimpleCo
     let finder = parsed.commands.get(at)?;
     Finder::read(finder).filter(|_| feeds_deleter(parsed, at))?;
     let (deleter, filtered) = taker(parsed, at)?;
+    if runs_shell(deleter) {
+        let name = |word: &Word| match is_handed(word) {
+            true => Word::spelled("{}"),
+            false => word.clone(),
+        };
+        let run: Vec<Word> = deleter.words.iter().map(name).collect();
+        return Some((acting(finder, &run), filtered));
+    }
     Some((running(finder, &deleter.words), filtered))
 }
 

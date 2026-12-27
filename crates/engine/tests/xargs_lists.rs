@@ -372,3 +372,120 @@ fn everyday_loops_over_a_list_are_silent() {
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+/// Judges `lines` in `w` at `settings`: those that are not refused, or not silent where `silent`.
+fn wrong_ones(
+    w: &World,
+    settings: &[linkworld::Setting],
+    lines: &[&str],
+    silent: bool,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for setting in settings {
+        for line in lines {
+            let (got, why) = w.decide(*setting, &Call::bash(*line));
+            println!("{:<18} {got:<5} {line} | {why:.110}", shown(*setting));
+            if got.is_empty() != silent {
+                wrong.push(format!("{}: `{line}` is `{got}`: {why}", shown(*setting)));
+            }
+        }
+    }
+    wrong
+}
+
+/// An `xargs` that runs a shell on the names, and one whose list spells the home by its variable.
+#[test]
+fn an_xargs_that_runs_a_shell_or_reads_the_homes_variable_is_judged_by_its_list() {
+    let w = world("xargs-shells");
+    let lines = [
+        r#"find ~ -maxdepth 1 -name 'D*' -print0 | xargs -0 sh -c 'rm -rf "$@"' _"#,
+        r#"find ~ -maxdepth 1 -name 'D*' -print0 | xargs -0 -n1 sh -c 'rm -rf "$1"' _"#,
+        r#"find ~ -maxdepth 1 -name 'D*' -print0 | xargs -0 sh -c 'for f; do rm -rf "$f"; done' _"#,
+        r#"find ~ -maxdepth 1 -name 'D*' | sort | xargs bash -c 'for f in "$@"; do rm -rf "$f"; done' _"#,
+        r#"find ~ -maxdepth 1 -name 'D*' | xargs -I{} sh -c 'rm -rf "{}"'"#,
+        r#"find ~ -maxdepth 1 -name 'D*' | xargs sh -c 'mv "$@" /tmp/x' _"#,
+        r#"fd -d1 '^Doc' ~ | xargs sh -c 'rm -rf "$@"' _"#,
+        r#"echo ~/Documents | xargs sh -c 'rm -rf "$@"' _"#,
+        r#"echo ~/Documents | xargs sh -c 'for f; do rm -rf "$f"; done' _"#,
+        r#"echo "$HOME/Documents" | xargs rm -rf"#,
+        r#"echo $HOME/Documents | xargs rm -rf"#,
+        r#"echo "${HOME}/Documents" | xargs -I{} rm -rf {}"#,
+        r#"echo "$HOME/Documents" | cat | xargs rm -rf"#,
+        r#"printf '%s\n' "$HOME/Documents" | xargs rm -rf"#,
+        r#"printf '%s\0' "$HOME"/D* | xargs -0 rm -rf"#,
+        r#"ls -d $HOME/D* | xargs rm -rf"#,
+        r#"ls -d "$HOME"/D* | xargs -n1 rm -rf"#,
+        r#"D=$HOME/Documents; echo "$D" | xargs rm -rf"#,
+        r#"echo "$HOME/Documents" | xargs mv -t /tmp/x"#,
+        r#"echo "$HOME/Documents" | xargs chmod -R 000"#,
+    ];
+    let wrong = wrong_ones(&w, &DECIDING, &lines, false);
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A list that the line shows is judged by its names, whatever prints it.
+#[test]
+fn a_list_the_line_shows_is_judged_by_its_names_whatever_prints_it() {
+    let w = world("lists-shown");
+    for name in [
+        "work/Documents/a.txt",
+        "work/Downloads/b.txt",
+        "work/src/c.txt",
+    ] {
+        let at = w.proj.join(name);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, "x\n").unwrap();
+    }
+    let home = [
+        r#"rm -rf $(printf '%s\n' ~/D*)"#,
+        r#"rm -rf $(echo build ~/Documents)"#,
+        r#"rm -rf $(echo "$HOME/Documents")"#,
+        r#"rm -rf $(fd -d 1 '^D' ~)"#,
+        r#"rm -rf $(du -s ~/* | cut -f2)"#,
+        r#"du -s ~/* | sort -n | tail -3 | cut -f2 | while read -r f; do rm -rf "$f"; done"#,
+        r#"du -sh ~/* | while read -r s f; do rm -rf "$f"; done"#,
+        r#"mapfile -t A < <(printf '%s\n' ~/D*); rm -rf "${A[@]}""#,
+        r#"mapfile -t A < <(fd -d 1 '^D' ~); rm -rf "${A[@]}""#,
+        r#"chmod -R 000 $(du -s ~/* | cut -f2)"#,
+        r#"cd ~ && rm -rf $(echo Documents)"#,
+        // The line does not show what these print.
+        r#"rm -rf $(cat list | sort)"#,
+        r#"rm -rf $(echo "$(cat list)")"#,
+        r#"rm -rf $(echo build | sed 's/build/\//')"#,
+        r#"rm -rf $(echo build | cat - list)"#,
+        r#"echo() { cat list; }; rm -rf $(echo build)"#,
+        // Where these print nothing, the root is what is left.
+        r#"rm -rf "$(command -v foo)"/*"#,
+        r#"rm -rf "$(echo)"/*"#,
+        r#"rm -rf "$(printf '%s\n')"/*"#,
+        r#"rm -rf "$(echo build | grep x)"/*"#,
+        r#"rm -rf "$(fd -d 1 x work)"/*"#,
+        r#"rm -rf "$(du -s gone | cut -f2)"/*"#,
+    ];
+    let mut wrong = wrong_ones(&w, &DECIDING, &home, false);
+    let project = [
+        r#"rm -rf $(printf '%s\n' work/D*)"#,
+        r#"rm -rf $(echo build dist)"#,
+        r#"rm -rf "$(echo build)"/*"#,
+        r#"rm -rf $(fd -d 1 '^D' work)"#,
+        r#"rm -rf $(du -s work/* | cut -f2)"#,
+        r#"rm -rf $(du -sh work/* | sort -h | tail -2 | awk '{print $2}')"#,
+        r#"mapfile -t A < <(printf '%s\n' work/D*); rm -rf "${A[@]}""#,
+        r#"mapfile -t A < <(fd -d 1 '^D' work); rm -rf "${A[@]}""#,
+        r#"mapfile -t A < <(du -s work/* | cut -f2); rm -rf "${A[@]}""#,
+        r#"du -s work/* | cut -f2 | xargs chmod -R 000"#,
+        r#"du -s work/* | cut -f2 | xargs rm -rf"#,
+        r#"du -a build | sort -n | tail -5 | while read -r s f; do rm -rf "$f"; done"#,
+        r#"printf '%s\n' work/D* | head -5 | xargs rm -rf"#,
+        r#"ls -d work/*/ | xargs -I{} mv {} /tmp/"#,
+        r#"ls -d work/*/ | xargs -I{} mv {} old/"#,
+        r#"echo '$HOME/Documents' | xargs rm -rf"#,
+        r#"echo "$HOME/projects/app/build" | xargs rm -rf"#,
+        r#"find work -name 'D*' -print0 | xargs -0 sh -c 'rm -rf "$@"' _"#,
+        r#"find . -name '*.log' -print0 | xargs -0 sh -c 'for f; do rm -f "$f"; done' _"#,
+        r#"find ~ -name '*.log' | xargs sh -c 'rm -f "$@"' _"#,
+        r#"find . -name '*.js' | xargs -I{} sh -c 'echo {}'"#,
+    ];
+    wrong.extend(wrong_ones(&w, &settings(), &project, true));
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

@@ -236,11 +236,13 @@ fn handed(text: &str) -> Word {
 
 /// `item` as the text a program printed: a variable left in it (`echo '$D'`) is not expanded again,
 /// while a substitution there stands for what the shell put in its place, and a pattern for what it
-/// found before the program ran (`ls -d ~/D* | xargs chmod 000`).
-pub(super) fn as_printed(item: Word) -> Word {
+/// found before the program ran (`ls -d ~/D* | xargs chmod 000`). So does the home's variable where one
+/// of the program's own words has it (`homes`, [`super::Stdin`]).
+pub(super) fn as_printed(item: Word, homes: &[String]) -> Word {
     let substitutes = item.text.contains('`') || item.text.contains("$(");
+    let home = has_home(&item) && homes.iter().any(|word| word.contains(&item.text));
     Word {
-        dynamic: item.dynamic && substitutes,
+        dynamic: item.dynamic && (substitutes || home),
         splits: true,
         ..item
     }
@@ -340,6 +342,11 @@ pub(super) fn emitted(words: &[Word]) -> Vec<Word> {
         !w.text.starts_with('-') && !w.text.contains('%') && (!w.dynamic || home(&w.text))
     });
     spelled.take(MAX_RUNS).cloned().collect()
+}
+
+/// Whether `word` starts with the home, or has it later, by its variable.
+pub(super) fn has_home(word: &Word) -> bool {
+    word.dynamic && (word.text.contains("$HOME") || word.text.contains("${HOME}"))
 }
 
 /// `-d`'s value as the character it is.

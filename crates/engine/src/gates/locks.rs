@@ -54,6 +54,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::finddelete::{self, Finder, Pick};
+use crate::gates::readfrom::loops;
 use crate::gates::unknowns::{LineNames, UNSET};
 use crate::gates::{codeuse, secretpath, targets, wipe};
 use crate::localfs::Landing;
@@ -1758,6 +1759,12 @@ fn found_at(command: &str, cwd: &Path, off: bool, typed: bool) -> Vec<Found> {
             return;
         };
         let itself = link_itself(cmd);
+        let renames = |program: &str| scope.renames(program);
+        let names = |word: &Word| match loops::names_shown(word, &renames) {
+            Some(names) => names,
+            None => vec![word.clone()],
+        };
+        let words: Vec<Word> = words.iter().flat_map(names).collect();
         for word in &words {
             // `-h` changes a link itself, which locks nothing behind it, where the word names the
             // link ([`names_link`]). Read from what the word stands for, so a variable that ends in

@@ -1322,6 +1322,12 @@ impl<'a> Scope<'a> {
         unknown.then_some(after)
     }
 
+    /// Whether the name `program` may run something of the line's own: a function, an alias, a folder it
+    /// puts in PATH.
+    pub(crate) fn renames(&self, program: &str) -> bool {
+        self.retooled.renames(program)
+    }
+
     /// [`Retooled::known_source`] of `code`, a command substitution of this line.
     pub(crate) fn known_source(&self, code: &str) -> Option<KnownSource> {
         self.retooled.known_source(code)
@@ -3621,9 +3627,15 @@ fn link_maker(cmd: &SimpleCommand, scope: &Scope, made: &[PathBuf]) -> Option<Ma
             })
         }
         "cp" | "gcp" | "mv" | "gmv" | "rsync" | "ditto" => {
+            // The parse's own word for what an `xargs` adds stands after the folder that `-I` leaves last
+            // (`xargs -I{} mv {} /tmp/`).
+            let operands = match operands.split_last() {
+                Some((last, given)) if appended(last) && given.len() > 1 => given,
+                _ => &operands[..],
+            };
             let (sources, dest) = match operands.split_last() {
                 Some((last, sources)) if to_dir.is_none() => (sources, named(last)),
-                _ => (&operands[..], Vec::new()),
+                _ => (operands, Vec::new()),
             };
             // A link that is there, or one a command before it makes
             // (`ln -s ~/sub x && mv -fT x tl`).

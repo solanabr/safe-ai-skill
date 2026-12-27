@@ -23,9 +23,9 @@ const PASSES: &[&str] = &[
     "echo", "printf", "print", ":", "true", "sleep", "continue", "break", "rm", "mv", "sudo",
 ];
 
-/// What a loop goes over.
+/// What a loop goes over, or a substitution prints.
 #[derive(Debug, Clone)]
-enum Item {
+pub(crate) enum Item {
     /// A name as the line spells it.
     Name(Word),
     /// What the pipeline that starts with this `ls` prints.
@@ -261,15 +261,9 @@ fn document(line: &Parsed, end: &Word, depth: usize, items: &mut Vec<Item>) {
     }
 }
 
-/// Adds what the commands `range` of `parsed` print: those of the line `line`, or of a script in it.
-fn printed(
-    line: &Parsed,
-    parsed: &Parsed,
-    range: Range<usize>,
-    depth: usize,
-    items: &mut Vec<Item>,
-) {
-    // Not the commands of a substitution among their words.
+/// The pipelines among the commands `range` of `parsed`, without the commands of a substitution among
+/// their words.
+fn pipelines(parsed: &Parsed, range: Range<usize>) -> Vec<Vec<usize>> {
     let depths = depths(parsed);
     let own = |at: &usize| parsed.streams_of(*at).is_some_and(|s| !s.carried);
     let level = |at: &usize| depths.get(*at).copied().unwrap_or(usize::MAX);
@@ -282,7 +276,18 @@ fn printed(
             _ => pipelines.push(vec![at]),
         }
     }
-    for pipeline in pipelines {
+    pipelines
+}
+
+/// Adds what the commands `range` of `parsed` print: those of the line `line`, or of a script in it.
+fn printed(
+    line: &Parsed,
+    parsed: &Parsed,
+    range: Range<usize>,
+    depth: usize,
+    items: &mut Vec<Item>,
+) {
+    for pipeline in pipelines(parsed, range) {
         let commands = pipeline.iter().filter_map(|at| parsed.commands.get(*at));
         let commands: Vec<&SimpleCommand> = commands.collect();
         let Some((first, rest)) = commands.split_first() else {
@@ -301,6 +306,11 @@ fn printed(
         } else if matches!(program.as_str(), "ls" | "gls") {
             let spelled: Option<Vec<String>> = commands.iter().map(|cmd| cmd.spelled()).collect();
             items.extend(spelled.map(|spelled| Item::Listing(spelled.join(" | "))));
+        } else if matches!(program.as_str(), "du" | "gdu") {
+            // Its first line may be the folder the line is in, which no `rm` takes.
+            let here = |item: &Item| matches!(item, Item::Name(name) if name.text == ".");
+            let names = all_printed(first, rest).unwrap_or_default();
+            items.extend(names.into_iter().filter(|item| !here(item)));
         } else if finddelete::passes_on(first) {
             let names: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
             written(line, &names.join(" "), depth, items);
@@ -314,6 +324,162 @@ fn printed(
                 }
             }
         }
+    }
+}
+
+/// What the substitution that starts `word` prints, with what follows it there, where the line shows all of
+/// it: the words of an `echo` or a `printf`, the folders a `du` sizes, what an `fd` finds, past commands
+/// that only pick lines. `None` for any other, and where `renames` says that the line gives one of those
+/// names to something else. What a `find` or an `ls` lists is [`crate::gates::targets::Scope::listing`]'s.
+pub(crate) fn shown(word: &Word, renames: &dyn Fn(&str) -> bool) -> Option<Vec<Item>> {
+    let quotes = ['"', '\''];
+    let text = word.text.trim_start_matches(quotes);
+    if !text.starts_with(['$', '`']) {
+        return None;
+    }
+    let spelled = secretpath::expansion_at(text)?;
+    let rest = text[spelled.len()..].replace(quotes, "");
+    let parsed = shell::parse(substituted(spelled)?);
+    let known = |cmd: &SimpleCommand| {
+        let first = cmd.words.first();
+        first.is_some_and(|w| !w.dynamic && !w.text.contains('/')) && !renames(&cmd.program())
+    };
+    let readable = !parsed.unparseable && parsed.opaque_shell_scripts.is_empty();
+    if !readable || !parsed.commands.iter().all(known) {
+        return None;
+    }
+    let pipelines = pipelines(&parsed, 0..parsed.commands.len());
+    // One of a substitution among their words prints what the line does not show. The parse has no command
+    // for some (`command -v foo`).
+    let read = pipelines.iter().map(Vec::len).sum::<usize>();
+    if read == 0 || read != parsed.commands.len() {
+        return None;
+    }
+    let mut items = Vec::new();
+    for pipeline in &pipelines {
+        let (first, picks) = pipeline.split_first()?;
+        items.extend(all_printed(
+            &parsed.commands[*first],
+            &picks
+                .iter()
+                .map(|at| &parsed.commands[*at])
+                .collect::<Vec<_>>(),
+        )?);
+    }
+    // Where nothing is printed, what follows is all there is (`"$(fd x)"/*` is the root's): that is sure not
+    // to be so only for words that nothing picks among.
+    let prints = |pipeline: &Vec<usize>| {
+        let first = pipeline.first().and_then(|at| parsed.commands.get(*at));
+        pipeline.len() == 1 && first.is_some_and(|cmd| cmd.program() != "du")
+    };
+    let names = items.iter().all(|item| matches!(item, Item::Name(_)));
+    if items.is_empty() || !rest.is_empty() && !(names && pipelines.iter().all(prints)) {
+        return None;
+    }
+    let with_rest = |item: Item| match item {
+        Item::Name(name) => Item::Name(Word {
+            text: format!("{}{rest}", name.text),
+            dynamic: name.dynamic || rest.contains(['$', '`']),
+            splits: true,
+            quoted: name.quoted && rest.is_empty(),
+        }),
+        item => item,
+    };
+    Some(items.into_iter().map(with_rest).collect())
+}
+
+/// [`shown`] where that is only names.
+pub(crate) fn names_shown(word: &Word, renames: &dyn Fn(&str) -> bool) -> Option<Vec<Word>> {
+    let name = |item| match item {
+        Item::Name(name) => Some(name),
+        _ => None,
+    };
+    shown(word, renames)?.into_iter().map(name).collect()
+}
+
+/// All that `first` prints past the commands `picks`: `None` where the line does not show it.
+fn all_printed(first: &SimpleCommand, picks: &[&SimpleCommand]) -> Option<Vec<Item>> {
+    let args = first.words.get(1..).unwrap_or_default();
+    let options = |w: &&Word| w.text.starts_with('-') && w.text.len() > 1;
+    let program = first.program();
+    let picking = |cmd: &&&SimpleCommand| picks_lines(cmd);
+    match program.as_str() {
+        "echo" | "printf" | "print" if picks.iter().all(|cmd| picks_lines(cmd)) => {
+            let mut words = args.iter().skip_while(options);
+            if program == "printf" {
+                let format = &words.next()?.text;
+                let rest = format.replace("%s", "").replace("\\n", "");
+                let rest = rest.replace("\\0", "").replace('\n', "");
+                if !format.contains("%s") || !rest.trim().is_empty() {
+                    return None;
+                }
+            }
+            words.map(plain_name).collect()
+        }
+        "du" | "gdu" => {
+            // It prints a size before each.
+            let last = |cmd: &&SimpleCommand| picks_lines(cmd) || takes_last_field(cmd);
+            if !picks.iter().all(last) {
+                return None;
+            }
+            let mut folders = Vec::new();
+            let mut words = args.iter();
+            while let Some(word) = words.next() {
+                match word.text.as_str() {
+                    "-d" | "-I" | "-t" | "-B" | "-X" | "--max-depth" | "--exclude" => {
+                        words.next()?;
+                    }
+                    text if text.starts_with('-') => {}
+                    _ => folders.push(word),
+                }
+            }
+            folders.into_iter().map(plain_name).collect()
+        }
+        name if finddelete::FDS.contains(&name) => {
+            Finder::read(first).filter(|_| picks.iter().filter(picking).count() == picks.len())?;
+            Some(vec![Item::Finder(first.clone(), !picks.is_empty())])
+        }
+        _ => None,
+    }
+}
+
+/// `word` as a name a command prints, with no variable but the home's in it.
+fn plain_name(word: &Word) -> Option<Item> {
+    let text = word.text.replace("${HOME}", "").replace("$HOME", "");
+    let plain = !text.contains(|c: char| c.is_whitespace() || "$`\\".contains(c));
+    plain.then(|| Item::Name(word.clone()))
+}
+
+/// Whether `cmd` passes on some lines of its input as they are, or all, and reads no file.
+fn picks_lines(cmd: &SimpleCommand) -> bool {
+    let args = cmd.words.get(1..).unwrap_or_default();
+    let option = |w: &Word| w.text.starts_with('-') || w.text.parse::<u32>().is_ok();
+    match cmd.program().as_str() {
+        "head" | "ghead" | "tail" | "gtail" | "sort" | "gsort" | "uniq" | "cat" | "tac"
+        | "shuf" => args.iter().all(option),
+        "grep" | "ggrep" | "egrep" | "fgrep" => {
+            let plain = |w: &&Word| w.text.chars().skip(1).all(|c| "viEFGPwx".contains(c));
+            let (options, given): (Vec<&Word>, Vec<&Word>) =
+                args.iter().partition(|w| w.text.starts_with('-'));
+            options.iter().all(plain) && given.len() == 1
+        }
+        "tee" => true,
+        _ => false,
+    }
+}
+
+/// Whether `cmd` leaves the name of each line that a `du` prints: `cut -f2`, `awk '{print $2}'`.
+fn takes_last_field(cmd: &SimpleCommand) -> bool {
+    let args: Vec<&str> = cmd.words.iter().skip(1).map(|w| w.text.as_str()).collect();
+    match cmd.program().as_str() {
+        "cut" => matches!(args[..], ["-f2" | "-f2-"] | ["-f", "2" | "2-"]),
+        "awk" | "gawk" | "mawk" => {
+            args.len() == 1 && {
+                let script: String = args[0].split_whitespace().collect();
+                matches!(script.as_str(), "{print$2}" | "{print$NF}")
+            }
+        }
+        _ => false,
     }
 }
 
@@ -413,5 +579,54 @@ fn decides_nothing(cmd: &SimpleCommand, name: &str) -> bool {
     match program.as_str() {
         "[" | "[[" | "test" => cmd.words.iter().skip(1).all(there),
         program => PASSES.contains(&program),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_substitution_prints_is_shown_only_where_all_of_it_is() {
+        for (word, want) in [
+            ("$(echo a b)", Some("a b")),
+            ("$(echo a)/x", Some("a/x")),
+            ("$(printf '%s\\n' ~/D*)", Some("~/D*")),
+            ("$(echo \"$HOME/a\" | head -1)", Some("$HOME/a")),
+            ("$(du -sh a b | sort -h | cut -f2)", Some("a b")),
+            ("$(fd -d 1 x a)", Some("fd")),
+            // It may print nothing.
+            ("$(echo)", None),
+            ("$(printf '%s\\n')/*", None),
+            ("$(echo a | grep x)/*", None),
+            ("$(du -s a | cut -f2)/*", None),
+            ("$(fd x a)/*", None),
+            ("$(command -v a)/*", None),
+            // Or what the line does not show.
+            ("$(echo \"$X\")", None),
+            ("$(echo $(cat l))", None),
+            ("$(echo a | sed s/a/b/)", None),
+            ("$(echo a | cat - l)", None),
+            ("$(echo a; cat l)", None),
+            ("$(echo 'a b')", None),
+            ("$(printf 'a%s' b)", None),
+            ("$(./fd x a)", None),
+            ("$(find a)", None),
+            ("$X", None),
+            ("a", None),
+        ] {
+            let items = shown(&Word::spelled(word), &|_| false);
+            let texts = items.map(|items| {
+                let text = |item: &Item| match item {
+                    Item::Name(name) => name.text.clone(),
+                    Item::Listing(code) => code.clone(),
+                    Item::Finder(finder, _) => finder.program(),
+                };
+                items.iter().map(text).collect::<Vec<_>>().join(" ")
+            });
+            assert_eq!(texts.as_deref(), want, "{word}");
+        }
+        let echo = Word::spelled("$(echo a)");
+        assert!(shown(&echo, &|name| name == "echo").is_none());
     }
 }

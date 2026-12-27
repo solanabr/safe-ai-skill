@@ -63,7 +63,7 @@ use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
 use crate::gates::codeuse;
 use crate::gates::finddelete::{self, Finder, FDS, FINDS};
 use crate::gates::keyfiles::clean::BUILD_DIRS;
-use crate::gates::readfrom::loops::{self, Turn};
+use crate::gates::readfrom::loops::{self, Item, Turn};
 use crate::gates::secretpath;
 use crate::gates::secretpath::Made;
 use crate::gates::targets::{self, Scope, Text};
@@ -1011,6 +1011,23 @@ impl Places {
         // All of a folder a substitution the hook cannot work out names, or the folder a `cd` went
         // into that way; not what a list hands an `xargs`, below Medium.
         if unknown_folder_all_of(word, scope) {
+            // But by its names where the line shows them (`rm -rf $(printf '%s\n' work/D*)`).
+            if let Some(items) = loops::shown(word, &|program| scope.renames(program)) {
+                let hits = items.iter().filter_map(|item| match item {
+                    Item::Name(name) => self.target(name, scope, act),
+                    Item::Finder(finder, some) => {
+                        let run: &[&str] = match act {
+                            Act::Move => &["mv", "{}", "to"],
+                            _ => &["rm", "-rf", "{}"],
+                        };
+                        let run: Vec<Word> = run.iter().map(|w| Word::spelled(w)).collect();
+                        let run = finddelete::acting(finder, &run);
+                        find(&run, scope, self, *some).map(|(hit, _)| hit)
+                    }
+                    Item::Listing(_) => None,
+                });
+                return hits.min_by_key(Hit::rank);
+            }
             let made = || {
                 let name = self.printed_name(word, scope);
                 name.is_some_and(|name| self.named.contains(&name))
@@ -2351,6 +2368,11 @@ fn mover(cmd: &SimpleCommand) -> Option<(How, Vec<Word>)> {
         _ => &cmd.words[..],
     };
     let (first, args) = words.split_first()?;
+    // The parse's own word for what an `xargs` adds stands after the folder it moves to.
+    let args = match args.split_last() {
+        Some((last, before)) if last.dynamic && last.text == "$XARGS" => before,
+        _ => args,
+    };
     let (how, sources) = match shell::base_name(&first.text).as_str() {
         "mv" | "gmv" => (How::Move, mv_sources(args)),
         "trash" | "trash-put" => (How::Move, plain_operands(args)),
