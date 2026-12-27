@@ -1595,10 +1595,13 @@ fn file_start(
             let quoted =
                 mode.is_none_or(|mode| mode.len() >= 2 && mode.starts_with(['\'', '"', '`']));
             let mode = mode.unwrap_or_default();
-            if !quoted || mode.contains('x') {
+            // `os.open(p, os.O_WRONLY | os.O_TRUNC)`
+            let flags = ["O_WRONLY", "O_RDWR", "O_TRUNC", "O_APPEND"];
+            let flags = flags.iter().any(|flag| mode.contains(flag)) && !mode.contains("O_EXCL");
+            if !(quoted || flags) || mode.contains('x') {
                 return None;
             }
-            let writes = match (mode.contains('w'), mode.contains('a')) {
+            let writes = match (flags || mode.contains('w'), mode.contains('a')) {
                 (true, _) => Some((FileOp::Write, vec![text("tee")])),
                 (_, true) => Some((FileOp::Append, vec![text("tee"), text("-a")])),
                 _ => None,

@@ -928,6 +928,11 @@ pub(crate) fn typed_keypair_kept(
     dir: &Path,
     policy: &Policy,
 ) -> bool {
+    is_keypair(path) && keeps_the_key(code, path, python, dir, policy)
+}
+
+/// [`typed_keypair_kept`] for a keypair `path` whatever it is called.
+fn keeps_the_key(code: &str, path: &str, python: bool, dir: &Path, policy: &Policy) -> bool {
     let kind = if python { Kind::Python } else { Kind::Node };
     let read = programs::paths_spelled(&read_code(code), kind);
     let modules = calls::Modules::default();
@@ -938,8 +943,7 @@ pub(crate) fn typed_keypair_kept(
                 != calls::Followed::Nowhere
     };
     let tongue = Tongue::of_python(python);
-    is_keypair(path)
-        && written_over(&started(code, tongue), &cli, true).is_none()
+    written_over(&started(code, tongue), &cli, true).is_none()
         && (only_checked(&read, path, kind) || !sent())
 }
 
@@ -1165,8 +1169,14 @@ fn code_over_a_key(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     })
 }
 
-/// What a write over the keypair `key` does, for a reason.
+/// What a write over `key` does, for a reason: a keypair, or the Solana installer's config, which lies below
+/// the wallet's folder.
 fn writes_over(key: &str) -> String {
+    if crate::gates::secretpath::is_release_config(key) {
+        return format!(
+            "writes over `{key}`, the Solana installer's config, which decides which Solana CLI runs"
+        );
+    }
     format!("writes over `{key}`, a Solana keypair, and the key it holds cannot be had back")
 }
 
@@ -2127,6 +2137,47 @@ fn names_keypair_file(word: &str) -> bool {
         || name.ends_with("keypair.json")
 }
 
+thread_local! {
+    /// What [`holds_a_key`] found in the files that the words of scripts name, by the folder they run in.
+    static KEY_WORDS: RefCell<HashMap<(PathBuf, String), bool>> = RefCell::new(HashMap::new());
+}
+
+/// Most words that [`KEY_WORDS`] holds.
+const MOST_KEY_WORDS: usize = 4096;
+
+/// Whether a word of a line that runs in `dir` names a Solana keypair file, by its name
+/// ([`names_keypair_file`]) or by what the file there holds (`keys/deployer.json`).
+fn is_key_file(word: &str, dir: &Path) -> bool {
+    names_keypair_file(word) || holds_a_key(word, dir)
+}
+
+/// Whether the file that `word` names from the folder `dir` holds a Solana keypair.
+fn holds_a_key(word: &str, dir: &Path) -> bool {
+    let path = word.trim_matches(['"', '\'', ')', ';', '`']);
+    let below = ["$HOME/", "${HOME}/", "~/"]
+        .iter()
+        .find_map(|home| path.strip_prefix(home))
+        .unwrap_or(path);
+    let part = |c: char| c.is_alphanumeric() || "_-./+ ".contains(c);
+    let file = below.contains(['/', '.']) && !below.starts_with('-') && below.len() < 256;
+    if !(file && below.chars().all(part)) || below.ends_with('/') {
+        return false;
+    }
+    let key = (dir.to_path_buf(), path.to_string());
+    if let Some(known) = KEY_WORDS.with(|words| words.borrow().get(&key).copied()) {
+        return known;
+    }
+    let holds = overwrites::holds_a_key(path, dir);
+    KEY_WORDS.with(|words| {
+        let mut words = words.borrow_mut();
+        if words.len() >= MOST_KEY_WORDS {
+            words.clear();
+        }
+        words.insert(key, holds);
+    });
+    holds
+}
+
 /// Whether the file name `pattern`, its `*` any run of characters and its `?` any one, matches
 /// `name`.
 fn wildcard_matches(pattern: &str, name: &str) -> bool {
@@ -2180,7 +2231,8 @@ fn may_ruin(line: &str) -> bool {
 /// [`MOST_LINES_JUDGED`] lines in one call.
 fn ruinous(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     use crate::gates::{locks, tamper, wallet, wipe};
-    if !may_ruin(line) {
+    let ends = |c: char| c.is_whitespace() || KEY_ENDS.contains(c);
+    if !may_ruin(line) && !line.split(ends).any(|word| holds_a_key(word, dir)) {
         return None;
     }
     let judged = RUINOUS_JUDGED.get();
@@ -2202,9 +2254,14 @@ fn ruinous(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
         .or_else(|| refused(wallet::decide_bash(line, dir, typed, Tier::Relaxed)))
 }
 
+/// What a path may stand between on a shell line, beside blanks: `@k.json`, `f=@k.json`, `$(<k.json)`.
+const KEY_ENDS: &str = "()<>`\"'=@;|&,";
+
 /// The part of [`ruinous`] that the secrets gate and the credential-path rule have.
 fn secret_refusal(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     let lower = line.to_ascii_lowercase();
+    let ends = |c: char| c.is_whitespace() || KEY_ENDS.contains(c);
+    let held = line.split(ends).any(|word| holds_a_key(word, dir));
     let names = [
         ".claude",
         "claude_config",
@@ -2213,13 +2270,14 @@ fn secret_refusal(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
         "id.json",
         "solana",
     ];
-    if !names.iter().any(|name| lower.contains(name)) {
+    if !held && !names.iter().any(|name| lower.contains(name)) {
         return None;
     }
     // Also in code: `python3 -c "print(open('~/x/id.json').read())"`.
     let ends = |c: char| c.is_whitespace() || "()'\"`".contains(c);
     let keypair = || {
-        line.split_whitespace().any(names_keypair_file) || line.split(ends).any(names_keypair_file)
+        held || line.split_whitespace().any(names_keypair_file)
+            || line.split(ends).any(names_keypair_file)
     };
     if let Decision::Deny { reason } = secrets::decide(line, dir, typed) {
         let sent = reason.starts_with("Uploading secret file") && keypair();
@@ -2339,11 +2397,11 @@ fn code_findings(
     None
 }
 
-/// Whether the read `line` ([`Started::numbered`]) of Python or Node code `text` names a Solana
-/// keypair ([`is_keypair`]) that the code keeps, as the same code typed on a line is judged
-/// ([`typed_keypair_kept`]): each keypair the code names is only loaded to sign with, given to a
-/// Solana CLI or checked for. Code that names more paths than are searched, or none the search
-/// takes for a keypair, keeps none.
+/// Whether the read `line` ([`Started::numbered`]) of Python or Node code `text` names a Solana keypair ([`is_keypair`], or by
+/// what it holds, [`holds_a_key`]) that the code keeps, as the same code typed on a line is judged ([`typed_keypair_kept`]): each
+/// keypair the code names is only loaded to sign with, given to a Solana CLI or checked for. Code that names more paths than are
+/// searched, or none the search takes for a keypair, keeps none. One that only what it holds tells is kept too where the code
+/// makes its path of parts, which no use of it is followed from.
 fn reads_a_kept_keypair(
     line: &str,
     text: &str,
@@ -2359,13 +2417,21 @@ fn reads_a_kept_keypair(
         .commands
         .iter()
         .flat_map(|cmd| cmd.words.iter().skip(1));
+    let python = kind == Kind::Python;
+    let mut plain = words.clone().filter(|word| !is_keypair(&word.text));
+    if plain.any(|word| holds_a_key(&word.text, dir)) {
+        let read = read_code(text);
+        let mut plain = words.filter(|word| holds_a_key(&word.text, dir));
+        return plain.all(|word| {
+            !read.contains(&word.text) || keeps_the_key(text, &word.text, python, dir, policy)
+        });
+    }
     if !words.any(|word| is_keypair(&word.text)) {
         return false;
     }
     let Ok(paths) = creddump::code_paths(&shell::parse(&kind.inline(text)), dir) else {
         return false;
     };
-    let python = kind == Kind::Python;
     // The path that the line reads, too, where the code makes it of parts ([`programs::paths_spelled`]).
     let read = programs::paths_spelled(&read_code(text), kind);
     let line_reads = parsed
@@ -2472,14 +2538,16 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
             }
             continue;
         }
-        let line = set_by_default(&line).unwrap_or_else(|| with_defaults(&line));
-        let line = told_aside(&match &here {
+        let line = set_by_default(&line).unwrap_or_else(|| with_defaults(&line, dir));
+        let line = match &here {
             Some(folder) => with_folder(&line, folder),
             None => line,
-        });
+        };
+        let line = told_aside(&line, dir);
         let line = folders.iter().fold(line, |line, (name, folder)| {
             let filled = with_value(&line, name, folder);
-            let names = filled != line && filled.split_whitespace().any(names_keypair_file);
+            let names =
+                filled != line && filled.split_whitespace().any(|word| is_key_file(word, dir));
             if names {
                 filled
             } else {
@@ -2514,7 +2582,7 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                     Some(rest) => format!("$HOME/{rest}"),
                     None => bare.to_string(),
                 };
-                if names_keypair_file(bare) {
+                if is_key_file(bare, dir) {
                     paths.push((name.clone(), path));
                     continue;
                 }
@@ -2527,7 +2595,7 @@ fn shell_ruinous(text: &str, dir: &Path, typed: &Policy) -> Option<String> {
                 .strip_prefix("$(dirname ")
                 .and_then(|v| v.strip_suffix(')'));
             let printed = printed.map(|path| path.trim().trim_matches(['"', '\'']));
-            let folder = printed.filter(|path| spelled_out(path) && names_keypair_file(path));
+            let folder = printed.filter(|path| spelled_out(path) && is_key_file(path, dir));
             if let Some((folder, _)) = folder.and_then(|path| path.rsplit_once('/')) {
                 folders.push((name.clone(), folder.to_string()));
             }
@@ -2628,12 +2696,9 @@ fn reads_a_keypair(line: &str, dir: &Path, typed: &Policy) -> Option<String> {
     // A bare name may be one to leave out: `rsync --exclude id.json "$A" "$B"`, and a pattern from any
     // folder is a rule or a filter (`Read(**/*-keypair.json)`).
     let spelled = |word: &str| {
-        spelled_out(word)
-            && word.contains('/')
-            && !word.starts_with('*')
-            && names_keypair_file(word)
+        spelled_out(word) && word.contains('/') && !word.starts_with('*') && is_key_file(word, dir)
     };
-    let ends = |c: char| c.is_whitespace() || "()<>`\"'=@;|&".contains(c);
+    let ends = |c: char| c.is_whitespace() || KEY_ENDS.contains(c);
     if !line.split(ends).any(spelled) {
         return None;
     }
@@ -3047,7 +3112,7 @@ const GIT_LEAVES: &[&str] = &["check-ignore", "ls-files", "reset", "restore", "s
 
 /// Shell `line` without the keypairs' paths it gives a command only to tell them, or to say what the file
 /// is: `jq --arg w "$WALLET" '.wallet = $w' c.json`, `shasum "$WALLET"`, `git reset -q x-keypair.json`.
-fn told_aside(line: &str) -> String {
+fn told_aside(line: &str, dir: &Path) -> String {
     let mut out = line.to_string();
     let programs = ["jq", "git"].iter().chain(MEASURES);
     for program in programs {
@@ -3072,7 +3137,7 @@ fn told_aside(line: &str) -> String {
             for i in told.into_iter().rev() {
                 let Some(range) = words
                     .get(i)
-                    .filter(|_| word(i).is_some_and(names_keypair_file))
+                    .filter(|_| word(i).is_some_and(|word| is_key_file(word, dir)))
                 else {
                     continue;
                 };
@@ -3111,7 +3176,7 @@ fn set_by_default(line: &str) -> Option<String> {
 
 /// Shell `line` with the default of a variable in its place where that is a keypair's path spelled out:
 /// `W="${W:-$HOME/.config/solana/id.json}"`, `cat "${1:-~/x/id.json}"`.
-fn with_defaults(line: &str) -> String {
+fn with_defaults(line: &str, dir: &Path) -> String {
     let mut out = line.to_string();
     for (at, _) in line.match_indices("${") {
         let inner = &line[at + 2..];
@@ -3135,7 +3200,7 @@ fn with_defaults(line: &str) -> String {
             });
             close.map(|(end, _)| &given[..end])
         });
-        let Some(default) = end.filter(|d| names_keypair_file(d) && spelled_out(d)) else {
+        let Some(default) = end.filter(|d| is_key_file(d, dir) && spelled_out(d)) else {
             continue;
         };
         let used = &rest[..rest.len() - given.map_or(0, str::len) + default.len() + 1];

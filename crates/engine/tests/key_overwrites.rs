@@ -95,6 +95,7 @@ const PYTHON: &[&str] = &[
     "pathlib.Path(@P).write_text('x')",
     "pathlib.Path(@P).open('w').write('x')",
     "os.truncate(@P, 0)",
+    "os.write(os.open(@P, os.O_WRONLY | os.O_TRUNC), b'x')",
     "print('x', file=open(@P, 'w'))",
     "def save(p, t):\n    with open(p, 'w') as f:\n        f.write(t)\nsave(@P, 'x')",
     // A check of another file, or one that does not keep the write from it.
@@ -329,34 +330,59 @@ fn a_keypair_written_where_none_is_stays_silent() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// A deploy script that writes the key its environment holds: into the wallet and beside the program, as CI
-/// does where neither is. Over a key that is there it is a finding.
+/// A deploy script that writes the keys its environment holds, as CI does where none are. Over a key that is
+/// there it is a finding. The one in the home lies where no account has a file: `~` is the account's own
+/// home too, whatever `HOME` says, and the wallet there is somebody's.
 #[test]
 fn a_deploy_script_writes_its_keys_where_none_are() {
-    const DEPLOY: &str = "#!/bin/bash\nset -euo pipefail\nmkdir -p ~/.config/solana target/deploy\n\
-                          echo \"$DEPLOY_KEY\" > ~/.config/solana/id.json\nchmod 600 ~/.config/solana/id.json\n\
+    const DEPLOY: &str = "#!/bin/bash\nset -euo pipefail\nmkdir -p ~/sas-test-ci target/deploy\n\
+                          echo \"$DEPLOY_KEY\" > ~/sas-test-ci/deploy-keypair.json\n\
+                          chmod 600 ~/sas-test-ci/deploy-keypair.json\n\
                           echo \"$PROGRAM_KEY\" > target/deploy/app-keypair.json\n";
     let w = World::new("over-ci");
     std::fs::write(w.proj.join("deploy.sh"), DEPLOY).unwrap();
-    let wallet = w.home.join(".config/solana/id.json");
+    std::fs::create_dir_all(w.home.join("sas-test-ci")).unwrap();
+    let deployer = w.home.join("sas-test-ci/deploy-keypair.json");
     let program = w.proj.join("target/deploy/app-keypair.json");
-    let judged = || w.decide(Tier::Relaxed, false, "bash deploy.sh");
     std::fs::remove_file(&program).unwrap();
-    let (got, reason) = judged();
-    assert_eq!(got, "ask", "{reason}");
-    assert!(
-        reason.contains("line 4 writes over `~/.config/solana/id.json`"),
-        "{reason}"
-    );
-    std::fs::remove_file(&wallet).unwrap();
+    let judged = || w.decide(Tier::Relaxed, false, "bash deploy.sh");
     assert_eq!(judged(), (String::new(), String::new()));
-    std::fs::write(&program, keypair_json(9)).unwrap();
-    let (got, reason) = judged();
-    assert_eq!(got, "ask", "{reason}");
-    assert!(
-        reason.contains("line 6 writes over `target/deploy/app-keypair.json`"),
-        "{reason}"
-    );
+    for (key, says) in [
+        (
+            &program,
+            "line 6 writes over `target/deploy/app-keypair.json`",
+        ),
+        (
+            &deployer,
+            "line 4 writes over `~/sas-test-ci/deploy-keypair.json`",
+        ),
+    ] {
+        std::fs::write(key, keypair_json(9)).unwrap();
+        let (got, reason) = judged();
+        assert_eq!(got, "ask", "{reason}");
+        assert!(reason.contains(says), "{reason}");
+    }
+}
+
+/// The Solana installer's config lies below the wallet's folder too. It is no key, but it decides which CLI
+/// runs, so code that writes over it is refused as before, and the reason says that.
+#[test]
+fn the_config_of_the_installer_is_named_as_what_it_is() {
+    let w = World::new("over-installer");
+    let config = w.home.join(".config/solana/install/config.yml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "---\nactive_release_dir: x\n").unwrap();
+    let code = "import os\nopen(os.path.expanduser('~/.config/solana/install/config.yml'), 'w').write('x')\n";
+    std::fs::write(w.proj.join("i.py"), code).unwrap();
+    for (command, want) in [
+        ("python3 i.py".to_string(), "ask"),
+        (format!("python3 - <<'E'\n{code}E"), "deny"),
+    ] {
+        let (got, reason) = w.decide(Tier::Relaxed, false, &command);
+        assert_eq!(got, want, "{reason}");
+        assert!(reason.contains("which Solana CLI runs"), "{reason}");
+        assert!(!reason.contains("keypair"), "{reason}");
+    }
 }
 
 /// Code that writes over a file below `~/.config/solana`, by the ending of a script of it: `@F` is its path

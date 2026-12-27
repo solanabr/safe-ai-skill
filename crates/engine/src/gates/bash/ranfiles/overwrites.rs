@@ -24,6 +24,14 @@ pub(super) fn is_a_key_there(path: &str, folders: &[PathBuf]) -> bool {
     places.any(|path| named || crate::gates::wipe::named_keypair(&path))
 }
 
+/// Whether a file that is there which `path` names, from the folder `dir` or in a home, holds a Solana
+/// keypair, whatever it is called.
+pub(super) fn holds_a_key(path: &str, dir: &Path) -> bool {
+    let _keypairs = crate::gates::wipe::NamedKeypairs::enter(None);
+    let mut places = places_of(path, &[dir.to_path_buf()]).into_iter();
+    places.any(|path| crate::gates::wipe::named_keypair(&path))
+}
+
 /// The files that are there which `path` names, from each of `folders` or in each home.
 fn places_of(path: &str, folders: &[PathBuf]) -> Vec<PathBuf> {
     let in_home = ["~/", "$HOME/", "${HOME}/"]
