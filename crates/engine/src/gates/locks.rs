@@ -2797,11 +2797,14 @@ mod tests {
             home: None,
             ..Places::default()
         };
+        // Windows joins with `\`; both name one place there.
+        let slashed = |text: String| text.replace('\\', "/");
         let changes = |code: &str| -> Vec<(Effect, String)> {
             let found = typed_changes(code, &places, Some(Path::new("/h")), Path::new("/w"));
-            let shown = found
-                .into_iter()
-                .map(|(change, path, _)| (change.effect(Kind::Folder), path.display().to_string()));
+            let shown = found.into_iter().map(|(change, path, _)| {
+                let path = slashed(path.display().to_string());
+                (change.effect(Kind::Folder), path)
+            });
             shown.collect()
         };
         let locked = vec![(Effect::Locked, "/h/.claude".to_string())];
@@ -2851,7 +2854,10 @@ mod tests {
         ] {
             assert_eq!(changes(code), [], "{code}");
         }
-        let runs = |code: &str| code_runs(code, Some(Path::new("/h")));
+        let runs = |code: &str| -> Vec<String> {
+            let found = code_runs(code, Some(Path::new("/h")));
+            found.into_iter().map(slashed).collect()
+        };
         assert_eq!(
             runs("import subprocess,os;subprocess.run(['chmod','000',os.path.expanduser('~/.claude')])"),
             ["'chmod' '000' '/h/.claude'"]

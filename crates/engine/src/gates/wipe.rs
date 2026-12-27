@@ -61,6 +61,7 @@ use crate::context::shell::{self, SimpleCommand, Word};
 use crate::gate::Verdict;
 use crate::gates::bash::{dynamic_script, MAX_PARSE_BYTES};
 use crate::gates::codeuse;
+use crate::gates::copyargs;
 use crate::gates::finddelete::{self, Finder, FDS, FINDS};
 use crate::gates::keyfiles::clean::BUILD_DIRS;
 use crate::gates::readfrom::loops::{self, Item, Turn};
@@ -3456,11 +3457,9 @@ pub(crate) fn rsync_operands(args: &[Word]) -> Vec<&Word> {
     operands
 }
 
-/// Whether `text` names a path on another host (`host:path`, `rsync://…`), or a remote's
-/// (`remote:path`).
+/// Whether `text` names a path on another host, or a remote's ([`copyargs::remote_path`]).
 fn is_remote(text: &str) -> bool {
-    text.split_once(':')
-        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+    copyargs::remote_path(text).is_some()
 }
 
 /// Whether `text` is a cluster of one-letter options (`-avn`).

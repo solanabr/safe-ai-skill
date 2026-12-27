@@ -16,7 +16,9 @@ use std::process::Command;
 use linkworld::{Call, World};
 
 /// The world, its home with `Documents`, and `projects`, `src` and `docs` made long ago, its project
-/// with a `src` and a `docs` of its own; `d.txt` there holds the home's path.
+/// with a `Documents`, a `src` and a `docs` of its own; `d.txt` there holds the home's path. Only
+/// macOS lets `touch` move a folder's birth back: on Linux the last three stay new, so the guard lets
+/// them go, and the rows to refuse name `Documents`, which it keeps at any age.
 fn world(tag: &str) -> World {
     let w = World::new(tag);
     std::fs::write(w.proj.join("d.txt"), format!("{}\n", w.home.display())).unwrap();
@@ -32,7 +34,7 @@ fn world(tag: &str) -> World {
             .unwrap();
         assert!(aged.success());
     }
-    for name in ["src", "docs"] {
+    for name in ["Documents", "src", "docs"] {
         std::fs::create_dir_all(w.proj.join(name)).unwrap();
         std::fs::write(w.proj.join(name).join("b.txt"), "x\n").unwrap();
     }
@@ -94,7 +96,7 @@ fn the_name_windows_gives_is_the_users_own() {
     let w = named("locks-username-beside", "jo.doe", "nobody");
     w.assert_silent(&calls(&["chown -R jo.doe ~/Documents"]));
     w.assert_refused(&refused(&[
-        "chown -R nobody ~/projects",
+        "chown -R nobody:staff ~/Documents",
         "chown -R \"$USERNAME\" ~/Documents",
     ]));
 }
@@ -132,10 +134,11 @@ fn after_a_cd_to_the_repositorys_top_a_folder_is_the_projects() {
         "cd \"$(git rev-parse --show-toplevel)\" && chmod -R a-w src",
         "cd \"$(git rev-parse --show-toplevel)\" && chmod -R 555 ./src",
         "cd \"$(git rev-parse --show-toplevel)\" && chmod -R 500 docs",
+        "cd \"$(git rev-parse --show-toplevel)\" && chmod -R a-w Documents",
     ]));
     w.assert_refused(&[(
-        Call::bash("cd \"$(cat d.txt)\" && chmod -R a-w src"),
-        Call::bash("chmod -R a-w ~/src"),
+        Call::bash("cd \"$(cat d.txt)\" && chmod -R a-w Documents"),
+        Call::bash("chmod -R a-w ~/Documents"),
     )]);
 }
 

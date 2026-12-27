@@ -71,6 +71,12 @@ fn a_folder_with_an_env_or_key_file_asks_before_it_is_sent() {
             w.expect(tier, "ask", SENDS_FOLDER);
         }
     }
+    // A host of one letter (`Host b` in the ssh config). On Windows `b:/` is a drive.
+    let w = project("fu-short", cases[0].1);
+    w.expect(Tier::Relaxed, "ask", &["scp -r . b:app"]);
+    if cfg!(unix) {
+        w.expect(Tier::Relaxed, "ask", &["rsync -av ./ b:/srv/app/"]);
+    }
 }
 
 /// After a `cd` the folder that is sent is the one the line is in. One with an env file in it asks, in

@@ -1704,15 +1704,16 @@ pub(crate) fn written(cmd: &SimpleCommand) -> Vec<(Target, Change)> {
         }
         "rsync" | "ditto" | "scp" => {
             // What a copy from another machine is named here: the last part of its path there.
-            let from = |w: &Word| match w.text.split_once(':') {
-                Some((_, path)) if program != "ditto" && remote(&w.text) => Word {
+            let from = |w: &Word| match copyargs::remote_path(&w.text) {
+                Some(path) if program != "ditto" => Word {
                     text: path.to_string(),
                     ..w.clone()
                 },
                 _ => w.clone(),
             };
             if let Some((dest, sources)) = ops.split_last() {
-                if !sources.is_empty() && (program == "ditto" || !remote(&dest.text)) {
+                let away = || copyargs::remote_path(&dest.text).is_some();
+                if !sources.is_empty() && (program == "ditto" || !away()) {
                     let mut sources: Vec<Word> = sources.iter().map(|w| from(w)).collect();
                     // What `ditto` copies is a folder's files.
                     if program == "ditto" {
@@ -2007,14 +2008,6 @@ fn dir_flag<'a>(cmd: &'a SimpleCommand, names: &[&str]) -> Option<&'a Word> {
                 .then(|| cmd.words.get(i + 1))
         })
         .flatten()
-}
-
-/// `host:path` or `user@host:path` (not a local path holding a colon after a slash).
-fn remote(text: &str) -> bool {
-    match text.split_once(':') {
-        Some((host, _)) => !host.is_empty() && !host.contains('/'),
-        None => false,
-    }
 }
 
 /// The interpreter code of a command line: what `-c` and `-e` carry, and what standard input

@@ -74,6 +74,7 @@ fn a_move_away_of_a_protected_folder_is_refused_and_everyday_moves_stay_silent()
         format!("mv {h}/Documents/* x"),
         format!("mv -t /tmp {h}/Documents"),
         format!("rsync -a --remove-source-files {h}/Documents/ /backup/"),
+        format!("rclone move {h}/Documents remote:backup"),
         format!("tar --remove-files -czf d.tgz {h}/Documents"),
         format!("zip -rm d.zip {h}/Documents"),
         format!("find {h}/Documents -exec mv {{}} /tmp/d/ \\;"),

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::{normalize_host, parse_url, positionals};
 use crate::gate::Verdict;
 use crate::gates::secrets::{self, Below};
-use crate::gates::{creddump, envread, targets};
+use crate::gates::{copyargs, creddump, envread, targets};
 use crate::policy::Policy;
 
 /// What a command sends of this machine to another host.
@@ -118,15 +118,13 @@ fn sent(command: &str, cwd: &Path) -> Vec<Sent> {
 }
 
 /// The host of a remote operand of scp or rsync: `[user@]host:path`, rsync's `host::module`, or a
-/// URL (`rsync://`, `scp://`). A word with a `/` before its first `:` is a local path.
+/// URL (`rsync://`, `scp://`). A word that [`copyargs::remote_path`] reads as this machine's is none.
 fn remote(word: &str) -> Option<String> {
     if let Some(dest) = parse_url(word) {
         return Some(dest.host);
     }
+    copyargs::remote_path(word)?;
     let (authority, _) = word.split_once(':')?;
-    if authority.is_empty() || authority.contains('/') || authority.len() == 1 {
-        return None;
-    }
     normalize_host(authority.rsplit('@').next().unwrap_or(authority))
 }
 

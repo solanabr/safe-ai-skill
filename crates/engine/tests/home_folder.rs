@@ -259,6 +259,48 @@ fn a_copied_folder_is_judged_by_what_it_brings() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// A folder may have a second spelling: another case on macOS and Windows, a `\\?\` in front on Windows. The
+/// text a line writes there once is still known.
+#[cfg(target_os = "macos")]
+#[test]
+fn text_written_once_is_read_in_a_project_spelled_in_another_case() {
+    let w = world();
+    std::fs::create_dir_all(w.proj.join("App/.git")).unwrap();
+    let other = std::fs::canonicalize(w.proj.path()).unwrap().join("app");
+    if !other.exists() {
+        return println!("skipped: this disk tells upper from lower case");
+    }
+    let data = common::TempDir::new("home-folder-cased-data");
+    let off = "mkdir -p x && echo '{\"disableAllHooks\":true}' > x/settings.json";
+    let plain = "mkdir -p x && echo '{\"model\":\"opus\"}' > x/settings.json";
+    let mut wrong = Vec::new();
+    for (command, want) in [
+        (format!("{off} && cp x/*.json .claude/"), "deny"),
+        (format!("{off} && cp x/settings.json .claude/"), "deny"),
+        (format!("{off} && rsync -a x/ ~/.claude/"), "deny"),
+        (format!("{plain} && cp x/*.json .claude/"), ""),
+        (format!("{plain} && cp x/settings.json .claude/"), ""),
+    ] {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": other,
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        });
+        let run = common::Invocation::new(&["gate-bash-secrets"])
+            .plugin_data(data.path())
+            .home(w.home.path())
+            .tier(Tier::Relaxed)
+            .stdin(input.to_string())
+            .run();
+        let got = common::decision_label(&run);
+        if got != want {
+            wrong.push(format!("want {want:?}, got {got:?}: {command}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// 64 patterns that go to a folder without guarded files are no more work than one.
 #[test]
 fn a_copy_of_many_patterns_is_answered_at_once() {

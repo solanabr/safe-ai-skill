@@ -4,7 +4,8 @@
 //! `--target-directory=DIR`, `--target-directory DIR` and the prefixes GNU takes for it
 //! (`--target=DIR`); `-T` (`--no-target-directory`), after which the last operand is never a
 //! folder to go into; else the last operand. GNU takes options after operands too, and `--` ends
-//! them. A value an option takes (`-m 644`, `--suffix ~`) is no operand.
+//! them. A value an option takes (`-m 644`, `--suffix ~`) is no operand. And which operand of a
+//! copy between machines is not on this one ([`remote_path`]).
 
 use crate::context::shell::{SimpleCommand, Word};
 
@@ -250,10 +251,48 @@ pub(crate) fn copy_args(cmd: &SimpleCommand) -> Option<CopyArgs> {
     })
 }
 
+/// The path part of an operand of `scp`, `rsync` or `rclone` that is not on this machine
+/// (`[user@]host:path`, `rsync://host/path`, `remote:path`); `None` for a local one.
+pub(crate) fn remote_path(operand: &str) -> Option<&str> {
+    remote_path_on(operand, cfg!(windows))
+}
+
+/// [`remote_path`] as it reads on Windows (`windows`) or elsewhere, so a test on any system reaches
+/// both. On Windows `C:/x` is a drive's: `scp` and `rclone` take it so there. `rsync` takes `C` for a
+/// host and fails, so reading the drive costs nothing. Elsewhere `c:/x` is on the host `c`.
+fn remote_path_on(operand: &str, windows: bool) -> Option<&str> {
+    let (host, path) = operand.split_once(':')?;
+    let drive = windows && host.len() == 1 && path.starts_with(['/', '\\']);
+    (!host.is_empty() && !host.contains('/') && !drive).then_some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::context::shell;
+
+    #[test]
+    fn a_drive_is_on_this_machine_where_the_system_has_drives() {
+        for (operand, path) in [
+            ("host:backup/", Some("backup/")),
+            ("me@host:/srv/x", Some("/srv/x")),
+            ("rsync://host/x", Some("//host/x")),
+            ("gdrive:Documents", Some("Documents")),
+            ("c:backup", Some("backup")),
+            ("./a:b", None),
+            ("/srv/a:b", None),
+            (":x", None),
+            ("Documents", None),
+        ] {
+            for windows in [true, false] {
+                assert_eq!(remote_path_on(operand, windows), path, "{operand}");
+            }
+        }
+        for operand in ["C:/Users/me", "C:\\Users\\me"] {
+            assert_eq!(remote_path_on(operand, true), None);
+            assert_eq!(remote_path_on(operand, false), operand.strip_prefix("C:"));
+        }
+    }
 
     /// The sources and where they go, as texts: `into DIR`, `last DIR`, `file F` or `-`.
     fn read(line: &str) -> (Vec<String>, String) {

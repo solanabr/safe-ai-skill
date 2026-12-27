@@ -9892,9 +9892,15 @@ fn decide_line_writes(
             Op::Write(_) => None,
             _ => continue,
         };
-        for path in &touch.paths {
+        // One write, however many spellings of its place the touch has: where the folder leads
+        // (`\\?\C:\…` on Windows), or as the disk has its name (`App` for `app`).
+        let places = touch.paths.iter();
+        let places: BTreeSet<String> = places
+            .map(|path| normalize_path(&path.to_string_lossy()))
+            .collect();
+        for place in places {
             written
-                .entry(normalize_path(&path.to_string_lossy()))
+                .entry(place)
                 .and_modify(|t| *t = None)
                 .or_insert_with(|| text.cloned());
         }
@@ -10451,14 +10457,6 @@ fn copy_operands<'a>(program: &str, args: &'a [Word]) -> Option<(Word, Vec<&'a W
     Some((dest, sources))
 }
 
-/// The path part of an `scp` or `rsync` operand on another machine (`[user@]host:path`,
-/// `rsync://host/path`); `None` for a local one, a `C:/` drive included.
-fn remote_path(operand: &str) -> Option<&str> {
-    let (host, path) = operand.split_once(':')?;
-    let drive = host.len() == 1 && path.starts_with(['/', '\\']);
-    (!host.is_empty() && !host.contains('/') && !drive).then_some(path)
-}
-
 /// The paths one simple command writes, deletes or re-modes (redirects and interpreter code
 /// are read elsewhere).
 /// `stdin` is the text piped into it, when the line shows it. `feeds_deleter`: what it prints, an
@@ -10518,7 +10516,7 @@ fn command_touches(
                 return out;
             };
             let remote = |w: &Word| match program.as_str() {
-                "rsync" | "scp" => remote_path(&w.text).map(str::to_string),
+                "rsync" | "scp" => crate::gates::copyargs::remote_path(&w.text).map(str::to_string),
                 _ => None,
             };
             // An upload writes nothing here.
