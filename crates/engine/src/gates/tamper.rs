@@ -735,21 +735,13 @@ fn scan_bash(
         .contains('\\')
         .then(|| lower.replace(['\'', '"'], "").replace('\\', "/"));
     let mut runs = BinaryRuns::new(command);
-    let mut plain_cwd = None;
+    let mut judged = Judged::default();
     let written = Reading::Written;
-    if let Some(reason) = check_text(
-        &posix,
-        protected,
-        &mut runs,
-        &mut plain_cwd,
-        budget,
-        written,
-    )? {
+    if let Some(reason) = check_text(&posix, protected, &mut runs, &mut judged, budget, written)? {
         return Ok(Some(reason));
     }
     if let Some(w) = windows {
-        if let Some(reason) = check_text(&w, protected, &mut runs, &mut plain_cwd, budget, written)?
-        {
+        if let Some(reason) = check_text(&w, protected, &mut runs, &mut judged, budget, written)? {
             return Ok(Some(reason));
         }
     }
@@ -757,7 +749,7 @@ fn scan_bash(
     // is the same wipe spelled out.
     let line_values = with_line_values(command, &posix, protected, budget, |text, budget| {
         let reading = Reading::LineValues;
-        check_text(text, protected, &mut runs, &mut plain_cwd, budget, reading)
+        check_text(text, protected, &mut runs, &mut judged, budget, reading)
     })?;
     if let Some(reason) = line_values {
         return Ok(Some(reason));
@@ -4546,13 +4538,46 @@ enum Reading {
     LineValues,
 }
 
-/// Scan one reading of a command. `Some(reason)` means deny. `plain_cwd` keeps
-/// [`session_cwd_is_plain`] for the command's other reading.
+/// What [`check_text`] found of a command, for its other readings: they differ in few words.
+#[derive(Default)]
+struct Judged {
+    /// [`session_cwd_is_plain`].
+    plain_cwd: Option<bool>,
+    /// The places its words were judged in.
+    places: HashMap<RunsIn, usize>,
+    /// For each of those, the words that name nothing protected there.
+    plain: Vec<HashSet<String>>,
+}
+
+impl Judged {
+    /// The number of `place` among [`Judged::plain`].
+    fn at(&mut self, place: RunsIn) -> usize {
+        let next = self.plain.len();
+        let at = *self.places.entry(place).or_insert(next);
+        if at == next {
+            self.plain.push(HashSet::new());
+        }
+        at
+    }
+}
+
+/// All that [`check_text`] reads of where a command runs when it judges a word.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RunsIn {
+    path: Option<String>,
+    protected: bool,
+    /// The session's own directory, before any `cd`.
+    start: bool,
+    enters_plugins: bool,
+}
+
+/// Scan one reading of a command. `Some(reason)` means deny. A word of it that `judged` knows to
+/// name nothing protected where it stands is not judged again.
 fn check_text(
     text: &str,
     protected: &Protected,
     runs: &mut BinaryRuns,
-    plain_cwd: &mut Option<bool>,
+    judged: &mut Judged,
     budget: &mut Budget,
     reading: Reading,
 ) -> Result<Option<String>, TooComplex> {
@@ -4561,6 +4586,19 @@ fn check_text(
     budget.spend(toks.len())?;
     let cds = scan_cds(&toks, protected, budget)?;
     let subst_ends = subst_ends(&toks);
+    let places: Vec<usize> = cds
+        .dirs
+        .iter()
+        .enumerate()
+        .map(|(at, dir)| {
+            judged.at(RunsIn {
+                path: dir.path.clone(),
+                protected: dir.protected,
+                start: at == 0,
+                enters_plugins: cds.enters_plugins,
+            })
+        })
+        .collect();
     // A word over MAX_WORD is not inspected: the command is too complex unless a deny turns up.
     let mut too_long = false;
     // Whether the line only lists names and sizes, once a glob asks.
@@ -4597,6 +4635,11 @@ fn check_text(
             too_long = true;
             continue;
         }
+        let place = places[cds.at[i]];
+        if judged.plain[place].contains(raw) {
+            continue;
+        }
+        let mut plain = true;
         let alternatives: Vec<String> = expand_braces(raw)
             .iter()
             .flat_map(|a| crate::localfs::glob_readings(a, false))
@@ -4612,12 +4655,14 @@ fn check_text(
                 .saturating_add(expansions.saturating_mul(home_len));
             if checked > MAX_WORD {
                 too_long = true;
+                plain = false;
                 continue;
             }
             budget.spend(path_check(checked).saturating_mul(2))?;
             let word = normalize_word(&alternative, protected);
             let mut run_by_name = false;
             if is_binary(&word) {
+                plain = false;
                 // Its own arguments, and for `$(which safe-ai-skill) allow` the words after the
                 // substitution that computed it. A command that runs only inert programs never
                 // runs the binary: there the name is text.
@@ -4661,7 +4706,9 @@ fn check_text(
                         && !cds.enters_plugins
                         && !here.protected
                         && is_data_dir_name(&word, protected, false)
-                        && *plain_cwd.get_or_insert_with(|| session_cwd_is_plain(protected));
+                        && *judged
+                            .plain_cwd
+                            .get_or_insert_with(|| session_cwd_is_plain(protected));
                     let names = if text_only {
                         Names::Off
                     } else {
@@ -4677,7 +4724,9 @@ fn check_text(
             let candidates = std::iter::once((&word, names_for(&word)))
                 .chain(joined.as_ref().map(|(path, names)| (path, *names)));
             for (candidate, names) in candidates {
-                match protected_kind(candidate, protected, names) {
+                let kind = protected_kind(candidate, protected, names);
+                plain &= kind.is_none();
+                match kind {
                     Some(Kind::Plugin) if run_by_name => {
                         let run = match excused {
                             Some(run) => run,
@@ -4697,6 +4746,9 @@ fn check_text(
                     None => {}
                 }
             }
+        }
+        if plain {
+            judged.plain[place].insert(raw.to_string());
         }
     }
     if too_long {

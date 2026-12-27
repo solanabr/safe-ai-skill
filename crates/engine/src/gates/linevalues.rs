@@ -794,13 +794,12 @@ fn with_echoes(text: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct List {
     name: String,
-    /// Its words that read where they are put as they do in the list ([`known_text`],
-    /// [`one_substitution`]).
-    words: Vec<String>,
+    /// Its words that read where they are put as they do in the list.
+    words: Vec<ListWord>,
     /// Whether those are all of its words.
     whole: bool,
-    /// Whether each has the number of its place among them: the line spells the list out once, and
-    /// gives none of its words by a subscript.
+    /// Whether each has the number of its place among them: the line spells the list out once, gives
+    /// none of its words by a subscript, and each is one word there (no pattern, no substitution).
     numbered: bool,
 }
 
@@ -809,17 +808,100 @@ impl List {
     pub(crate) fn lowered(&self) -> List {
         List {
             name: self.name.to_lowercase(),
-            words: self.words.iter().map(|word| word.to_lowercase()).collect(),
+            words: self.words.iter().map(ListWord::lowered).collect(),
             ..self.clone()
+        }
+    }
+
+    /// Whether the line spells one of its words as a pattern.
+    fn has_pattern(&self) -> bool {
+        self.words.iter().any(|word| word.pattern)
+    }
+}
+
+/// A word of a list ([`List`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListWord {
+    /// As it reads in the list; a pattern as it is spelled outside quotes ([`bare`]).
+    text: String,
+    /// The shell puts the names it matches in the list, however many there are (`A=(src/*.ts)`).
+    pattern: bool,
+}
+
+impl ListWord {
+    /// `word`, with a `~` it starts with as [`home_spelled`] reads it: text that reads as it holds
+    /// ([`known_text`], also with a pattern character in quotes, `"app/[id]/page.tsx"`), a
+    /// substitution, alone or among text, or a pattern. `None` for another.
+    fn of(word: &shell::Word, is_home: bool, before: Option<&str>) -> Option<ListWord> {
+        let text = home_spelled(word.text.clone(), is_home, before);
+        let held = known_text(&text) || one_substitution(&text) || is_mixed(&text);
+        let pattern = !held && word.splits && targets::is_pattern(&text);
+        match pattern {
+            true => Some(ListWord {
+                text: bare(&text, word.plain_parens),
+                pattern,
+            }),
+            false => (held || is_plain(&text)).then_some(ListWord { text, pattern }),
+        }
+    }
+
+    fn lowered(&self) -> ListWord {
+        ListWord {
+            text: self.text.to_lowercase(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether it is one word of the list.
+    fn is_one(&self) -> bool {
+        !self.pattern && !one_substitution(&self.text) && !is_mixed(&self.text)
+    }
+
+    /// As it is put in a line: a pattern outside the double quotes it is put in (`quoted`).
+    fn put(&self, quoted: bool) -> String {
+        match self.pattern && quoted {
+            true => format!("\"{}\"", self.text),
+            false => self.text.clone(),
         }
     }
 }
 
+/// `text`, a word without its quotes, spelled as that one word outside quotes: a backslash before
+/// what would end it or read otherwise there, its expansions as they are. Its parentheses and a
+/// `|` in them too where they are text (`plain_parens`), not a pattern's (`*(N)`, `(a|b)*`).
+fn bare(text: &str, plain_parens: bool) -> String {
+    let groups = !plain_parens && text.contains('(');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let expansion = match c {
+            '$' | '`' => secretpath::expansion_at(rest),
+            _ => None,
+        };
+        let special = c.is_whitespace()
+            || ";&<>'\"\\`".contains(c)
+            || (!groups && matches!(c, '(' | ')' | '|'));
+        if special && expansion.is_none() {
+            out.push('\\');
+        }
+        let (read, after) = rest.split_at(expansion.map_or(c.len_utf8(), str::len));
+        out.push_str(read);
+        rest = after;
+    }
+    out
+}
+
 /// The lists `text` gives, each with the words it may hold: those the parser reads at the end of the
-/// line ([`shell::list_words`]: `A=(x); A+=("$HOME/y")` holds `x` and `$HOME/y`), what a
-/// subscript gives (`A[1]=y`, `A=([1]=y)`), and what `read -a` and `mapfile` take ([`from_input`]).
-/// A `~` that starts a word is the home, unless the line quotes one.
+/// line ([`shell::list_words`]: `A=(x); A+=("$HOME/y")` holds `x` and `$HOME/y`; a pattern stands
+/// for the names it matches, [`ListWord`]), what a subscript gives (`A[1]=y`, `A=([1]=y)`), and
+/// what `read -a` and `mapfile` take ([`from_input`]). A `~` that starts a word is the home, unless
+/// the line quotes one.
 pub(crate) fn line_lists(text: &str) -> Vec<List> {
+    // One word as `text` spells it, whatever it holds.
+    let text_word = |text: &str| shell::Word {
+        text: text.to_string(),
+        ..shell::Word::default()
+    };
     let gives = ["=(", "]=", "]+="].iter().any(|gives| text.contains(gives));
     if !gives && !takes_input(text) {
         return Vec::new();
@@ -829,15 +911,14 @@ pub(crate) fn line_lists(text: &str) -> Vec<List> {
     let quoted = ["\"~", "'~", "\\~"]
         .iter()
         .any(|tilde| text.contains(tilde));
-    let mut give = |name: &str, words: Vec<String>, numbered: bool| {
+    let mut give = |name: &str, words: Vec<shell::Word>, numbered: bool| {
         let count = words.len();
         let before = home_before(text, name);
-        let mut words: Vec<String> = words
-            .into_iter()
-            .map(|word| home_spelled(word, !quoted, before.as_deref()))
-            .filter(|word| known_text(word) || one_substitution(word) || is_mixed(word))
+        let mut words: Vec<ListWord> = words
+            .iter()
+            .filter_map(|word| ListWord::of(word, !quoted, before.as_deref()))
             .collect();
-        let numbered = numbered && words.len() == count && words.iter().all(|w| known_text(w));
+        let numbered = numbered && words.len() == count && words.iter().all(ListWord::is_one);
         match lists.iter_mut().find(|list| list.name == name) {
             Some(list) => {
                 list.whole &= words.len() == count;
@@ -872,20 +953,20 @@ pub(crate) fn line_lists(text: &str) -> Vec<List> {
                 let inner = value.strip_prefix('(').and_then(|v| v.strip_suffix(')'));
                 let inner = inner.map(str::trim).unwrap_or_default();
                 let words = match one_substitution(inner) {
-                    true => vec![inner.to_string()],
+                    true => vec![text_word(inner)],
                     false => {
                         let parsed = shell::parse(&format!("A {inner}"));
                         let words = parsed.commands.iter().find(|cmd| cmd.program() == "a");
                         let words = words.iter().flat_map(|cmd| cmd.words.iter().skip(1));
-                        words.map(|word| word.text.clone()).collect()
+                        words.cloned().collect()
                     }
                 };
                 give(name, words, false);
             }
             continue;
         };
-        let value = |word: &String| match word.starts_with('[') {
-            true => element(&format!("{name}{word}")).map(|(_, value)| value.to_string()),
+        let value = |word: &shell::Word| match word.text.starts_with('[') {
+            true => element(&format!("{name}{}", word.text)).map(|(_, value)| text_word(value)),
             false => None,
         };
         let by_key = keyed(name) || words.iter().any(|word| value(word).is_some());
@@ -898,12 +979,12 @@ pub(crate) fn line_lists(text: &str) -> Vec<List> {
         let declared = cmd.words.iter().skip(1).filter(|_| statement);
         let declared = declared.filter_map(|word| element(&word.text));
         for (name, value) in leading.chain(declared) {
-            give(name, vec![value.to_string()], false);
+            give(name, vec![text_word(value)], false);
         }
     }
     for (name, list, value) in from_input(&parsed) {
         if list {
-            give(&name, vec![value], false);
+            give(&name, vec![text_word(&value)], false);
         }
     }
     lists
@@ -1049,13 +1130,16 @@ fn from_input(parsed: &shell::Parsed) -> Vec<(String, bool, String)> {
 /// of a variable that may hold any of them, and those values: a subscript that is no number
 /// (`${A[-1]}`, `${A[i]}`, `${N[key]}`, zsh's `$A[-1]`), a part of the list (`${A[@]:1}`), a cut of
 /// its words (`${A[@]%x}`, which stays as a cut of that variable), and any of a list whose words
-/// have no number of their own ([`List::numbered`]). A number past the last word is left as written:
-/// it is empty. So is a list with no word the hook can read. `None` where there is none.
+/// have no number of their own ([`List::numbered`]). The words of a list with a pattern are spelled
+/// for outside quotes ([`bare`]), so the variable stands outside those. A number past the last word
+/// is left as written: it is empty. So is a list with no word the hook can read. `None` where there
+/// is none.
 pub(crate) fn any_words(text: &str, lists: &[List]) -> Option<(String, Vec<(String, String)>)> {
     let mut out = text.to_string();
     let mut given = Vec::new();
     for list in lists.iter().filter(|list| !list.words.is_empty()) {
         let any = format!("{}__any", list.name);
+        let patterns = list.has_pattern();
         let mut next = String::with_capacity(out.len());
         let mut rest = out.as_str();
         while let Some(at) = rest.find('$') {
@@ -1063,7 +1147,9 @@ pub(crate) fn any_words(text: &str, lists: &[List]) -> Option<(String, Vec<(Stri
             rest = &rest[at..];
             match any_word(rest, list) {
                 Some((cut, len)) => {
-                    next.push_str(&format!("${{{any}{cut}}}"));
+                    let quoted = patterns && in_double_quotes(&out, out.len() - rest.len());
+                    let quote = if quoted { "\"" } else { "" };
+                    next.push_str(&format!("{quote}${{{any}{cut}}}{quote}"));
                     rest = &rest[len..];
                 }
                 None => {
@@ -1075,7 +1161,13 @@ pub(crate) fn any_words(text: &str, lists: &[List]) -> Option<(String, Vec<(Stri
         next.push_str(rest);
         if next != out {
             out = next;
-            given.extend(list.words.iter().map(|word| (any.clone(), word.clone())));
+            given.extend(list.words.iter().map(|word| {
+                let text = match patterns && !word.pattern {
+                    true => bare(&word.text, true),
+                    false => word.text.clone(),
+                };
+                (any.clone(), text)
+            }));
         }
     }
     (!given.is_empty()).then_some((out, given))
@@ -1164,8 +1256,8 @@ fn with_lists(text: &str, indexing: Indexing) -> Option<String> {
             continue;
         }
         let all = match indexing {
-            Indexing::Bash => list.words[0].clone(),
-            Indexing::Zsh => list.words.join(" "),
+            Indexing::Bash => list.words[0].text.clone(),
+            Indexing::Zsh => joined(&list.words, false),
         };
         out = put_variable(&out, name, &all);
     }
@@ -1175,7 +1267,7 @@ fn with_lists(text: &str, indexing: Indexing) -> Option<String> {
 /// `text` with each `${NAME[…]}` of `list` read where [`picked`] can tell what it stands for:
 /// `"${A[@]}"` as its words, each quoted; `${A[@]}`, `${A[*]}` and `"${A[*]}"` as its words, a space
 /// between them; `${A[N]}` as its word `N`, and each with a substitution of its words applied
-/// (`${A[@]/#x/y}`). Others as written.
+/// (`${A[@]/#x/y}`); a pattern outside the quotes ([`ListWord::put`]). Others as written.
 fn put_list(text: &str, list: &List, indexing: Indexing) -> String {
     let open = format!("${{{}[", list.name);
     let mut out = String::with_capacity(text.len());
@@ -1197,19 +1289,28 @@ fn put_list(text: &str, list: &List, indexing: Indexing) -> String {
         match (before.strip_suffix('"'), after.strip_prefix('"')) {
             (Some(before), Some(after)) if each => {
                 out.push_str(before);
-                let quoted: Vec<String> = read.iter().map(|word| format!("\"{word}\"")).collect();
-                out.push_str(&quoted.join(" "));
+                let quoted = read.iter().map(|word| match word.pattern {
+                    true => word.text.clone(),
+                    false => format!("\"{}\"", word.text),
+                });
+                out.push_str(&quoted.collect::<Vec<String>>().join(" "));
                 rest = after;
             }
             _ => {
                 out.push_str(before);
-                out.push_str(&read.join(" "));
+                out.push_str(&joined(&read, quoted));
                 rest = after;
             }
         }
     }
     out.push_str(rest);
     out
+}
+
+/// `words` with a space between them, each as it is put in double quotes or not ([`ListWord::put`]).
+fn joined(words: &[ListWord], quoted: bool) -> String {
+    let words: Vec<String> = words.iter().map(|word| word.put(quoted)).collect();
+    words.join(" ")
 }
 
 /// The words of `list` that `inner` (what follows `${NAME[` up to its `}`) stands for,
@@ -1222,7 +1323,7 @@ fn picked(
     list: &List,
     indexing: Indexing,
     quoted: bool,
-) -> Option<(Vec<String>, bool)> {
+) -> Option<(Vec<ListWord>, bool)> {
     let (subscript, op) = inner.split_once(']')?;
     let words = &list.words;
     let (picked, each) = match subscript {
@@ -1236,7 +1337,10 @@ fn picked(
             };
             let word = match at {
                 Some(at) => words.get(at)?.clone(),
-                None => String::new(),
+                None => ListWord {
+                    text: String::new(),
+                    pattern: false,
+                },
             };
             (vec![word], false)
         }
@@ -1246,8 +1350,14 @@ fn picked(
         "" => picked,
         op => picked
             .iter()
-            .map(|word| substituted(word, op, quoted))
-            .collect::<Option<Vec<String>>>()?,
+            .map(|word| {
+                let text = substituted(&word.text, op, quoted)?;
+                Some(ListWord {
+                    text,
+                    ..word.clone()
+                })
+            })
+            .collect::<Option<Vec<ListWord>>>()?,
     };
     Some((picked, each))
 }
@@ -1301,8 +1411,9 @@ fn list_names(text: &str) -> Vec<&str> {
 /// with more than one (a `for` loop's) that names a folder or a dot name or that the secret-read
 /// guards' own classification of paths flags in the words it stands in ([`flagged`], from `cwd`),
 /// the line's other such variables as written. Past [`MAX_READINGS`] of those, only the flagged
-/// ones; `Err` past [`MAX_FLAGGED`] of them, or past [`MAX_CHECKED`] values to classify, of which
-/// only those that [`may_be_guarded`] count where there are more. None of
+/// ones, and a list's words that [`may_be_guarded`] on a line that deletes or moves; `Err` past
+/// [`MAX_FLAGGED`] of them, or past [`MAX_CHECKED`] values to classify, of which only those that
+/// [`may_be_guarded`] count where there are more. None of
 /// those where the line sets none of the variables it uses ([`may_set`]). Then, where the line's
 /// own words hold what the shell spells out otherwise ([`spelled`]: `rm -rf "${X:-$HOME/x}"`, `:
 /// ${D:=…}`, `rm -rf "$(echo ~/x)"`, `A=(x ~/y); rm -rf "${A[@]}"`), the line spelled so, with
@@ -1509,9 +1620,13 @@ fn values_put(
     let mut effect = in_effect(command, held);
     effect.extend_from_slice(more);
     for (name, value) in effect.iter().cloned() {
+        // A list's word is spelled to be put as it is, but for a substitution in it.
+        let listed = more.iter().any(|(n, v)| *n == name && *v == value)
+            && !one_substitution(&value)
+            && !is_mixed(&value);
         let readings = value_readings(&value, held)
             .into_iter()
-            .filter(|r| known_text(r));
+            .filter(|r| listed || known_text(r));
         let mut readings: Vec<String> = readings.collect();
         if readings.is_empty() && one_substitution(&value) {
             readings.push(value);
@@ -1592,11 +1707,19 @@ fn values_put(
     let names: Vec<(usize, usize)> = names.into_iter().filter(|v| flag(v)).collect();
     let each: Vec<(usize, usize)> = match folders.len() + names.len() <= MAX_READINGS {
         true => folders.into_iter().chain(names).collect(),
-        false => folders
-            .into_iter()
-            .filter(|v| flag(v))
-            .chain(names)
-            .collect(),
+        false => {
+            // The delete guard reads a loop's values where the loop is, a list's words only here.
+            let deletes = !more.is_empty() && wipe::takes_away(&shell::parse(command));
+            let deleted = |&(at, value): &(usize, usize)| {
+                let (name, values) = &given[at];
+                deletes && more.iter().any(|(n, _)| n == name) && may_be_guarded(&values[value])
+            };
+            folders
+                .into_iter()
+                .filter(|v| deleted(v) || flag(v))
+                .chain(names)
+                .collect()
+        }
     };
     if each.len() > MAX_FLAGGED {
         return Err(TooMany);
@@ -1678,7 +1801,12 @@ fn loops_over_temp_defaults(command: &str) -> bool {
 /// another where it is put (`B='a `b` c'; echo "$B"`); and no pattern or list, which a loop's
 /// variable takes the matches of, one at a time (`for f in dist/*.zip`).
 fn known_text(value: &str) -> bool {
-    !value.contains(['\'', '"', '\\', '`', '*', '?', '[', '(', ')'])
+    is_plain(value) && !targets::is_pattern(value)
+}
+
+/// Whether `value` holds no quote, backslash, backtick or parenthesis.
+fn is_plain(value: &str) -> bool {
+    !value.contains(['\'', '"', '\\', '`', '(', ')'])
 }
 
 /// `text` with the assignment that gives `name` the command substitution `value`
@@ -3697,6 +3825,11 @@ mod tests {
                 "typeset -A N; N=(k y); a ${N__any}",
             ),
             ("A=($(cat f)); a ${A[0]}", "A=($(cat f)); a ${A__any}"),
+            // Any of the names a pattern matches, outside the quotes.
+            (
+                "A=(x *.ts); a \"${A[0]}\" $A \"b/${A[1]}\"",
+                "A=(x *.ts); a \"\"${A__any}\"\" ${A__any} \"b/\"${A__any}\"\"",
+            ),
             (
                 "mapfile -t A < f; a ${A[0]}",
                 "mapfile -t A < f; a ${A__any}",
@@ -3716,14 +3849,14 @@ mod tests {
         let words = |text: &str| -> Vec<Vec<String>> {
             line_lists(text)
                 .into_iter()
-                .map(|list| list.words)
+                .map(|list| list.words.into_iter().map(|word| word.text).collect())
                 .collect()
         };
         assert_eq!(words("A=(x ~/y \"$X\")"), [["x", "$HOME/y", "$X"]]);
         assert_eq!(words("A=(x '~/y')"), [["x", "~/y"]]);
         assert_eq!(words("A=(x); A[1]=y; A[k+1]+=z"), [["x", "y", "z"]]);
         assert_eq!(words("read -ra A <<< \"x y\""), [["x y", "x", "y"]]);
-        assert_eq!(words("A=(src/*.ts)"), [Vec::<String>::new()]);
+        assert_eq!(words("A=(src/*.ts)"), [["src/*.ts"]]);
         assert_eq!(
             any("A=(x y); B=(\"${A[@]:1}\"); a \"${B[@]}\"").as_deref(),
             Some("A=(x y); B=(\"${A__any}\"); a \"${B[@]}\"")
@@ -4116,9 +4249,23 @@ mod tests {
             spelled("A=($(ls)); rm -rf \"${A[@]}\"", false).as_deref(),
             Some("A=($(ls)); rm -rf \"$(ls)\"")
         );
+        // A pattern outside the quotes, a pattern's character the line quotes in them.
+        for (line, read) in [
+            (
+                "A=(x \"$D\"/*.log \"*.md\"); a \"${A[@]}\" \"${A[*]}\"",
+                "a \"x\" $D/*.log \"*.md\" \"x \"$D/*.log\" *.md\"",
+            ),
+            ("A=(\"a b\"/*); a \"${A[@]}\" $A", "a a\\ b/* $A"),
+            ("A=(app/\\(x\\)/*); a ${A[@]}", "a app/\\(x\\)/*"),
+            ("A=(*(N)); a ${A[@]}", "a *(N)"),
+        ] {
+            let list = line.split("; ").next().unwrap();
+            let read = format!("{list}; {read}");
+            assert_eq!(spelled(line, false), Some(read), "{line}");
+        }
         // A list with words the hook cannot read stays as written, and so does text that only
         // looks like one.
-        assert_eq!(spelled("A=(x \"*.log\"); rm -rf \"${A[@]}\"", false), None);
+        assert_eq!(spelled("A=(x \"it's\"); rm -rf \"${A[@]}\"", false), None);
         assert_eq!(spelled("echo 'A=(~/y)'; rm -rf \"${A[@]}\"", false), None);
         // A default whose word is an echo.
         assert_eq!(

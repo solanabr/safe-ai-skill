@@ -193,6 +193,73 @@ fn a_word_of_a_list_the_hook_cannot_number_is_any_of_its_words() {
     w.assert_off_silent(&silent);
 }
 
+/// A pattern among a list's words stands for the names it matches, however the line reads the list:
+/// refused as the pattern typed in its place, at tier Off for safe-ai-skill's own folders. A number
+/// tells none of its words then. A pattern character in quotes is text.
+#[test]
+fn a_pattern_in_a_list_is_the_names_it_matches() {
+    let w = World::new("line-vars-patterns");
+    let home = w.home.to_string_lossy().into_owned();
+    age_home(&w);
+    std::fs::create_dir_all(w.proj.join("src")).unwrap();
+    std::fs::write(w.proj.join("src/a.ts"), "x\n").unwrap();
+    let key = format!("cat {home}/.ssh/id_*");
+    let mut refused: Vec<(Call, Call)> = [
+        "A=(~/.ssh/id_*); cat \"${A[@]}\"",
+        "A=(\"$HOME\"/.ssh/id_*); cat \"${A[*]}\"",
+        "A=(~/.ssh/id_*); cat \"${A[0]}\"",
+        "A=(src/a.ts ~/.ssh/id_*); cat ${A[1]}",
+        "A=(src/a.ts ~/.ssh/id_*); cat $A",
+        "A=(src/a.ts); A+=(~/.ssh/id_*); cat \"${A[@]}\"",
+        "A=(\"it's\" ~/.ssh/id_*); cat \"${A[@]}\"",
+        "A=($(ls src) ~/.ssh/id_*); cat \"${A[@]:1}\"",
+        "declare -a A=(~/.ssh/id_*); cat \"${A[@]}\"",
+        "f() { local -a A=(~/.ssh/id_*); cat \"${A[@]}\"; }; f",
+        "A=(~/.ssh/id_*); B=(\"${A[@]}\"); cat \"${B[@]}\"",
+        "A=(~/.ssh/id_*); for f in \"${A[@]}\"; do cat \"$f\"; done",
+    ]
+    .into_iter()
+    .map(|line| (Call::bash(line), Call::bash(key.as_str())))
+    .collect();
+    let personal = format!("rm -rf {home}/Documents/*");
+    let own = "rm -rf ~/.claude/plugins/*".to_string();
+    refused.extend(pairs(&[
+        ("A=(~/Documents/*); rm -rf \"${A[0]}\"", personal.clone()),
+        (
+            "A=(\"My Docs\"/* ~/Documents/*); rm -rf \"${A[1]}\"",
+            personal.clone(),
+        ),
+        (
+            "A=(a/b c/d e/f g/h i/j ~/Documents); rm -rf \"${A[$i]}\"",
+            format!("rm -rf {home}/Documents"),
+        ),
+        ("A=(~/.claude/plugins/*); rm -rf \"${A[@]}\"", own.clone()),
+        ("A=(~/.claude/plugins/*); rm -rf \"${A[0]}\"", own.clone()),
+        ("A=(~/.claude/plugins); rm -rf \"${A[@]}\"/*", own),
+    ]));
+    let long = names("src/f", 200, None);
+    let silent: Vec<Call> = [
+        "A=(~/.ssh/id_*); echo \"${#A[@]}\"",
+        "A=(~/.ssh/id_*.pub); cat \"${A[@]}\"",
+        "FILES=(src/*.ts); eslint \"${FILES[@]}\"",
+        "FILES=(src/*.ts lib/*.ts); for f in \"${FILES[@]}\"; do rm -f \"$f\"; done",
+        "ARGS=(--release --locked); cargo build \"${ARGS[@]}\"",
+        "ARGS=(--include='*.ts' -rn); grep \"${ARGS[@]}\" TODO src",
+        "ARGS=(-m \"fix: a; rm -rf ~/Documents *\" src/*.ts); git commit \"${ARGS[0]}\" \"${ARGS[1]}\"",
+        "P=(\"app/[id]/page.tsx\" app/\\(auth\\)/*.ts); rm -f \"${P[@]}\"",
+        "P=(packages/*/dist packages/*/node_modules); rm -rf \"${P[0]}\"",
+        "P=(~/Downloads/*.zip); unzip \"${P[-1]}\" -d out",
+        &format!("FILES=({long}); eslint \"${{FILES[@]}}\""),
+    ]
+    .into_iter()
+    .map(Call::bash)
+    .collect();
+    w.assert_refused(&refused);
+    w.assert_off_like_targets(&refused);
+    w.assert_silent(&silent);
+    w.assert_off_silent(&silent);
+}
+
 /// More words than are read: a list or a loop of plain names is no question, and one that names a
 /// folder of the home by its own spelling is still read.
 #[test]

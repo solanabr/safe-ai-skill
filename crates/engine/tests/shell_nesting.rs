@@ -533,10 +533,15 @@ fn a_long_line_is_judged_in_time_that_grows_as_its_length() {
     let nested = |n: usize| "$(".repeat(n) + "echo x" + &")".repeat(n);
     let listed = |n: usize| "`a` ".repeat(n);
     let deep = |n: usize| "cd x && ".repeat(n) + "true; cat ~/.config/solana/id.json";
+    let patterns = |n: usize| {
+        let files: String = (0..n).map(|n| format!("src/d{n}/*.ts ")).collect();
+        format!("FILES=({files}); for f in \"${{FILES[@]}}\"; do rm -f \"$f\"; done")
+    };
     let kinds = [
         ("nested", 1_250, nested(1_250), nested(5_000)),
         ("listed", 1_250, listed(1_250), listed(5_000)),
         ("cds", 100, deep(100), deep(400)),
+        ("patterns", 50, patterns(50), patterns(200)),
     ];
     for (what, size, few, many) in kinds {
         let (few, many) = (took(&few), took(&many));
