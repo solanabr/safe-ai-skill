@@ -54,6 +54,7 @@ mod checks;
 mod cuts;
 mod discovery;
 mod functions;
+mod globs;
 mod key_use;
 mod lists;
 mod made_homes;

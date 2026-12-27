@@ -7,6 +7,7 @@ use std::rc::Rc;
 use super::checks::REQUIRED_FS;
 use super::cuts::{part_of, searched};
 use super::discovery::Kind;
+use super::globs;
 use super::key_use::{last_name, MAKES_A_PATH};
 use super::lists::{all_inside, on_one_line, one_of, taken_from};
 use super::program_imports::{imported_system, imports, statements, Starts, STARTS};
@@ -30,10 +31,18 @@ pub(super) enum Piece {
     /// Text the code spells with escapes, read loosely (`\n` as a line end): known to the line a
     /// launched program runs ([`LineParts::launched`]), not to one the Solana rules judge.
     Loose(String),
+    /// A pattern whose every match the code takes ([`globs`]): as the code has it, where its reading was
+    /// always known, and as a shell spells it.
+    Pattern { text: Option<String>, shell: String },
     /// The home the code reads from the system (`os.homedir()`, `os.environ['HOME']`).
     Home,
     /// What the code computes and the hook cannot know.
     Unknown,
+}
+
+/// Whether `part` stands for each file a pattern matches.
+fn is_pattern(part: &Piece) -> bool {
+    matches!(part, Piece::Pattern { .. })
 }
 
 /// The text `parts` make where every one is known, the home as `~`; None where one is not.
@@ -43,7 +52,10 @@ pub(super) fn known_text(parts: &[Piece]) -> Option<String> {
         match part {
             Piece::Text(known) => text.push_str(known),
             Piece::Home => text.push('~'),
-            Piece::Loose(_) | Piece::Unknown => return None,
+            Piece::Pattern {
+                text: Some(known), ..
+            } => text.push_str(known),
+            Piece::Pattern { .. } | Piece::Loose(_) | Piece::Unknown => return None,
         }
     }
     Some(text)
@@ -298,8 +310,8 @@ fn value_parts(
     if is_name(expr) {
         let Some(given) = value_of(code, expr, from) else {
             // A loop over a glob gives each file it matches: the pattern.
-            return match globbed(code, expr, from) {
-                Some((at, pattern)) => Some(part(at, pattern)),
+            return match globs::looped(code, expr, from) {
+                Some(listed) => Some(files_listed(&listed, &part)),
                 None => looped(code, expr, from)
                     .into_iter()
                     .map(|(at, item)| part(at, item))
@@ -419,29 +431,31 @@ fn quoted_inner(text: &str) -> bool {
     })
 }
 
-/// The pattern of the glob a Python loop before `at` of `code` gives `name` its values from
-/// (`for p in glob.glob(PATTERN):`), and where it starts: each value is a file it matches.
-fn globbed<'c>(code: &'c str, name: &str, at: usize) -> Option<(usize, &'c str)> {
-    let head = format!("for {name} in ");
-    // Before it, or after it in a comprehension (`[open(p).read() for p in glob.glob(…)]`).
-    let line = code.get(at..)?.split('\n').next()?;
-    let after = || line.find(&head).map(|found| at + found);
-    let start = code.get(..at)?.rfind(&head).or_else(after)? + head.len();
-    // `sorted(glob.glob(…))`, `list(…)`
-    let list = ["sorted(", "list("].into_iter();
-    let start = start
-        + list
-            .filter(|list| code[start..].starts_with(list))
-            .map(str::len)
-            .sum::<usize>();
-    let rest = &code[start..];
-    let call = ["glob.glob(", "glob.iglob(", "iglob(", "glob("]
-        .into_iter()
-        .find(|call| rest.starts_with(call))?;
-    let open = start + call.len();
-    let inner = inside(code, open)?;
-    let (offset, first) = split_top(inner, ',').into_iter().next()?;
-    Some((open + offset, first))
+/// The value of a loop's variable over the files `listed`: the pattern they match, below their folder. What
+/// is not known of it is not known of a file either, but for Python's `glob.glob`, which gives its parts.
+fn files_listed(listed: &globs::Listed, part: &dyn Fn(usize, &str) -> Vec<Piece>) -> Vec<Piece> {
+    let pattern = match listed.pattern {
+        Some((at, text)) => part(at, text),
+        None => vec![Piece::Text("*".to_string())],
+    };
+    // The reader of code writes the home as `~` (`os.homedir() + '/x*'`), so one that the code spells itself,
+    // a name to `glob.glob` and `fs.globSync`, counts as the home too.
+    let pattern = globs::as_pattern(globs::home_expanded(pattern), listed.dialect);
+    let mut parts: Vec<Vec<Piece>> = Vec::new();
+    parts.extend(listed.below.map(|(at, folder)| part(at, folder)));
+    if listed.deep {
+        parts.extend([globs::as_pattern(
+            vec![Piece::Text("**".to_string())],
+            listed.dialect,
+        )]);
+    }
+    parts.push(pattern);
+    let made = joined(parts);
+    let known = !made.contains(&Piece::Unknown);
+    match known || listed.dialect == globs::Dialect::Python {
+        true => made,
+        false => vec![Piece::Unknown],
+    }
 }
 
 /// Most values of code that [`paths_spelled`] works out.
@@ -2401,11 +2415,14 @@ pub(super) fn shell_word(parts: &[Piece]) -> String {
                 let tilde = i == 0
                     && match parts.get(1) {
                         None => true,
-                        Some(Piece::Text(text)) => text.starts_with('/'),
+                        Some(Piece::Text(text) | Piece::Pattern { shell: text, .. }) => {
+                            text.starts_with('/')
+                        }
                         _ => false,
                     };
                 out.push_str(if tilde { "~" } else { "\"$HOME\"" });
             }
+            Piece::Pattern { shell, .. } => out.push_str(shell),
             Piece::Unknown | Piece::Loose(_) => out.push_str(CODE_PART),
         }
     }
@@ -2424,7 +2441,7 @@ pub(super) fn shell_line(parts: &[Piece]) -> String {
     let word_edge = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
     for (i, part) in parts.iter().enumerate() {
         let name = match part {
-            Piece::Text(text) => {
+            Piece::Text(text) | Piece::Pattern { shell: text, .. } => {
                 out.push_str(text);
                 continue;
             }
@@ -2592,12 +2609,21 @@ impl LineParts {
 
     /// The line as typed, where every part of it is known ([`Rebuilt`]).
     pub(super) fn known(&self) -> Option<Rebuilt> {
-        let words: Vec<String> = self
-            .words
-            .iter()
-            .map(|word| known_text(word))
-            .collect::<Option<_>>()?;
+        let lost = |part: &Piece| matches!(part, Piece::Loose(_) | Piece::Unknown);
+        let has_pattern = |word: &Vec<Piece>| word.iter().any(is_pattern);
+        let patterns = self.words.iter().any(has_pattern);
+        let words: Vec<String> = match patterns {
+            false => self
+                .words
+                .iter()
+                .map(|word| known_text(word))
+                .collect::<Option<_>>()?,
+            true if self.words.iter().flatten().any(lost) => return None,
+            true => Vec::new(),
+        };
         let line = match (words.len(), self.as_line) {
+            // The shell expands it to the files the code goes through.
+            _ if patterns => self.spelled(),
             (1, _) => words[0].clone(),
             (_, true) => words.join(" "),
             _ => shell_words(&words),
@@ -2617,19 +2643,20 @@ impl LineParts {
         })
     }
 
+    /// The words as a shell's line, without the variables they get ([`LineParts::launched`]).
+    fn spelled(&self) -> String {
+        let one_line = self.words.len() == 1 || self.as_line;
+        let words = self.words.iter().map(|word| match one_line {
+            true => shell_line(word),
+            false => shell_word(word),
+        });
+        words.collect::<Vec<String>>().join(" ")
+    }
+
     /// The line a shell would be given to run the same, each part the hook cannot know as a name
     /// nothing sets, the home as `~` or `$HOME`.
     pub(super) fn launched(&self) -> String {
-        let line = match (self.words.len(), self.as_line) {
-            (1, _) | (_, true) => {
-                let words: Vec<String> = self.words.iter().map(|word| shell_line(word)).collect();
-                words.join(" ")
-            }
-            _ => {
-                let words: Vec<String> = self.words.iter().map(|word| shell_word(word)).collect();
-                words.join(" ")
-            }
-        };
+        let line = self.spelled();
         match self.env.clone().unwrap_or_default() {
             set if set.is_empty() => line,
             set => format!("{} {line}", set.join(" ")),

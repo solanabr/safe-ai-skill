@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 
+use super::globs::{self, as_pattern, home_expanded, Dialect};
 use super::programs::{reads_home, LineParts, Piece, Start, Tongue};
 
 /// Most starts read from one text of code; the rest are left to the guards' caps.
@@ -501,6 +502,9 @@ fn known(parts: &[Piece]) -> Option<String> {
     for part in parts {
         match part {
             Piece::Text(text) => out.push_str(text),
+            Piece::Pattern {
+                text: Some(text), ..
+            } => out.push_str(text),
             _ => return None,
         }
     }
@@ -586,6 +590,9 @@ fn value_parts(code: &Code, range: Range<usize>, depth: usize) -> Vec<Piece> {
         return vec![Piece::Home];
     }
     if let Some(parts) = variable_parts(code, range.clone(), depth) {
+        return parts;
+    }
+    if let Some(parts) = each_file(code, range.clone(), depth) {
         return parts;
     }
     called_parts(code, range, depth).unwrap_or_else(|| vec![Piece::Unknown])
@@ -825,6 +832,96 @@ fn assigned_once(code: &Code, variable: &str) -> Option<Range<usize>> {
     given
 }
 
+/// The value of a loop's variable over the files a pattern matches ([`globs`]): perl's `$_` and `$f` of
+/// `for my $f (glob($p)) {…}` and `… for glob($p)`, ruby's `f` of `Dir.glob(p).each { |f| … }` and
+/// `for f in Dir[p]`. None for any other variable.
+fn each_file(code: &Code, range: Range<usize>, depth: usize) -> Option<Vec<Piece>> {
+    let masked = code.masked;
+    let name = masked.get(range.clone())?.trim();
+    let list = match code.kind {
+        Tongue::Perl => perl_list(masked, name, &range)?,
+        Tongue::Ruby if is_word(name) => ruby_list(masked, name, range.start)?,
+        _ => return None,
+    };
+    let spelled = masked[list.clone()].trim();
+    let list = match spelled.starts_with('@') && is_word(&spelled[1..]) {
+        true => assigned_once(code, spelled)?,
+        false => list,
+    };
+    let made = value_parts(code, list, depth + 1);
+    let each = |part: &Piece| matches!(part, Piece::Pattern { .. });
+    made.iter().any(each).then_some(made)
+}
+
+/// The list the perl loop goes through whose variable is `name` where it stands at `range`.
+fn perl_list(masked: &str, name: &str, range: &Range<usize>) -> Option<Range<usize>> {
+    let variable = name.strip_prefix('$').filter(|n| is_word(n))?;
+    let rest = &masked[range.end..];
+    let rest = &rest[..rest.find([';', '\n', '}']).unwrap_or(rest.len())];
+    if variable == "_" {
+        // `unlink $_ for glob($p);`
+        let after = [" for ", " foreach "];
+        let mut after = after
+            .iter()
+            .filter_map(|word| Some(rest.find(word)? + word.len()));
+        if let Some(at) = after.next() {
+            return Some(range.end + at..range.end + rest.len());
+        }
+    }
+    let before = &masked[..range.start];
+    let open = before.match_indices("for").filter_map(|(at, _)| {
+        let head = before[at + 3..]
+            .strip_prefix("each")
+            .unwrap_or(&before[at + 3..])
+            .trim_start();
+        let head = head.strip_prefix("my ").unwrap_or(head).trim_start();
+        let head = match variable == "_" {
+            true => head,
+            false => head.strip_prefix(name)?.trim_start(),
+        };
+        head.starts_with('(').then(|| before.len() - head.len() + 1)
+    });
+    let open = open.last()?;
+    let mut depth = 0usize;
+    let close = masked[open..].char_indices().find_map(|(at, c)| match c {
+        '(' | '[' | '{' => {
+            depth += 1;
+            None
+        }
+        ')' | ']' | '}' if depth == 0 => Some(at),
+        ')' | ']' | '}' => {
+            depth -= 1;
+            None
+        }
+        _ => None,
+    })?;
+    Some(open..open + close)
+}
+
+/// The list the ruby block or loop goes through whose variable is `name` where it is used at `at`.
+fn ruby_list(masked: &str, name: &str, at: usize) -> Option<Range<usize>> {
+    let before = &masked[..at];
+    let block = before.rfind(&format!("|{name}|"));
+    let word = before.rfind(&format!("for {name} in "));
+    if let Some(from) = word.filter(|word| block.is_none_or(|block| block < *word)) {
+        let from = from + format!("for {name} in ").len();
+        let line = masked[from..].split(['\n', ';']).next()?;
+        let list = line.split(" do").next()?;
+        return Some(from..from + list.len());
+    }
+    let head = before[..block?].trim_end();
+    let head = head
+        .strip_suffix('{')
+        .or(head.strip_suffix("do"))?
+        .trim_end();
+    let end = ["each", "each_entry", "map", "select"]
+        .iter()
+        .find_map(|method| head.strip_suffix(method)?.strip_suffix('.'))
+        .unwrap_or(head)
+        .len();
+    Some(globs::expression_before(masked, end)..end)
+}
+
 /// The parts of a call that makes a path: perl's `glob`, ruby's `File.join`, `File.expand_path`,
 /// `File.absolute_path`, `Pathname.new`, `Pathname(…)`, and `.to_s` or `.to_path` on one; None for
 /// any other call.
@@ -841,6 +938,31 @@ fn called_parts(code: &Code, range: Range<usize>, depth: usize) -> Option<Vec<Pi
             ));
         }
     }
+    let value = |from: usize, to: usize| value_parts(code, from..to, depth + 1);
+    if code.kind == Tongue::Ruby {
+        // `File.delete(*Dir.glob(p))`, `Dir[p]`
+        if text.starts_with('*') {
+            return Some(value(range.start + 1, range.end));
+        }
+        if text.starts_with("Dir[") && text.ends_with(']') {
+            let pattern = value(range.start + "Dir[".len(), range.end - 1);
+            return Some(as_pattern(pattern, Dialect::Ruby));
+        }
+    }
+    if code.kind == Tongue::Perl {
+        // `glob $p`, `<~/x*>`
+        if text.starts_with("glob ") && !text["glob ".len()..].trim_start().starts_with('(') {
+            let pattern = value(range.start + "glob ".len(), range.end);
+            return Some(as_pattern(home_expanded(pattern), Dialect::Perl));
+        }
+        let angled = code.text[range.clone()]
+            .strip_prefix('<')
+            .and_then(|t| t.strip_suffix('>'));
+        if let Some(pattern) = angled.filter(|text| !text.contains(['$', '@', '<', '>'])) {
+            let pattern = vec![Piece::Text(pattern.to_string())];
+            return Some(as_pattern(home_expanded(pattern), Dialect::Perl));
+        }
+    }
     if !text.ends_with(')') {
         return None;
     }
@@ -854,7 +976,14 @@ fn called_parts(code: &Code, range: Range<usize>, depth: usize) -> Option<Vec<Pi
         .collect();
     let one = || args.first().cloned().filter(|_| args.len() == 1);
     match full {
-        "glob" if code.kind == Tongue::Perl => one().map(home_expanded),
+        "glob" if code.kind == Tongue::Perl => {
+            one().map(|pattern| as_pattern(home_expanded(pattern), Dialect::Perl))
+        }
+        "bsd_glob" | "File::Glob::bsd_glob" if code.kind == Tongue::Perl => {
+            let pattern = args.first().cloned()?;
+            Some(as_pattern(home_expanded(pattern), Dialect::BsdGlob))
+        }
+        "Dir.glob" => Some(as_pattern(args.first().cloned()?, Dialect::Ruby)),
         "File.join" => Some(joined(args)),
         "File.expand_path" | "File.absolute_path" => match args.as_slice() {
             [path] => Some(home_expanded(path.clone())),
@@ -890,17 +1019,6 @@ fn starts_absolute(parts: &[Piece]) -> bool {
         Some(Piece::Text(text)) => text.starts_with('/') || text.starts_with('~'),
         _ => false,
     }
-}
-
-/// `parts` with the `~` they start with as the home.
-fn home_expanded(mut parts: Vec<Piece>) -> Vec<Piece> {
-    if let Some(Piece::Text(text)) = parts.first() {
-        if text == "~" || text.starts_with("~/") {
-            let rest = Piece::Text(text[1..].to_string());
-            parts.splice(0..1, [Piece::Home, rest]);
-        }
-    }
-    parts
 }
 
 /// The path `parts` make joined with `/`.
@@ -1150,6 +1268,10 @@ fn bare_calls(code: &Code, depth: usize) -> Vec<Start> {
         }
         let text = &masked[statement.clone()];
         let head = text.trim_start();
+        // Past the parameters of ruby's block: `{ |f| FileUtils.rm_r f }`.
+        let block = head.strip_prefix('|').and_then(|head| head.split_once('|'));
+        let block = block.filter(|_| code.kind == Tongue::Ruby);
+        let head = block.map_or(head, |(_, head)| head.trim_start());
         let at = statement.end - head.len();
         let name_len = head
             .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '.')))
