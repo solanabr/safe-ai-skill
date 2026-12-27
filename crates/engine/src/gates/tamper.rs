@@ -8834,6 +8834,9 @@ struct Places {
     steps_back: targets::StepsBack,
     /// Only an archive, a clone or a checkout may ([`secretpath::Made::only_brought`]).
     brought: bool,
+    /// The words that go through a link made in a folder the line does not show, each with where it leads
+    /// ([`targets::words_through_links_here`]).
+    led: Vec<(String, String)>,
 }
 
 /// Most directories [`Places`] follows through a chain of `cd`s (see [`Places::cd`]).
@@ -8885,6 +8888,8 @@ impl Places {
             }
         }
         out.extend(self.linked(raw, homes));
+        let led = self.led.iter().filter(|(word, _)| word == raw);
+        out.extend(led.map(|(_, place)| lexical_path(Path::new(place))));
         out.dedup();
         out
     }
@@ -10146,7 +10151,15 @@ fn decide_line_writes(
     let exported = exported_switch(command).or_else(|| exported_switch(&shell::respelled(command)));
     let mut strictest: Option<Verdict> = exported.filter(|_| !own).map(Verdict::Ask);
     let may_link = targets::may_make_links(parsed);
+    let led = {
+        let env = |name: &str| std::env::var(name).ok();
+        let project = crate::gates::envread::session_root(cwd);
+        let home = homes.home.as_deref();
+        let start = targets::Scope::new(&env, home, project.as_deref(), cwd, false);
+        targets::words_through_links_here(parsed, start)
+    };
     let mut places = Places {
+        led,
         known: vec![lexical_path(cwd)],
         here: Some(lexical_path(cwd)),
         unknown: false,

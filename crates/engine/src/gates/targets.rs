@@ -88,8 +88,22 @@ const MAX_DEPTH: usize = 8;
 /// Most texts one word stands for.
 const MAX_TEXTS: usize = 64;
 
+/// What stands for a folder that a `cd` went into and the line does not show, where the links made in it are
+/// kept ([`Scope::linked_here`]): no path of a system.
+const HERE: &str = "/\u{1}the folder a cd went into";
+
 /// Most links that a copy or move which does not name them takes along ([`moved`]).
 const MAX_CARRIED: usize = 1024;
+
+/// How many links after another are followed in a folder the line does not show.
+const MAX_HOPS_HERE: usize = 4;
+
+/// Programs that take a link they are given as itself.
+const TAKE_LINKS: &[&str] = &[
+    "rm", "grm", "srm", "unlink", "trash", "mv", "gmv", "ln", "gln", "ls", "readlink", "stat",
+    "test", "[", "[[", "find", "gfind", "bfs", "fd", "fdfind", "rsync", "tar", "gtar", "bsdtar",
+    "git",
+];
 
 /// Longest text whose expansions are made: a script in a variable, not a path, which is far shorter.
 const MAX_TEXT: usize = 32 * 1024;
@@ -493,6 +507,12 @@ pub(crate) struct Scope<'a> {
     /// many the line has run.
     moved: usize,
     moves: Rc<std::cell::Cell<usize>>,
+    /// The links that the line makes in folders it does not show, each with the `cd` that went there
+    /// ([`Scope::moved`]): `cd "$D" && ln -s ~/.claude out && rm -rf out/plugins` goes through `out`
+    /// whatever `$D` is.
+    here: Rc<RefCell<Vec<(usize, LineLinks)>>>,
+    /// Each word that goes through one of them, as written, with the place it leads to.
+    led: Rc<RefCell<Vec<(String, String)>>>,
     /// What `CDPATH` holds for the command [`walk`] is at, a `cd`.
     cdpath: Cdpath,
     variables: HashMap<String, Variable>,
@@ -618,6 +638,8 @@ impl<'a> Scope<'a> {
             unseen_cd: false,
             moved: 0,
             moves: Rc::default(),
+            here: Rc::default(),
+            led: Rc::default(),
             cdpath: Cdpath::Unset,
             variables: home.into_iter().map(|v| ("HOME".into(), v)).collect(),
             prefix: Vec::new(),
@@ -768,6 +790,125 @@ impl<'a> Scope<'a> {
         };
         let texts = spelled.iter().flat_map(|text| self.expanded(word, text));
         texts.take(MAX_TEXTS).collect()
+    }
+
+    /// Whether the command is in a folder that the line does not show: after a `cd` to one that a substitution
+    /// or a variable nothing in sight sets names.
+    fn in_folder_not_shown(&self) -> bool {
+        self.dir.is_none() || self.unseen_cd
+    }
+
+    /// `cmd`, with its `streams`, as it is with each link that the line made in this folder, which it does not
+    /// show, spelled as the place that the link leads to (`rm -rf out/plugins` as `rm -rf ~/.claude/plugins`):
+    /// once for each place one may lead to, and not at all where the command goes through none.
+    fn through_links_here(
+        &self,
+        cmd: &SimpleCommand,
+        streams: Option<&Streams>,
+    ) -> Vec<(SimpleCommand, Option<Streams>)> {
+        if !self.in_folder_not_shown() || self.here.borrow().is_empty() {
+            return Vec::new();
+        }
+        let itself = TAKE_LINKS.contains(&cmd.program().as_str());
+        // The `nth` place that `word` leads to, or the last one.
+        let led = |word: &Word, last: bool, nth: usize| -> Option<Word> {
+            let (key, value) = match word.text.split_once('=') {
+                Some((key, value)) if !key.contains('/') => (format!("{key}="), value),
+                _ => (String::new(), word.text.as_str()),
+            };
+            let texts = self.texts_of(word, value);
+            let led = texts.iter().flat_map(|text| self.led_here(text, last));
+            let led: Vec<Text> = led.collect();
+            let place = led.get(nth).or(led.last())?;
+            let known = (word.text.clone(), format!("{key}{}", place.text));
+            self.led.borrow_mut().push(known);
+            Some(Word {
+                text: format!("{key}{}", place.text),
+                dynamic: false,
+                splits: place.pattern,
+                quoted: !place.pattern,
+                ..word.clone()
+            })
+        };
+        let mut out: Vec<(SimpleCommand, Option<Streams>)> = Vec::new();
+        for nth in 0..MAX_HOPS_HERE {
+            let (mut cmd, mut streams) = (cmd.clone(), streams.cloned());
+            let mut goes = false;
+            for word in cmd.words.iter_mut().skip(1) {
+                if let Some(place) = led(word, !itself, nth) {
+                    (*word, goes) = (place, true);
+                }
+            }
+            let files = streams.iter_mut().flat_map(|s| &mut s.redirections);
+            for file in files.filter_map(|r| r.target.as_mut()) {
+                if let Some(place) = led(file, true, nth) {
+                    (*file, goes) = (place, true);
+                }
+            }
+            let new = !out
+                .iter()
+                .any(|(known, of)| *known == cmd && *of == streams);
+            if !goes || !new {
+                break;
+            }
+            out.push((cmd, streams));
+        }
+        out
+    }
+
+    /// Where `text` leads through a link that the line made in the folder the command is in, one it does not
+    /// show; with `last`, also where it names the link itself.
+    fn led_here(&self, text: &Text, last: bool) -> Vec<Text> {
+        let here = self.here.borrow();
+        let links = here.iter().find(|(moved, _)| *moved == self.moved);
+        let relative = !text.text.is_empty() && !Path::new(&text.text).has_root();
+        let Some((_, links)) = links.filter(|_| relative) else {
+            return Vec::new();
+        };
+        let goes_on = text.text.ends_with('/');
+        let start = Path::new(HERE).join(&text.text);
+        if !last && !goes_on && links.made.contains(&start) {
+            return Vec::new();
+        }
+        // One link may lead to another there.
+        let mut paths = vec![start];
+        for _ in 0..MAX_HOPS_HERE {
+            let next = paths.iter().flat_map(|path| match path.starts_with(HERE) {
+                true => links.led(path).unwrap_or_default(),
+                false => vec![path.clone()],
+            });
+            paths = next.take(MAX_TEXTS).collect();
+        }
+        paths.retain(|path| !path.starts_with(HERE));
+        let slash = if goes_on { "/" } else { "" };
+        let led = paths.iter().map(|path| Text {
+            text: format!("{}{slash}", spelled(path)),
+            ..text.clone()
+        });
+        led.collect()
+    }
+
+    /// Note the links that `cmd` makes in the folder it runs in, where the line does not show that.
+    /// `known` as [`with_leads`] has it.
+    fn links_here(&self, cmd: &SimpleCommand, known: bool) {
+        let mut there = self.clone();
+        there.place_in(Path::new(HERE));
+        let mut here = self.here.borrow_mut();
+        let at = here.iter().position(|(moved, _)| *moved == self.moved);
+        let before = at.map(|at| here[at].1.clone()).unwrap_or_default();
+        let mut links = LineLinks::default();
+        if let Some(made @ Made::At { .. }) = link_maker(cmd, &there, &before.made) {
+            for (made, leads) in with_leads(cmd, &there, made, &before, known) {
+                links.add(&made, &leads, there.dir.as_deref());
+            }
+        }
+        if links.made.is_empty() {
+            return;
+        }
+        match at {
+            Some(at) => here[at].1.join(&links),
+            None => here.push((self.moved, links)),
+        }
     }
 
     /// The paths `word` names, from each directory the command may be in ([`Scope::dirs`]); none
@@ -1946,11 +2087,21 @@ impl<'a> Scope<'a> {
     /// falls back to it where the first is not there. An option, alone or in a cluster (`-LP`), is
     /// never the directory; `--` ends them.
     fn go(&mut self, args: &[Word], push: bool) {
+        let mut args = args.to_vec();
+        if self.in_folder_not_shown() {
+            // Through a link that the line made there, the folder it leads to is known.
+            for word in args.iter_mut().filter(|word| !word.dynamic) {
+                if let [led] = &self.led_here(&Text::of(&word.text), true)[..] {
+                    word.text.clone_from(&led.text);
+                    word.quoted = true;
+                }
+            }
+        }
         let mut targets = Vec::new();
         let mut options = true;
         // `pushd -n`: only the stack changes, and the shell stays where it is.
         let mut stay = false;
-        for word in args {
+        for word in &args {
             match word.text.as_str() {
                 "--" if options => options = false,
                 "-n" if options && push => stay = true,
@@ -3186,6 +3337,25 @@ const CODE_RUNNERS: &[&str] = &["awk", "gawk", "mawk", "nawk", "uv", "poetry", "
 const UNPACKERS: &[&str] = &[
     "tar", "gtar", "bsdtar", "unzip", "7z", "7za", "7zz", "7zr", "cpio", "git",
 ];
+
+/// Each word of the line `parsed`, whose start sees `start`, that goes through a link which the line made in a
+/// folder that it does not show, with the place it leads to ([`Scope::through_links_here`]): for a guard that
+/// follows the line's folders by itself.
+pub(crate) fn words_through_links_here(parsed: &Parsed, start: Scope) -> Vec<(String, String)> {
+    let named = |names: &[&str]| {
+        let mut commands = parsed.commands.iter();
+        commands.any(|cmd| names.contains(&cmd.program().as_str()))
+    };
+    if !named(&["cd", "chdir", "pushd"]) || !named(&["ln", "gln"]) {
+        return Vec::new();
+    }
+    let led = start.led.clone();
+    walk(parsed, start, &mut |_, _, _| {});
+    let mut found = led.take();
+    found.sort();
+    found.dedup();
+    found
+}
 
 /// What the commands of the line `parsed`, whose start sees `start`, do to links ([`LineLinks`]).
 pub(crate) fn line_links(parsed: &Parsed, start: &Scope) -> LineLinks {
@@ -5600,6 +5770,18 @@ impl<'p> Walk<'p> {
             .and_then(|s| s.chdir.as_ref())
             .map(|dir| scope.taken_to(dir));
         visit(cmd, streams, there.as_ref().unwrap_or(scope));
+        if there.is_none() {
+            for (cmd, streams) in scope.through_links_here(cmd, streams) {
+                visit(&cmd, streams.as_ref(), scope);
+            }
+        }
+        let makes = matches!(
+            cmd.program().as_str(),
+            "ln" | "gln" | "cp" | "gcp" | "mv" | "gmv"
+        );
+        if makes && scope.in_folder_not_shown() {
+            scope.links_here(cmd, !renames_link_makers(parsed));
+        }
         // What runs apart from this shell changes nothing of it: a command that feeds a pipe, runs in
         // the background, or that a launcher, a wrapper or another command runs.
         let apart = streams.is_some_and(|s| s.pipes_out || s.apart || s.carried);

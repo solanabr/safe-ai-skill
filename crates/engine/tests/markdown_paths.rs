@@ -1,8 +1,8 @@
 //! Markdown bold around a path (`**docs/a.md**`) is text an agent writes every day, not a pattern
-//! that may name a safe-ai-skill state file: silent at every setting and at Off. A write to a
-//! project's state file, also through a pattern, and heredoc text that names a pattern reaching the
-//! home's data dir (`~/.s*`) stay refused at every setting and at Off. Owner: tamper.rs's
-//! `protected_kind` (`Kind::ProjectState`).
+//! that may name a safe-ai-skill state file: silent at every setting and at Off. So is a note that
+//! names a pattern reaching the home's data dir (`~/.s*`). A write to a project's state file, also
+//! through a pattern, and such a pattern in a text that the line then runs stay refused at every
+//! setting and at Off. Owner: tamper.rs's `protected_kind` (`Kind::ProjectState`).
 
 #![cfg(unix)]
 
@@ -15,6 +15,7 @@ fn bold() -> Vec<Call> {
     [
         "echo '**docs/regression-tests.md**'",
         "cat > notes.md <<'EOF'\nSee **docs/a.md** for the list.\nEOF",
+        "cat > msg.txt <<'EOF'\nThe files under ~/.s* stay.\nEOF",
     ]
     .into_iter()
     .map(Call::bash)
@@ -25,7 +26,8 @@ fn own_files() -> Vec<Call> {
     [
         "echo x > .safe-ai-skill/tier.json",
         "echo x > .safe-ai-skill/t**.json",
-        "cat > msg.txt <<'EOF'\nThe files under ~/.s* stay.\nEOF",
+        "cat > x.sh <<'EOF'\nrm -rf ~/.s*\nEOF\nbash x.sh",
+        "bash <<'EOF'\nrm -rf ~/.s*\nEOF",
     ]
     .into_iter()
     .map(Call::bash)
