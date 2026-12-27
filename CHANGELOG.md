@@ -20,8 +20,8 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - **Fetching an env file from your own server passes:** `scp host:/srv/.env .env`.
 - **Text about keys is only text.** A script that writes a README on SSH keys, or edits a heading that names `~/.aws/credentials`, runs.
 - **Listing names is not reading.** `git ls-files '.env*'`, `git check-ignore .env` and `env | cut -d= -f1 | tr '\n' ' '` pass, and so does a loop that lists env files. So does `git rm --cached .env`, which takes the file out of git and leaves it on disk.
-- **Code that mentions `env` is not an env file:** `{ ...process.env }`, `{ ...env }`, `config.env()`. Neither is a search for it, such as `git grep -n 'process\.env'`.
-- **The text `.env` in a Perl or Ruby search or edit is only text:** `perl -pi -e 's/\.env/.env.local/' notes.txt`, `ruby -ne 'print if $_ =~ /\.env/' build.log`.
+- **Code that mentions `env` is not an env file:** `{ ...process.env }`, `{ ...env }`, `config.env()`. Neither is a search for it, such as `git grep -n 'process\.env'` or `git log -S process.env`.
+- **The text `.env` in a Perl, Ruby or `sed` search or edit is only text:** `sed -i '' 's/\.env/.env.local/' notes.txt`, `ruby -ne 'print if $_ =~ /\.env/' build.log`.
 - **Signing with the Solana wallet is left alone more often:**
   - a script that signs a login message and sends only the signature;
   - typed code that signs a devnet transaction or shows the public key;
@@ -34,7 +34,7 @@ All notable changes are documented in this file. Format follows [Keep a Changelo
 - **Long scripts given as one command,** such as solana-ai-kit's installer, are judged in under a second. They used to run into the time limit and ask.
 - **Removing a link is judged by the link,** not by what it points to.
 - **Git:** `GIT_AUTHOR_NAME=x git stash pop` no longer asks in a project with its own policy file. On Windows, neither does a discard that loses nothing (#83).
-- **Tidying Claude's folder passes:** `chmod -R go-rwx ~/.claude/plugins`, and `find ~/.claude -name '*.log' -mtime +7 -delete`. So does `find ~ -name '*.sh' -exec chmod +x {} +`, and a loop over what `find` lists there: `for f in $(find ~/.claude -name '*.log'); do rm "$f"; done`.
+- **Tidying Claude's folder passes:** `chmod -R go-rwx ~/.claude/plugins`, and `find ~/.claude -name '*.log' -mtime +7 -delete`. So does `find ~ -name '*.sh' -exec chmod +x {} +`, and a loop or an `xargs` over what `find` lists there: `for f in $(find ~/.claude -name '*.log'); do rm "$f"; done`, `find ~/.claude -name '*.log' | xargs -I% mv % old/`.
 - **A curl or wget config file is judged by the options in it,** where its text is known. Every one used to ask.
 - **Settings files and `.mcp.json` that start with a byte order mark** are read as Claude Code reads them.
 - **Test data and code are no longer taken for SafeAI's own files,** such as a JSON fixture with an unclosed `[`.
@@ -61,7 +61,7 @@ These apply from Relaxed up, unless a line says otherwise. At Off, only the rule
 - **A change of folder** counts, however the line makes it.
 - **A script on standard input** is read like the file: `cat p.sh | sh` like `sh p.sh`.
 
-**Names SafeAI can't know.** Deleting all of a folder whose name comes from a file or a command is refused: `rm -rf "$(cat dir.txt)"`. So is emptying a folder whose name may turn out empty, which makes the line `rm -rf /*`: `rm -rf "$(npm config get cache)"/*` without npm, or `rm -rf "$d"/*` where `read` takes `d` from a file. The same goes for deleting a personal folder (`Documents`, `Desktop`, `.ssh` and the like) below a variable that nothing sets: `rm -rf "$X/Documents"`. Your shell may set that variable to your home. Everyday lines stay silent: `cp dist/* "$DEPLOY_DIR/$APP"/`, `rm -rf "$X/build"`, `rm -rf $(find . -name node_modules -prune)`. So does deleting a folder that the same line made: `V=$(cat VERSION); mkdir -p release/$V && cd release && rm -rf "$V"`.
+**Names SafeAI can't know.** Deleting all of a folder whose name comes from a file or a command is refused: `rm -rf "$(cat dir.txt)"`. So is emptying a folder whose name may turn out empty, which makes the line `rm -rf /*`: `rm -rf "$(npm config get cache)"/*` without npm, or `rm -rf "$d"/*` where `read` takes `d` from a file. The same goes for deleting a personal folder (`Documents`, `Desktop`, `.ssh` and the like) below a variable that nothing sets: `rm -rf "$X/Documents"`. Your shell may set that variable to your home. What `find` lists is judged as if `find` deleted it itself, so `rm -f $(find . -type f)` is refused: it takes every file of the project. Everyday lines stay silent: `cp dist/* "$DEPLOY_DIR/$APP"/`, `rm -rf "$X/build"`, `rm -rf $(find . -name node_modules -prune)`. So does deleting a folder that the same line made: `V=$(cat VERSION); mkdir -p release/$V && cd release && rm -rf "$V"`.
 
 **Personal folders and keys:**
 
